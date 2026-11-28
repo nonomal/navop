@@ -82,6 +82,74 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "20260810000002",
         include_str!("../../migrations/20260810000002_workspace_sibling_names.sql"),
     ),
+    (
+        "20260813000001",
+        include_str!("../../migrations/20260813000001_credential_vault.sql"),
+    ),
+    (
+        "20260814000001",
+        include_str!("../../migrations/20260814000001_personal_sync_conflict_type_key.sql"),
+    ),
+    (
+        "20260816000001",
+        include_str!("../../migrations/20260816000001_credential_ssh_expect.sql"),
+    ),
+    (
+        "20260817000001",
+        include_str!("../../migrations/20260817000001_quick_command_shortcut.sql"),
+    ),
+    (
+        "20260817000002",
+        include_str!("../../migrations/20260817000002_sql_execution_history.sql"),
+    ),
+    (
+        "20260818000001",
+        include_str!("../../migrations/20260818000001_remove_credential_kind.sql"),
+    ),
+    (
+        "20260827000001",
+        include_str!("../../migrations/20260827000001_redis_empty_username.sql"),
+    ),
+    (
+        "20260915000001",
+        include_str!("../../migrations/20260915000001_connection_preferred_open_mode.sql"),
+    ),
+    (
+        "20260929000001",
+        include_str!("../../migrations/20260929000001_credential_forward_to_agent.sql"),
+    ),
+    (
+        "20260930000001",
+        include_str!("../../migrations/20260930000001_agent_usage_samples.sql"),
+    ),
+    (
+        "20261001000001",
+        include_str!("../../migrations/20261001000001_agent_composer_drafts.sql"),
+    ),
+    (
+        "20261013000001",
+        include_str!("../../migrations/20261013000001_remove_builtin_navop_ai_provider.sql"),
+    ),
+    (
+        "20261022000001",
+        include_str!("../../migrations/20261022000001_connection_ai_access.sql"),
+    ),
+    (
+        "20261108000001",
+        include_str!("../../migrations/20261108000001_llm_provider_extra_headers.sql"),
+    ),
+    (
+        "20261118000001",
+        include_str!("../../migrations/20261118000001_llm_provider_reasoning_effort.sql"),
+    ),
+    (
+        "20261118000002",
+        include_str!("../../migrations/20261118000002_llm_provider_proxy.sql"),
+    ),
+    (
+        "20261118000003",
+        include_str!("../../migrations/20261118000003_llm_provider_api_mode.sql"),
+    ),
 ];
 
 pub fn run_migrations(conn: &Connection) -> Result<()> {
@@ -331,6 +399,300 @@ mod tests {
                 |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, i64>(1)?)),
             )
             .expect("read preserved workspace hierarchy and collapsed state")
+        );
+
+        run_migrations(&conn).expect("rerun migrations");
+    }
+
+    #[test]
+    fn personal_sync_conflict_migration_scopes_identity_to_data_type() {
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+        conn.execute_batch(
+            "CREATE TABLE _migrations (
+                version TEXT PRIMARY KEY,
+                applied_at INTEGER NOT NULL
+            );
+            CREATE TABLE personal_sync_conflicts (
+                backend_profile_id TEXT NOT NULL,
+                record_id TEXT NOT NULL,
+                data_type TEXT NOT NULL,
+                conflict_type TEXT NOT NULL,
+                local_snapshot TEXT,
+                remote_snapshot TEXT,
+                detected_at INTEGER NOT NULL,
+                PRIMARY KEY (backend_profile_id, record_id)
+            );
+            INSERT INTO personal_sync_conflicts
+                (backend_profile_id, record_id, data_type, conflict_type, detected_at)
+            VALUES
+                ('personal', 'shared-cloud-id', 'connection', 'both_modified', 1);",
+        )
+        .expect("create pre-migration personal sync schema");
+
+        mark_all_migrations_except(&conn, "20260814000001");
+        run_migrations(&conn).expect("run personal sync conflict identity migration");
+
+        conn.execute(
+            "INSERT INTO personal_sync_conflicts
+                (backend_profile_id, record_id, data_type, conflict_type, detected_at)
+             VALUES
+                ('personal', 'shared-cloud-id', 'credential', 'both_modified', 2)",
+            [],
+        )
+        .expect("allow the same cloud id for a different data type");
+        assert_eq!(
+            2,
+            conn.query_row(
+                "SELECT COUNT(*) FROM personal_sync_conflicts
+                 WHERE backend_profile_id = 'personal' AND record_id = 'shared-cloud-id'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("count isolated conflicts")
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO personal_sync_conflicts
+                    (backend_profile_id, record_id, data_type, conflict_type, detected_at)
+                 VALUES
+                    ('personal', 'shared-cloud-id', 'credential', 'both_modified', 3)",
+                [],
+            )
+            .is_err(),
+            "duplicate conflicts of the same data type must remain rejected"
+        );
+
+        run_migrations(&conn).expect("rerun migrations");
+    }
+
+    #[test]
+    fn redis_empty_username_migration_normalizes_existing_null_usernames() {
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+        conn.execute_batch(
+            "CREATE TABLE _migrations (
+                version TEXT PRIMARY KEY,
+                applied_at INTEGER NOT NULL
+            );
+            CREATE TABLE connections (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                connection_type TEXT NOT NULL,
+                params TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            INSERT INTO connections (name, connection_type, params, created_at, updated_at) VALUES
+                ('redis-null', 'Redis', '{\"host\":\"h\",\"username\":null,\"password\":\"p\"}', 1, 1),
+                ('redis-empty', 'Redis', '{\"host\":\"h\",\"username\":\"\",\"password\":\"p\"}', 1, 1),
+                ('redis-named', 'Redis', '{\"host\":\"h\",\"username\":\"alice\",\"password\":\"p\"}', 1, 1),
+                ('mysql', 'MySQL', '{\"host\":\"h\",\"username\":null}', 1, 1);",
+        )
+        .expect("create pre-migration schema");
+
+        mark_all_migrations_except(&conn, "20260827000001");
+        run_migrations(&conn).expect("run redis empty username migration");
+
+        // 仅 Redis 连接且 username 为 null 的记录被规范化为空字符串。
+        assert_eq!(
+            "",
+            conn.query_row(
+                "SELECT json_extract(params, '$.username') FROM connections WHERE name = 'redis-null'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .expect("read normalized username")
+        );
+        assert_eq!(
+            "",
+            conn.query_row(
+                "SELECT json_extract(params, '$.username') FROM connections WHERE name = 'redis-empty'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .expect("read empty username")
+        );
+        assert_eq!(
+            "alice",
+            conn.query_row(
+                "SELECT json_extract(params, '$.username') FROM connections WHERE name = 'redis-named'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .expect("read named username")
+        );
+        // 非 Redis 连接（此处为 MySQL）的 null username 不受影响。
+        assert_eq!(
+            "null",
+            conn.query_row(
+                "SELECT json_type(params, '$.username') FROM connections WHERE name = 'mysql'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .expect("read untouched mysql username")
+        );
+
+        run_migrations(&conn).expect("rerun migrations");
+    }
+
+    #[test]
+    fn credential_forward_to_agent_migration_defaults_existing_rows_to_disabled() {
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+        conn.execute_batch(
+            "CREATE TABLE _migrations (
+                version TEXT PRIMARY KEY,
+                applied_at INTEGER NOT NULL
+            );
+            CREATE TABLE credential_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                username TEXT,
+                password TEXT,
+                private_key_path TEXT,
+                private_key_content TEXT,
+                passphrase TEXT,
+                sync_enabled INTEGER NOT NULL DEFAULT 0,
+                cloud_id TEXT,
+                last_synced_at INTEGER,
+                team_id TEXT,
+                owner_id TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            INSERT INTO credential_entries
+                (name, kind, created_at, updated_at)
+            VALUES ('existing', 'ssh', 1, 1);",
+        )
+        .expect("create pre-migration schema");
+
+        mark_all_migrations_except(&conn, "20260929000001");
+        run_migrations(&conn).expect("run credential forward-to-agent migration");
+
+        let forward_to_agent: i64 = conn
+            .query_row(
+                "SELECT forward_to_agent FROM credential_entries WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read forward_to_agent state");
+        assert_eq!(0, forward_to_agent);
+
+        run_migrations(&conn).expect("rerun migrations");
+    }
+
+    #[test]
+    fn builtin_navop_ai_migration_removes_onet_cli_rows_and_promotes_default() {
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+        conn.execute_batch(
+            "CREATE TABLE _migrations (
+                version TEXT PRIMARY KEY,
+                applied_at INTEGER NOT NULL
+            );
+            CREATE TABLE llm_providers (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                provider_type TEXT NOT NULL,
+                api_key TEXT,
+                api_base TEXT,
+                api_version TEXT,
+                model TEXT NOT NULL,
+                models TEXT,
+                max_tokens INTEGER,
+                temperature REAL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                is_default INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            INSERT INTO llm_providers
+                (id, name, provider_type, model, enabled, is_default, created_at, updated_at)
+            VALUES
+                (1, 'Navop AI', 'onet_cli', '', 1, 1, 100, 100),
+                (2, 'my-openai', 'openai', 'gpt-4o-mini', 1, 0, 300, 300),
+                (3, 'my-deepseek', 'deepseek', 'deepseek-chat', 1, 0, 200, 200);",
+        )
+        .expect("create pre-migration llm provider schema");
+
+        mark_all_migrations_except(&conn, "20261013000001");
+        run_migrations(&conn).expect("run builtin Navop AI removal migration");
+
+        // 内置 provider 的历史行必须被清掉，否则读取时会因未知 provider_type 整表失败。
+        let remaining: Vec<String> = conn
+            .prepare("SELECT name FROM llm_providers ORDER BY id")
+            .expect("prepare remaining provider query")
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("query remaining providers")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("read remaining providers");
+        assert_eq!(vec!["my-openai", "my-deepseek"], remaining);
+
+        // 被删除的行原本是默认 provider：必须由最早创建的剩余 provider 接管，且默认唯一。
+        assert_eq!(
+            1,
+            conn.query_row(
+                "SELECT COUNT(*) FROM llm_providers WHERE is_default = 1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("count default providers")
+        );
+        assert_eq!(
+            3,
+            conn.query_row(
+                "SELECT id FROM llm_providers WHERE is_default = 1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("read promoted default provider")
+        );
+
+        run_migrations(&conn).expect("rerun migrations");
+    }
+
+    #[test]
+    fn builtin_navop_ai_migration_keeps_existing_default_when_present() {
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+        conn.execute_batch(
+            "CREATE TABLE _migrations (
+                version TEXT PRIMARY KEY,
+                applied_at INTEGER NOT NULL
+            );
+            CREATE TABLE llm_providers (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                provider_type TEXT NOT NULL,
+                api_key TEXT,
+                api_base TEXT,
+                api_version TEXT,
+                model TEXT NOT NULL,
+                models TEXT,
+                max_tokens INTEGER,
+                temperature REAL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                is_default INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            INSERT INTO llm_providers
+                (id, name, provider_type, model, enabled, is_default, created_at, updated_at)
+            VALUES
+                (1, 'Navop AI', 'onet_cli', '', 1, 0, 100, 100),
+                (2, 'my-openai', 'openai', 'gpt-4o-mini', 1, 1, 300, 300);",
+        )
+        .expect("create pre-migration llm provider schema");
+
+        mark_all_migrations_except(&conn, "20261013000001");
+        run_migrations(&conn).expect("run builtin Navop AI removal migration");
+
+        // 已存在默认 provider 时不得被抢走默认标记。
+        assert_eq!(
+            2,
+            conn.query_row(
+                "SELECT id FROM llm_providers WHERE is_default = 1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("read preserved default provider")
         );
 
         run_migrations(&conn).expect("rerun migrations");

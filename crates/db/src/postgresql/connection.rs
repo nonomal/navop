@@ -2,7 +2,7 @@ use std::fs;
 use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use one_core::storage::DbConnectionConfig;
@@ -13,23 +13,18 @@ use rustls::{
     Error as RustlsError, RootCertStore, SignatureScheme,
 };
 use tokio::sync::Mutex;
-use tokio_postgres::{
-    Client, Config, NoTls, Row, Statement,
-    config::SslMode,
-    types::{FromSql, Type},
-};
+use tokio::time::sleep;
+use tokio_postgres::{Client, Config, NoTls, Row, Statement, config::SslMode};
 use tokio_postgres_rustls::MakeRustlsConnect;
 use tracing::{debug, error, info, warn};
 
 use crate::connection::{DbConnection, DbError, StreamingProgress};
-use crate::executor::{
-    BinaryCell, ExecOptions, ExecResult, QueryColumnMeta, QueryResult, SqlErrorInfo, SqlResult,
-    SqlSource, apply_query_max_rows,
-};
+use crate::executor::{ExecOptions, ExecResult, QueryResult, SqlErrorInfo, SqlResult, SqlSource};
 use crate::rustls_provider::ensure_rustls_crypto_provider;
 use crate::ssh_tunnel::resolve_connection_target;
 use crate::{DatabasePlugin, format_message, truncate_str};
 use connection_tunnel::TunnelGuard;
+use db_value::{ColumnDescriptor, Nullability, ResultBatch, ResultRow};
 use tokio::sync::mpsc;
 
 const NUMERIC_POSITIVE: u16 = 0x0000;
@@ -37,26 +32,240 @@ const NUMERIC_NEGATIVE: u16 = 0x4000;
 const NUMERIC_NAN: u16 = 0xC000;
 const NUMERIC_POSITIVE_INFINITY: u16 = 0xD000;
 const NUMERIC_NEGATIVE_INFINITY: u16 = 0xF000;
+const CONNECT_MAX_ATTEMPTS: usize = 2;
+const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(250);
+const CONNECT_RETRY_MAX_FAILURE_ELAPSED: Duration = Duration::from_secs(5);
+const CONNECT_RETRY_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Debug)]
-struct PostgresNumeric(String);
+/// Normalize character-length syntax emitted by some PostgreSQL-compatible
+/// databases before sending a statement to standard PostgreSQL.
+///
+/// The compatibility form `varchar(20 char)` is accepted by some servers but
+/// is invalid PostgreSQL syntax. This scanner deliberately leaves strings,
+/// quoted identifiers, comments, and dollar-quoted bodies untouched because
+/// those regions may contain arbitrary user data.
+fn normalize_postgres_compatibility_sql(sql: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = sql.as_bytes();
+    let mut index = 0;
+    let mut normalized = None;
+    let mut copied_until = 0;
 
-impl<'a> FromSql<'a> for PostgresNumeric {
-    fn from_sql(
-        _ty: &Type,
-        raw: &'a [u8],
-    ) -> std::result::Result<Self, Box<dyn std::error::Error + Sync + Send>> {
-        decode_numeric(raw)
-            .map(Self)
-            .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidData, message).into())
+    while index < bytes.len() {
+        if bytes[index] == b'\'' {
+            index = skip_postgres_single_quote(bytes, index);
+            continue;
+        }
+        if bytes[index] == b'"' {
+            index = skip_postgres_quoted_identifier(bytes, index);
+            continue;
+        }
+        if bytes[index..].starts_with(b"--") {
+            index = skip_postgres_line_comment(bytes, index);
+            continue;
+        }
+        if bytes[index..].starts_with(b"/*") {
+            index = skip_postgres_block_comment(bytes, index);
+            continue;
+        }
+        if bytes[index] == b'$' {
+            if let Some(end) = skip_postgres_dollar_quote(bytes, index) {
+                index = end;
+                continue;
+            }
+        }
+        if !bytes[index].is_ascii_alphabetic() {
+            index += 1;
+            continue;
+        }
+
+        let Some((char_start, close_paren)) = postgres_compatibility_char_suffix_range(sql, index)
+        else {
+            index += 1;
+            continue;
+        };
+
+        if normalized.is_none() {
+            normalized = Some(String::with_capacity(sql.len()));
+        }
+        let output = normalized.as_mut().expect("normalized output initialized");
+        output.push_str(&sql[copied_until..char_start]);
+        copied_until = close_paren;
+        index = close_paren;
     }
 
-    fn accepts(ty: &Type) -> bool {
-        *ty == Type::NUMERIC
+    match normalized {
+        Some(mut normalized) => {
+            normalized.push_str(&sql[copied_until..]);
+            std::borrow::Cow::Owned(normalized)
+        }
+        None => std::borrow::Cow::Borrowed(sql),
     }
 }
 
-fn decode_numeric(raw: &[u8]) -> std::result::Result<String, String> {
+fn postgres_compatibility_char_suffix_range(sql: &str, start: usize) -> Option<(usize, usize)> {
+    let bytes = sql.as_bytes();
+    if !is_postgres_word_boundary(bytes, start.checked_sub(1)) {
+        return None;
+    }
+
+    let first_word_end = bytes[start..]
+        .iter()
+        .position(|byte| !byte.is_ascii_alphanumeric() && !matches!(*byte, b'_' | b'$'))
+        .map(|offset| start + offset)
+        .unwrap_or(bytes.len());
+    let first_word = &sql[start..first_word_end];
+    let mut type_end =
+        if first_word.eq_ignore_ascii_case("varchar") || first_word.eq_ignore_ascii_case("char") {
+            first_word_end
+        } else if first_word.eq_ignore_ascii_case("character") {
+            let varying_start = skip_postgres_ascii_whitespace(bytes, first_word_end);
+            let varying_end = varying_start.saturating_add("varying".len());
+            if varying_end <= bytes.len()
+                && sql[varying_start..varying_end].eq_ignore_ascii_case("varying")
+                && is_postgres_word_boundary(bytes, Some(varying_end))
+            {
+                varying_end
+            } else {
+                first_word_end
+            }
+        } else {
+            return None;
+        };
+
+    if !is_postgres_word_boundary(bytes, Some(type_end)) {
+        return None;
+    }
+    type_end = skip_postgres_ascii_whitespace(bytes, type_end);
+    if bytes.get(type_end) != Some(&b'(') {
+        return None;
+    }
+
+    let digit_start = skip_postgres_ascii_whitespace(bytes, type_end + 1);
+    let mut digit_end = digit_start;
+    while bytes
+        .get(digit_end)
+        .is_some_and(|byte| byte.is_ascii_digit())
+    {
+        digit_end += 1;
+    }
+    if digit_end == digit_start {
+        return None;
+    }
+
+    let char_start = skip_postgres_ascii_whitespace(bytes, digit_end);
+    let char_end = char_start.saturating_add("char".len());
+    if char_start == digit_end
+        || char_end > bytes.len()
+        || !sql[char_start..char_end].eq_ignore_ascii_case("char")
+        || !is_postgres_word_boundary(bytes, Some(char_end))
+    {
+        return None;
+    }
+
+    let close_paren = skip_postgres_ascii_whitespace(bytes, char_end);
+    if bytes.get(close_paren) == Some(&b')') {
+        Some((digit_end, close_paren))
+    } else {
+        None
+    }
+}
+
+fn skip_postgres_ascii_whitespace(bytes: &[u8], mut index: usize) -> usize {
+    while bytes
+        .get(index)
+        .is_some_and(|byte| byte.is_ascii_whitespace())
+    {
+        index += 1;
+    }
+    index
+}
+
+fn is_postgres_word_boundary(bytes: &[u8], index: Option<usize>) -> bool {
+    index
+        .and_then(|index| bytes.get(index))
+        .is_none_or(|byte| !byte.is_ascii_alphanumeric() && !matches!(*byte, b'_' | b'$'))
+}
+
+fn skip_postgres_single_quote(bytes: &[u8], start: usize) -> usize {
+    let mut index = start + 1;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' if index + 1 < bytes.len() => index += 2,
+            b'\'' if bytes.get(index + 1) == Some(&b'\'') => index += 2,
+            b'\'' => return index + 1,
+            _ => index += 1,
+        }
+    }
+    bytes.len()
+}
+
+fn skip_postgres_quoted_identifier(bytes: &[u8], start: usize) -> usize {
+    let mut index = start + 1;
+    while index < bytes.len() {
+        if bytes[index] == b'"' {
+            if bytes.get(index + 1) == Some(&b'"') {
+                index += 2;
+            } else {
+                return index + 1;
+            }
+        } else {
+            index += 1;
+        }
+    }
+    bytes.len()
+}
+
+fn skip_postgres_line_comment(bytes: &[u8], start: usize) -> usize {
+    bytes[start..]
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .map(|offset| start + offset + 1)
+        .unwrap_or(bytes.len())
+}
+
+fn skip_postgres_block_comment(bytes: &[u8], start: usize) -> usize {
+    let mut index = start + 2;
+    let mut depth = 1;
+    while index < bytes.len() && depth > 0 {
+        if bytes[index..].starts_with(b"/*") {
+            depth += 1;
+            index += 2;
+        } else if bytes[index..].starts_with(b"*/") {
+            depth -= 1;
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    index
+}
+
+fn skip_postgres_dollar_quote(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut tag_end = start + 1;
+    while tag_end < bytes.len() && bytes[tag_end] != b'$' {
+        let byte = bytes[tag_end];
+        if !byte.is_ascii_alphanumeric() && byte != b'_' {
+            return None;
+        }
+        tag_end += 1;
+    }
+    if bytes.get(tag_end) != Some(&b'$')
+        || (tag_end > start + 1
+            && !bytes[start + 1].is_ascii_alphabetic()
+            && bytes[start + 1] != b'_')
+    {
+        return None;
+    }
+
+    let tag = &bytes[start..=tag_end];
+    bytes[tag_end + 1..]
+        .windows(tag.len())
+        .position(|window| window == tag)
+        .map(|offset| tag_end + 1 + offset + tag.len())
+        .or(Some(bytes.len()))
+}
+
+pub(super) fn decode_numeric(raw: &[u8]) -> std::result::Result<String, String> {
     if raw.len() < 8 {
         return Err("PostgreSQL NUMERIC value is shorter than its header".to_string());
     }
@@ -374,184 +583,76 @@ impl PostgresDbConnection {
         Ok(MakeRustlsConnect::new(client_config))
     }
 
-    /// Extract value from PostgreSQL row
-    fn extract_value(row: &Row, index: usize) -> Option<String> {
-        // Get column type
-        let column = &row.columns()[index];
-        let col_type = column.type_();
-
-        // Try to get the value based on type
-        match col_type {
-            // Boolean
-            &Type::BOOL => row
-                .try_get::<_, Option<bool>>(index)
-                .ok()
-                .flatten()
-                .map(|v| v.to_string()),
-
-            // Integer types
-            &Type::INT2 => row
-                .try_get::<_, Option<i16>>(index)
-                .ok()
-                .flatten()
-                .map(|v| v.to_string()),
-            &Type::INT4 => row
-                .try_get::<_, Option<i32>>(index)
-                .ok()
-                .flatten()
-                .map(|v| v.to_string()),
-            &Type::INT8 => row
-                .try_get::<_, Option<i64>>(index)
-                .ok()
-                .flatten()
-                .map(|v| v.to_string()),
-
-            // Floating point types
-            &Type::FLOAT4 => row
-                .try_get::<_, Option<f32>>(index)
-                .ok()
-                .flatten()
-                .map(|v| v.to_string()),
-            &Type::FLOAT8 => row
-                .try_get::<_, Option<f64>>(index)
-                .ok()
-                .flatten()
-                .map(|v| v.to_string()),
-
-            // NUMERIC is arbitrary precision and must not be coerced through f64.
-            &Type::NUMERIC => row
-                .try_get::<_, Option<PostgresNumeric>>(index)
-                .ok()
-                .flatten()
-                .map(|v| v.0),
-
-            // Text types
-            &Type::TEXT | &Type::VARCHAR | &Type::BPCHAR | &Type::NAME => {
-                row.try_get::<_, Option<String>>(index).ok().flatten()
-            }
-
-            // Date and Time types
-            &Type::TIMESTAMP => {
-                use chrono::NaiveDateTime;
-                row.try_get::<_, Option<NaiveDateTime>>(index)
-                    .ok()
-                    .flatten()
-                    .map(|v| v.format("%Y-%m-%d %H:%M:%S").to_string())
-            }
-            &Type::TIMESTAMPTZ => {
-                use chrono::{DateTime, Utc};
-                row.try_get::<_, Option<DateTime<Utc>>>(index)
-                    .ok()
-                    .flatten()
-                    .map(|v| v.format("%Y-%m-%d %H:%M:%S %z").to_string())
-            }
-            &Type::DATE => {
-                use chrono::NaiveDate;
-                row.try_get::<_, Option<NaiveDate>>(index)
-                    .ok()
-                    .flatten()
-                    .map(|v| v.format("%Y-%m-%d").to_string())
-            }
-            &Type::TIME => {
-                use chrono::NaiveTime;
-                row.try_get::<_, Option<NaiveTime>>(index)
-                    .ok()
-                    .flatten()
-                    .map(|v| v.format("%H:%M:%S").to_string())
-            }
-
-            // Binary types
-            &Type::BYTEA => row
-                .try_get::<_, Option<Vec<u8>>>(index)
-                .ok()
-                .flatten()
-                .map(|v| format!("\\x{}", hex::encode(&v))),
-
-            // JSON types
-            &Type::JSON | &Type::JSONB => row
-                .try_get::<_, Option<serde_json::Value>>(index)
-                .ok()
-                .flatten()
-                .map(|v| v.to_string()),
-
-            // UUID
-            &Type::UUID => row
-                .try_get::<_, Option<uuid::Uuid>>(index)
-                .ok()
-                .flatten()
-                .map(|v| v.to_string()),
-
-            // Array types - try to get as string representation
-            _ if col_type.name().ends_with("[]") => {
-                // For arrays, try to get as string
-                row.try_get::<_, Option<String>>(index)
-                    .ok()
-                    .flatten()
-                    .or_else(|| Some(format!("<array: {}>", col_type.name())))
-            }
-
-            // Default: try as string, otherwise show type info
-            _ => row
-                .try_get::<_, Option<String>>(index)
-                .ok()
-                .flatten()
-                .or_else(|| Some(format!("<{}>", col_type.name()))),
-        }
-    }
-
+    /// 把查询结果组装为带类型的 [`ResultBatch`],再经
+    /// [`QueryResult::from_typed_batch`] 投影出 legacy 的 `rows`/`binary_cells`。
+    ///
+    /// 类型权威保留在 `typed_batch`;投影只供未迁移消费者使用。单元格解码统一走
+    /// [`super::codec::decode_cell`],未知/数组类型落到 `DbValue::Unsupported`,因此
+    /// 不会因无法投影 Undecoded 单元而让整条查询失败。
     fn build_query_result(
         stmt: &Statement,
         rows: Vec<Row>,
         sql: String,
         elapsed_ms: u128,
     ) -> SqlResult {
-        let columns: Vec<String> = stmt
+        let columns = stmt
             .columns()
-            .iter()
-            .map(|col| col.name().to_string())
-            .collect();
-
-        let column_meta: Vec<QueryColumnMeta> = stmt
-            .columns()
-            .iter()
-            .map(|col| {
-                let name = col.name().to_string();
-                let db_type = col.type_().name().to_string();
-                QueryColumnMeta::new(name, db_type)
-            })
-            .collect();
-
-        let mut binary_cells = Vec::new();
-        let all_rows: Vec<Vec<Option<String>>> = rows
             .iter()
             .enumerate()
-            .map(|(row_index, row)| {
-                (0..columns.len())
-                    .map(|i| {
-                        if stmt.columns()[i].type_() == &Type::BYTEA {
-                            if let Some(bytes) = row.try_get::<_, Option<Vec<u8>>>(i).ok().flatten()
-                            {
-                                binary_cells.push(BinaryCell {
-                                    row_index,
-                                    column_index: i,
-                                    bytes,
-                                });
-                            }
-                        }
-                        Self::extract_value(row, i)
-                    })
-                    .collect()
+            .map(|(index, col)| {
+                let native_type = col.type_().name().to_string();
+                ColumnDescriptor {
+                    id: format!("column:{index}"),
+                    label: col.name().to_string(),
+                    native_type: native_type.clone(),
+                    logical_type: native_type,
+                    nullable: Nullability::Unknown,
+                    charset: None,
+                    collation: None,
+                    precision: None,
+                    scale: None,
+                }
             })
-            .collect();
+            .collect::<Vec<_>>();
 
-        SqlResult::Query(QueryResult {
-            sql,
-            columns,
-            column_meta,
-            rows: all_rows,
-            binary_cells,
-            elapsed_ms,
-        })
+        let result_rows = rows
+            .iter()
+            .enumerate()
+            .map(|(row_index, row)| ResultRow {
+                id: row_index as u64,
+                cells: (0..columns.len())
+                    .map(|index| super::codec::decode_cell(row, index))
+                    .collect(),
+            })
+            .collect::<Vec<_>>();
+
+        let batch = match ResultBatch::try_new(0, columns, result_rows, true) {
+            Ok(batch) => batch,
+            Err(error) => {
+                warn!(
+                    "[PostgreSQL] failed to encode typed query result: {}",
+                    error
+                );
+                return SqlResult::Error(SqlErrorInfo {
+                    sql,
+                    message: format!("failed to encode typed query result: {error}"),
+                });
+            }
+        };
+
+        match QueryResult::from_typed_batch(sql.clone(), batch, elapsed_ms) {
+            Ok(result) => SqlResult::Query(result),
+            Err(error) => {
+                warn!(
+                    "[PostgreSQL] failed to project typed query result: {}",
+                    error
+                );
+                SqlResult::Error(SqlErrorInfo {
+                    sql,
+                    message: format!("failed to project typed query result: {error}"),
+                })
+            }
+        }
     }
 
     fn build_exec_result(sql: String, rows_affected: u64, elapsed_ms: u128) -> SqlResult {
@@ -578,6 +679,80 @@ impl PostgresDbConnection {
             current = err.source();
         }
         false
+    }
+
+    fn should_retry_connect_error(error: &tokio_postgres::Error) -> bool {
+        if error.as_db_error().is_some() {
+            return false;
+        }
+
+        Self::is_transient_connect_error(error)
+    }
+
+    fn is_transient_connect_error(error: &(dyn std::error::Error + 'static)) -> bool {
+        let mut current = Some(error);
+        while let Some(err) = current {
+            if let Some(io_error) = err.downcast_ref::<std::io::Error>() {
+                if matches!(
+                    io_error.kind(),
+                    std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::WouldBlock
+                ) {
+                    return true;
+                }
+            }
+
+            let message = err.to_string().to_ascii_lowercase();
+            if message.contains("error communicating with the server")
+                || message.contains("error connecting to server")
+                || message.contains("connection closed")
+                || message.contains("connection reset")
+                || message.contains("connection aborted")
+                || message.contains("broken pipe")
+                || message.contains("unexpected eof")
+                || message.contains("early eof")
+                || message.contains("connection refused")
+                || message.contains("timeout waiting for server")
+                || message.contains("timed out")
+                || message.contains("network is unreachable")
+                || message.contains("host is unreachable")
+                || message.contains("temporary failure in name resolution")
+            {
+                return true;
+            }
+            current = err.source();
+        }
+        false
+    }
+
+    fn error_chain(error: &dyn std::error::Error) -> String {
+        let mut messages = Vec::new();
+        let mut current = Some(error);
+        while let Some(err) = current {
+            let message = err.to_string();
+            if messages.last() != Some(&message) {
+                messages.push(message);
+            }
+            current = err.source();
+        }
+        messages.join(" -> ")
+    }
+
+    fn config_for_connect_retry(pg_config: &Config) -> Config {
+        let mut retry_config = pg_config.clone();
+        let retry_timeout = pg_config
+            .get_connect_timeout()
+            .copied()
+            .unwrap_or(CONNECT_RETRY_ATTEMPT_TIMEOUT)
+            .min(CONNECT_RETRY_ATTEMPT_TIMEOUT);
+        retry_config.connect_timeout(retry_timeout);
+        retry_config
     }
 
     fn format_server_error_message(
@@ -685,6 +860,39 @@ impl PostgresDbConnection {
         Ok(client)
     }
 
+    async fn connect_without_tls_with_retry(
+        pg_config: &Config,
+        ssl_mode: SslMode,
+    ) -> Result<Client, tokio_postgres::Error> {
+        let attempt_started = Instant::now();
+        let error = match Self::connect_without_tls(pg_config).await {
+            Ok(client) => return Ok(client),
+            Err(error) => error,
+        };
+        let attempt_elapsed = attempt_started.elapsed();
+        if attempt_elapsed > CONNECT_RETRY_MAX_FAILURE_ELAPSED
+            || !Self::should_retry_connect_error(&error)
+        {
+            return Err(error);
+        }
+
+        let retry_config = Self::config_for_connect_retry(pg_config);
+        warn!(
+            "[PostgreSQL] Transient connection failure, retrying: attempt=1/{} ssl_mode={:?} attempt_elapsed={}ms delay={}ms retry_timeout={}ms error_chain={}",
+            CONNECT_MAX_ATTEMPTS,
+            ssl_mode,
+            attempt_elapsed.as_millis(),
+            CONNECT_RETRY_DELAY.as_millis(),
+            retry_config
+                .get_connect_timeout()
+                .expect("retry config always has a connect timeout")
+                .as_millis(),
+            Self::error_chain(&error)
+        );
+        sleep(CONNECT_RETRY_DELAY).await;
+        Self::connect_without_tls(&retry_config).await
+    }
+
     async fn connect_with_tls(
         pg_config: &Config,
         tls_connector: MakeRustlsConnect,
@@ -699,6 +907,40 @@ impl PostgresDbConnection {
             }
         });
         Ok(client)
+    }
+
+    async fn connect_with_tls_retry(
+        pg_config: &Config,
+        tls_connector: MakeRustlsConnect,
+        ssl_mode: SslMode,
+    ) -> Result<Client, tokio_postgres::Error> {
+        let attempt_started = Instant::now();
+        let error = match Self::connect_with_tls(pg_config, tls_connector.clone()).await {
+            Ok(client) => return Ok(client),
+            Err(error) => error,
+        };
+        let attempt_elapsed = attempt_started.elapsed();
+        if attempt_elapsed > CONNECT_RETRY_MAX_FAILURE_ELAPSED
+            || !Self::should_retry_connect_error(&error)
+        {
+            return Err(error);
+        }
+
+        let retry_config = Self::config_for_connect_retry(pg_config);
+        warn!(
+            "[PostgreSQL] Transient connection failure, retrying: attempt=1/{} ssl_mode={:?} attempt_elapsed={}ms delay={}ms retry_timeout={}ms error_chain={}",
+            CONNECT_MAX_ATTEMPTS,
+            ssl_mode,
+            attempt_elapsed.as_millis(),
+            CONNECT_RETRY_DELAY.as_millis(),
+            retry_config
+                .get_connect_timeout()
+                .expect("retry config always has a connect timeout")
+                .as_millis(),
+            Self::error_chain(&error)
+        );
+        sleep(CONNECT_RETRY_DELAY).await;
+        Self::connect_with_tls(&retry_config, tls_connector).await
     }
 }
 
@@ -739,7 +981,11 @@ impl DbConnection for PostgresDbConnection {
             .host(&target.host)
             .port(target.port)
             .user(&config.username)
-            .password(&config.password);
+            .password(&config.password)
+            // TCP keepalive：空闲期让中间设备/NAT 看到 probe，尽早暴露被丢弃的死连接，
+            // 避免长时间挂机后第一次查询才挂在已死 socket 上（与 SSH/MySQL 侧 30s 对齐）。
+            .keepalives(true)
+            .keepalives_idle(std::time::Duration::from_secs(30));
 
         if let Some(ref db) = config.database {
             pg_config.dbname(db);
@@ -764,12 +1010,13 @@ impl DbConnection for PostgresDbConnection {
         let client = match ssl_mode {
             SslMode::Disable => {
                 let connect_without_tls_started = Instant::now();
-                let client = Self::connect_without_tls(&pg_config)
+                let client = Self::connect_without_tls_with_retry(&pg_config, ssl_mode)
                     .await
                     .map_err(|error| {
                         error!(
-                            "[PostgreSQL] Connection failed: {}",
-                            Self::postgres_error_message(&error)
+                            "[PostgreSQL] Connection failed: {} (error_chain={})",
+                            Self::postgres_error_message(&error),
+                            Self::error_chain(&error)
                         );
                         Self::connection_error(error)
                     })?;
@@ -787,7 +1034,7 @@ impl DbConnection for PostgresDbConnection {
                     tls_connector_started.elapsed().as_millis()
                 );
                 let tls_connect_started = Instant::now();
-                match Self::connect_with_tls(&pg_config, tls_connector).await {
+                match Self::connect_with_tls_retry(&pg_config, tls_connector, ssl_mode).await {
                     Ok(client) => {
                         info!(
                             "[PostgreSQL][Timing] connect_with_tls={}ms ssl_mode=Prefer",
@@ -798,8 +1045,9 @@ impl DbConnection for PostgresDbConnection {
                     Err(error) if Self::should_retry_without_tls(&error) => {
                         let error_message = Self::postgres_error_message(&error);
                         warn!(
-                            "[PostgreSQL] TLS connect failed in prefer mode, retrying without TLS: {}",
-                            error_message
+                            "[PostgreSQL] TLS connect failed in prefer mode, retrying without TLS: {} (error_chain={})",
+                            error_message,
+                            Self::error_chain(&error)
                         );
                         info!(
                             "[PostgreSQL][Timing] connect_with_tls_failed={}ms ssl_mode=Prefer reason={}",
@@ -807,15 +1055,16 @@ impl DbConnection for PostgresDbConnection {
                             error_message
                         );
                         let retry_started = Instant::now();
-                        let client = Self::connect_without_tls(&pg_config).await.map_err(
-                            |retry_error| {
+                        let client = Self::connect_without_tls_with_retry(&pg_config, ssl_mode)
+                            .await
+                            .map_err(|retry_error| {
                                 error!(
-                                    "[PostgreSQL] Non-TLS retry after TLS failure also failed: {}",
-                                    Self::postgres_error_message(&retry_error)
+                                    "[PostgreSQL] Non-TLS retry after TLS failure also failed: {} (error_chain={})",
+                                    Self::postgres_error_message(&retry_error),
+                                    Self::error_chain(&retry_error)
                                 );
                                 Self::connection_error(retry_error)
-                            },
-                        )?;
+                            })?;
                         info!(
                             "[PostgreSQL][Timing] retry_without_tls={}ms ssl_mode=Prefer",
                             retry_started.elapsed().as_millis()
@@ -824,8 +1073,9 @@ impl DbConnection for PostgresDbConnection {
                     }
                     Err(error) => {
                         error!(
-                            "[PostgreSQL] Connection failed: {}",
-                            Self::postgres_error_message(&error)
+                            "[PostgreSQL] Connection failed: {} (error_chain={})",
+                            Self::postgres_error_message(&error),
+                            Self::error_chain(&error)
                         );
                         return Err(Self::connection_error(error));
                     }
@@ -840,12 +1090,13 @@ impl DbConnection for PostgresDbConnection {
                     ssl_mode
                 );
                 let tls_connect_started = Instant::now();
-                let client = Self::connect_with_tls(&pg_config, tls_connector)
+                let client = Self::connect_with_tls_retry(&pg_config, tls_connector, ssl_mode)
                     .await
                     .map_err(|error| {
                         error!(
-                            "[PostgreSQL] Connection failed: {}",
-                            Self::postgres_error_message(&error)
+                            "[PostgreSQL] Connection failed: {} (error_chain={})",
+                            Self::postgres_error_message(&error),
+                            Self::error_chain(&error)
                         );
                         Self::connection_error(error)
                     })?;
@@ -920,12 +1171,8 @@ impl DbConnection for PostgresDbConnection {
                     continue;
                 }
 
-                let sql_to_execute = apply_query_max_rows(
-                    plugin.name(),
-                    sql,
-                    options.max_rows,
-                    plugin.is_query_statement(sql),
-                );
+                let sql_to_execute = plugin.apply_query_max_rows(sql, options.max_rows);
+                let sql_to_execute = normalize_postgres_compatibility_sql(sql_to_execute.as_ref());
                 let sql_to_execute = sql_to_execute.as_ref();
                 let sql_preview = if sql_to_execute.len() > 200 {
                     format!("{}...", truncate_str(sql_to_execute, 200))
@@ -1103,12 +1350,8 @@ impl DbConnection for PostgresDbConnection {
                     statements.len()
                 );
                 let start = Instant::now();
-                let sql_to_execute = apply_query_max_rows(
-                    plugin.name(),
-                    sql,
-                    options.max_rows,
-                    plugin.is_query_statement(sql),
-                );
+                let sql_to_execute = plugin.apply_query_max_rows(sql, options.max_rows);
+                let sql_to_execute = normalize_postgres_compatibility_sql(sql_to_execute.as_ref());
                 let sql_to_execute = sql_to_execute.as_ref();
                 let sql_preview = if sql_to_execute.len() > 200 {
                     format!("{}...", truncate_str(sql_to_execute, 200))
@@ -1229,6 +1472,16 @@ impl DbConnection for PostgresDbConnection {
             results.len()
         );
         Ok(results)
+    }
+
+    /// tokio-postgres 的请求通道已关 = 连接任务已退出，语句必然尚未发出。
+    /// 这是 PG 侧"发送前断连"唯一可信的信号：执行后的 `connection closed`
+    /// 文案无法区分"请求通道关（未发出）"与"等待响应时连接任务退出（可能已
+    /// 执行）"。锁被长语句占用时返回 `None`，探测退回文案判定。
+    fn connection_closed_locally(&self) -> Option<bool> {
+        let guard = self.client.try_lock().ok()?;
+        let client = guard.as_ref()?;
+        Some(client.is_closed())
     }
 
     async fn query(&self, query: &str) -> Result<SqlResult, DbError> {
@@ -1424,12 +1677,9 @@ impl DbConnection for PostgresDbConnection {
                     };
 
                     current += 1;
-                    let sql_to_execute = apply_query_max_rows(
-                        plugin.name(),
-                        &sql,
-                        options.max_rows,
-                        plugin.is_query_statement(&sql),
-                    );
+                    let sql_to_execute = plugin.apply_query_max_rows(&sql, options.max_rows);
+                    let sql_to_execute =
+                        normalize_postgres_compatibility_sql(sql_to_execute.as_ref());
                     let sql_to_execute = sql_to_execute.as_ref();
                     let sql_preview = if sql_to_execute.len() > 200 {
                         format!("{}...", truncate_str(sql_to_execute, 200))
@@ -1567,12 +1817,9 @@ impl DbConnection for PostgresDbConnection {
                     };
 
                     current += 1;
-                    let sql_to_execute = apply_query_max_rows(
-                        plugin.name(),
-                        &sql,
-                        options.max_rows,
-                        plugin.is_query_statement(&sql),
-                    );
+                    let sql_to_execute = plugin.apply_query_max_rows(&sql, options.max_rows);
+                    let sql_to_execute =
+                        normalize_postgres_compatibility_sql(sql_to_execute.as_ref());
                     let sql_to_execute = sql_to_execute.as_ref();
                     let sql_preview = if sql_to_execute.len() > 200 {
                         format!("{}...", truncate_str(sql_to_execute, 200))
@@ -1682,12 +1929,9 @@ impl DbConnection for PostgresDbConnection {
 
                 for (index, sql) in statements.into_iter().enumerate() {
                     let current = index + 1;
-                    let sql_to_execute = apply_query_max_rows(
-                        plugin.name(),
-                        &sql,
-                        options.max_rows,
-                        plugin.is_query_statement(&sql),
-                    );
+                    let sql_to_execute = plugin.apply_query_max_rows(&sql, options.max_rows);
+                    let sql_to_execute =
+                        normalize_postgres_compatibility_sql(sql_to_execute.as_ref());
                     let sql_to_execute = sql_to_execute.as_ref();
                     let sql_preview = if sql_to_execute.len() > 200 {
                         format!("{}...", truncate_str(sql_to_execute, 200))
@@ -1801,12 +2045,9 @@ impl DbConnection for PostgresDbConnection {
             } else {
                 for (index, sql) in statements.into_iter().enumerate() {
                     let current = index + 1;
-                    let sql_to_execute = apply_query_max_rows(
-                        plugin.name(),
-                        &sql,
-                        options.max_rows,
-                        plugin.is_query_statement(&sql),
-                    );
+                    let sql_to_execute = plugin.apply_query_max_rows(&sql, options.max_rows);
+                    let sql_to_execute =
+                        normalize_postgres_compatibility_sql(sql_to_execute.as_ref());
                     let sql_to_execute = sql_to_execute.as_ref();
                     let sql_preview = if sql_to_execute.len() > 200 {
                         format!("{}...", truncate_str(sql_to_execute, 200))
@@ -1946,6 +2187,35 @@ mod tests {
         assert_eq!(decode_numeric(&small_fraction).unwrap(), "0.00001234");
     }
 
+    #[test]
+    fn normalize_postgres_compatibility_sql_removes_character_length_suffix() {
+        assert_eq!(
+            normalize_postgres_compatibility_sql(
+                "CREATE TABLE city (a varchar(20 char), b CHARACTER VARYING ( 30 CHAR ), c char(4 char), d character(5 CHAR));"
+            ),
+            "CREATE TABLE city (a varchar(20), b CHARACTER VARYING ( 30), c char(4), d character(5));"
+        );
+    }
+
+    #[test]
+    fn normalize_postgres_compatibility_sql_preserves_opaque_regions() {
+        let sql = r#"
+            -- varchar(20 char)
+            CREATE TABLE "varchar(20 char)" ("value" varchar(20 byte));
+            /* character(10 char) */
+            INSERT INTO t VALUES ('varchar(30 char)', $$character varying(40 char)$$);
+        "#;
+
+        assert_eq!(normalize_postgres_compatibility_sql(sql), sql);
+    }
+
+    #[test]
+    fn normalize_postgres_compatibility_sql_requires_character_length_form() {
+        let sql = "varchar(20 byte) varchar(20) varchar(20 chars) myvarchar(20 char)";
+
+        assert_eq!(normalize_postgres_compatibility_sql(sql), sql);
+    }
+
     #[derive(Debug)]
     struct DummyVerifier;
 
@@ -1998,6 +2268,7 @@ mod tests {
             sid: None,
             workspace_id: None,
             proxy: None,
+            credential_reference: None,
             extra_params: extra_params
                 .iter()
                 .map(|(key, value)| (key.to_string(), value.to_string()))
@@ -2076,6 +2347,81 @@ mod tests {
         let error = std::io::Error::other("password authentication failed for user postgres");
 
         assert!(!PostgresDbConnection::should_retry_without_tls(&error));
+    }
+
+    #[test]
+    fn transient_connect_errors_include_early_disconnects() {
+        for error in [
+            std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "early eof"),
+            std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "connection reset by peer",
+            ),
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "operation timed out"),
+        ] {
+            assert!(PostgresDbConnection::is_transient_connect_error(&error));
+        }
+    }
+
+    #[test]
+    fn transient_connect_errors_include_tokio_postgres_io_message() {
+        let error = std::io::Error::other("error communicating with the server");
+
+        assert!(PostgresDbConnection::is_transient_connect_error(&error));
+    }
+
+    #[test]
+    fn transient_connect_errors_exclude_authentication_failures() {
+        let error = std::io::Error::other("password authentication failed for user postgres");
+
+        assert!(!PostgresDbConnection::is_transient_connect_error(&error));
+    }
+
+    #[test]
+    fn connect_retry_caps_long_configured_timeout() {
+        let mut config = Config::new();
+        config.connect_timeout(Duration::from_secs(40));
+
+        let retry_config = PostgresDbConnection::config_for_connect_retry(&config);
+
+        assert_eq!(
+            retry_config.get_connect_timeout(),
+            Some(&CONNECT_RETRY_ATTEMPT_TIMEOUT)
+        );
+    }
+
+    #[test]
+    fn connect_retry_preserves_shorter_configured_timeout() {
+        let mut config = Config::new();
+        let configured_timeout = Duration::from_secs(2);
+        config.connect_timeout(configured_timeout);
+
+        let retry_config = PostgresDbConnection::config_for_connect_retry(&config);
+
+        assert_eq!(
+            retry_config.get_connect_timeout(),
+            Some(&configured_timeout)
+        );
+    }
+
+    #[test]
+    fn connect_retry_adds_timeout_when_not_configured() {
+        let config = Config::new();
+
+        let retry_config = PostgresDbConnection::config_for_connect_retry(&config);
+
+        assert_eq!(
+            retry_config.get_connect_timeout(),
+            Some(&CONNECT_RETRY_ATTEMPT_TIMEOUT)
+        );
+    }
+
+    #[test]
+    fn error_chain_includes_nested_cause() {
+        let source = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "early eof");
+        let error = std::io::Error::other(source);
+
+        assert_eq!(PostgresDbConnection::error_chain(&error), "early eof");
     }
 
     #[test]

@@ -1,8 +1,8 @@
 use std::{fs, sync::Arc};
 
 use crate::extension::{
-    AcpAgentExtensionProvider, CompositeExtensionProvider, DatabaseDriverExtensionProvider,
-    ExtensionKind, ExtensionRegistry, ExtensionSummary, LanguageExtensionProvider,
+    CompositeExtensionProvider, DatabaseDriverExtensionProvider, ExtensionKind, ExtensionRegistry,
+    ExtensionSummary, LanguageExtensionProvider,
 };
 use crate::extension_downloader::{
     MarketplaceManifest, detect_package_kind, install_from_staging_generic,
@@ -23,6 +23,7 @@ fn marketplace_manifest_accepts_v2_universal_language_artifact() {
                 "release_tag": "rust-v0.24.0",
                 "description": "Rust syntax",
                 "file_extensions": ["rs"],
+                "screenshots": ["screenshots/rust-1.png", "https://cdn.example.test/rust-2.png"],
                 "artifacts": {
                     "universal": {
                         "file": "rust-universal.tar.gz",
@@ -34,7 +35,7 @@ fn marketplace_manifest_accepts_v2_universal_language_artifact() {
     )
     .unwrap();
 
-    let entries = manifest.into_entries();
+    let mut entries = manifest.into_entries();
 
     assert_eq!(1, entries.len());
     assert_eq!("rust", entries[0].id);
@@ -45,6 +46,27 @@ fn marketplace_manifest_accepts_v2_universal_language_artifact() {
     assert_eq!(
         "rust-universal.tar.gz",
         entries[0].artifacts["universal"].file
+    );
+    // 解析前：保留 manifest 原始声明（相对路径 + 绝对 URL 混合）。
+    assert_eq!(
+        vec![
+            "screenshots/rust-1.png".to_string(),
+            "https://cdn.example.test/rust-2.png".to_string()
+        ],
+        entries[0].screenshots
+    );
+
+    // 解析后：相对路径基于 manifest 所在目录补全，绝对 URL 原样保留。
+    entries[0].resolve_downloads_for_test(
+        "https://example.test/extensions/extension-manifest.json",
+        "https://github.com/feigeCode/navop-extensions/releases/download/manifest/extension-manifest.json",
+    );
+    assert_eq!(
+        vec![
+            "https://example.test/extensions/screenshots/rust-1.png".to_string(),
+            "https://cdn.example.test/rust-2.png".to_string()
+        ],
+        entries[0].screenshots
     );
 }
 
@@ -155,10 +177,6 @@ fn detect_package_kind_identifies_language_database_composite() {
     fs::create_dir_all(&composite_dir).unwrap();
     fs::write(composite_dir.join("extension.json"), "{}").unwrap();
 
-    let acp_agent_dir = tmp.path().join("acp_agent");
-    fs::create_dir_all(&acp_agent_dir).unwrap();
-    fs::write(acp_agent_dir.join("acp_agent.json"), "{}").unwrap();
-
     assert_eq!(
         ExtensionKind::Language,
         detect_package_kind(&language_dir).unwrap()
@@ -170,10 +188,6 @@ fn detect_package_kind_identifies_language_database_composite() {
     assert_eq!(
         ExtensionKind::Composite,
         detect_package_kind(&composite_dir).unwrap()
-    );
-    assert_eq!(
-        ExtensionKind::AcpAgent,
-        detect_package_kind(&acp_agent_dir).unwrap()
     );
 }
 
@@ -258,35 +272,6 @@ fn install_from_staging_generic_installs_database_driver() {
     );
     assert!(root.join("database_drivers/fake_pg/driver.json").exists());
     assert!(root.join("database_drivers/fake_pg/driver-bin").exists());
-}
-
-#[test]
-fn install_from_staging_generic_installs_acp_agent() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let root = tmp.path().join("extensions");
-    let staging = tmp.path().join("staging");
-    fs::create_dir_all(staging.join("bin")).unwrap();
-    fs::write(staging.join("bin/codex-acp"), b"#!/bin/sh\n").unwrap();
-    make_executable(&staging.join("bin/codex-acp"));
-    write_acp_agent_manifest(&staging);
-
-    let mut registry = ExtensionRegistry::new(root.clone());
-    registry.register_provider(Arc::new(AcpAgentExtensionProvider));
-
-    let summary = install_from_staging_generic(&staging, &registry, None).unwrap();
-
-    assert_eq!(
-        ExtensionSummary::new(
-            ExtensionKind::AcpAgent,
-            "codex",
-            "1.2.3",
-            root.join("acp_agents").join("codex")
-        )
-        .with_description("Codex ACP agent"),
-        summary
-    );
-    assert!(root.join("acp_agents/codex/acp_agent.json").exists());
-    assert!(root.join("acp_agents/codex/bin/codex-acp").exists());
 }
 
 #[test]
@@ -531,29 +516,6 @@ fn write_driver_manifest(dir: &std::path::Path, id: &str, name: &str) {
     .unwrap();
 }
 
-fn write_acp_agent_manifest(dir: &std::path::Path) {
-    fs::write(
-        dir.join("acp_agent.json"),
-        r#"{
-            "id": "codex",
-            "name": "Codex",
-            "description": "Codex ACP agent",
-            "version": "1.2.3",
-            "agents": [{
-                "id": "codex",
-                "name": "Codex",
-                "transport": {
-                    "type": "stdio",
-                    "command": "bin/codex-acp",
-                    "args": ["--stdio"],
-                    "env": { "CODEX_HOME": "test-home" }
-                }
-            }]
-        }"#,
-    )
-    .unwrap();
-}
-
 fn write_language_bundle_staging(staging: &std::path::Path) {
     fs::create_dir_all(staging.join("rust")).unwrap();
     fs::create_dir_all(staging.join("javascript")).unwrap();
@@ -581,18 +543,6 @@ fn write_language_bundle_staging(staging: &std::path::Path) {
     fs::write(staging.join("javascript/parser.wasm"), [0u8; 4]).unwrap();
 }
 
-#[cfg(unix)]
-fn make_executable(path: &std::path::Path) {
-    use std::os::unix::fs::PermissionsExt;
-
-    let mut permissions = fs::metadata(path).unwrap().permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(path, permissions).unwrap();
-}
-
-#[cfg(not(unix))]
-fn make_executable(_path: &std::path::Path) {}
-
 fn write_composite_manifest(dir: &std::path::Path, id: &str, permission: &str) {
     fs::write(
         dir.join("extension.json"),
@@ -608,4 +558,53 @@ fn write_composite_manifest(dir: &std::path::Path, id: &str, permission: &str) {
         ),
     )
     .unwrap();
+}
+
+#[test]
+fn resolved_download_urls_include_the_cnb_mirror() {
+    let manifest: MarketplaceManifest = serde_json::from_str(
+        r#"{
+            "schema_version": 2,
+            "release_version": "2026.11",
+            "extensions": [{
+                "id": "clickhouse",
+                "kind": "database_driver",
+                "name": "ClickHouse",
+                "version": "0.1.0",
+                "release_tag": "clickhouse-v0.1.0",
+                "description": "ClickHouse driver",
+                "artifacts": {
+                    "universal": {
+                        "file": "clickhouse-driver-aarch64-apple-darwin.tar.gz",
+                        "sha256": "abc"
+                    }
+                }
+            }]
+        }"#,
+    )
+    .unwrap();
+    let mut entries = manifest.into_entries();
+    entries[0].resolve_downloads_for_test(
+        "https://cdn.example.test/updates/extensions/manifest.json",
+        "https://github.com/feigeCode/navop-extensions/releases/download/clickhouse-v0.1.0/extension-manifest.json",
+    );
+
+    let urls = entries[0].download_urls();
+    assert!(
+        urls.iter()
+            .any(|url| url.starts_with("https://cnb.cool/navop-dev/navop-extensions/")),
+        "候选地址里应带 CNB 镜像: {urls:?}"
+    );
+    assert!(
+        urls.iter()
+            .any(|url| url.contains("github.com/feigeCode/navop-extensions")),
+        "候选地址里应保留 GitHub 镜像: {urls:?}"
+    );
+    assert_eq!(
+        entries[0].asset_url().as_deref(),
+        Some(
+            "https://cdn.example.test/updates/extensions/clickhouse/0.1.0/clickhouse-driver-aarch64-apple-darwin.tar.gz"
+        ),
+        "默认（自动）仍优先 R2"
+    );
 }

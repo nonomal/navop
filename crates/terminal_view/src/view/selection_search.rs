@@ -51,19 +51,15 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // 如果侧边栏有激活的面板，按 Escape 关闭它
-        if self.sidebar.read(cx).active_panel().is_some() {
+        // 如果侧边栏有激活的面板且焦点在侧边栏上（例如面板输入框），按 Escape 关闭它。
+        // 终端聚焦时 Escape 属于终端本身，必须继续往下走并发送给 PTY，
+        // 否则面板打开期间 vim 等程序永远收不到 Escape。
+        if self.sidebar.read(cx).active_panel().is_some()
+            && self.sidebar.read(cx).focus_handle(cx).is_focused(window)
+        {
             self.sidebar.update(cx, |sidebar, cx| {
                 sidebar.set_active_panel(None, cx);
             });
-            // 清除搜索
-            self.sidebar.update(cx, |sidebar, cx| {
-                sidebar.set_search_value("", window, cx);
-            });
-            if let Some(search) = self.addon_manager.get_as_mut::<SearchAddon>("search") {
-                search.clear();
-            }
-            self.invalidate_terminal_searches();
             cx.notify();
             return;
         }
@@ -84,39 +80,61 @@ impl TerminalView {
         );
     }
 
+    pub(super) fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_open = true;
+        let focus_handle = self.search_input.read(cx).focus_handle(cx);
+        focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn close_terminal_search(
+        &mut self,
+        _: &CloseTerminalSearch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_search(window, cx);
+    }
+
+    pub(super) fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.search_open {
+            return;
+        }
+        self.search_open = false;
+        let search_input = self.search_input.clone();
+        search_input.update(cx, |input, cx| input.set_value("", window, cx));
+        if let Some(search) = self.addon_manager.get_as_mut::<SearchAddon>("search") {
+            search.clear();
+        }
+        self.invalidate_terminal_searches();
+        // 浮层卸载前把焦点还给终端，避免后续快捷键和终端输入丢失。
+        self.focus_terminal(window, cx);
+        cx.notify();
+    }
+
     pub(super) fn search_forward(
         &mut self,
         _: &SearchForward,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // 如果侧边栏设置面板未激活，则激活它
-        if self.sidebar.read(cx).active_panel() != Some(SidebarPanel::Settings) {
-            self.sidebar.update(cx, |sidebar, cx| {
-                sidebar.set_active_panel(Some(SidebarPanel::Settings), cx);
-            });
-            cx.notify();
+        if !self.search_open {
+            self.open_search(window, cx);
             return;
         }
-        // 执行向前搜索
         self.search_forward_internal(cx);
     }
 
     pub(super) fn search_backward(
         &mut self,
         _: &SearchBackward,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // 如果侧边栏设置面板未激活，则激活它
-        if self.sidebar.read(cx).active_panel() != Some(SidebarPanel::Settings) {
-            self.sidebar.update(cx, |sidebar, cx| {
-                sidebar.set_active_panel(Some(SidebarPanel::Settings), cx);
-            });
-            cx.notify();
+        if !self.search_open {
+            self.open_search(window, cx);
             return;
         }
-        // 执行向后搜索
         self.search_backward_internal(cx);
     }
 
@@ -124,6 +142,21 @@ impl TerminalView {
         let changed = if let Some(search) = self.addon_manager.get_as_mut::<SearchAddon>("search") {
             search
                 .set_pattern(pattern)
+                .map_err(|e| anyhow::anyhow!("{}", e))?;
+            true
+        } else {
+            false
+        };
+        if changed {
+            self.invalidate_terminal_searches();
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_search_options(&mut self, options: TerminalSearchOptions) -> Result<()> {
+        let changed = if let Some(search) = self.addon_manager.get_as_mut::<SearchAddon>("search") {
+            search
+                .set_options(options)
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
             true
         } else {

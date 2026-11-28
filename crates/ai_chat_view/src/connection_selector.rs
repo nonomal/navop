@@ -5,10 +5,11 @@ use gpui::{
     Render, Styled, Window, div,
 };
 use gpui_component::{
-    ActiveTheme, Icon, IconName, Sizable,
+    ActiveTheme, Icon, Sizable,
     button::{Button, ButtonVariants},
     h_flex, v_flex,
 };
+use one_assets::IconName;
 use one_core::storage::{ConnectionType, StoredConnection};
 use rust_i18n::t;
 
@@ -125,9 +126,13 @@ fn connection_type_icon(conn_type: &ConnectionType) -> Icon {
         ConnectionType::Database => IconName::Database.mono(),
         ConnectionType::Redis => IconName::Database.mono(),
         ConnectionType::MongoDB => IconName::Database.mono(),
+        ConnectionType::Mqtt => Icon::default().path(one_core::storage::NAVOP_MQTT_LINE_ICON),
         ConnectionType::SshSftp => IconName::Terminal.mono(),
+        ConnectionType::Ftp => IconName::Network.mono(),
         ConnectionType::Serial => IconName::SquareTerminal.mono(),
+        ConnectionType::Telnet => IconName::SquareTerminal.mono(),
         ConnectionType::PortForwarding => IconName::Network.mono(),
+        ConnectionType::Extension => IconName::ExtensionsLine.mono(),
         ConnectionType::All => IconName::GalleryVerticalEnd.mono(),
     }
 }

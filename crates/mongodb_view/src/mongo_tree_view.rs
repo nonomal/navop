@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use connection_form::credential::resolve_connection_for_runtime;
 use gpui::{
     AnyElement, App, AppContext, AsyncApp, ClipboardItem, Context, Entity, EventEmitter,
     FocusHandle, Focusable, InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
@@ -9,18 +10,20 @@ use gpui::{
     prelude::FluentBuilder, px, uniform_list,
 };
 use gpui_component::{
-    ActiveTheme, Icon, IconName, IconSize, Sizable, Size, WindowExt as _,
+    ActiveTheme, Icon, Sizable, Size, WindowExt as _,
     dialog::DialogButtonProps,
     h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{Editor, EditorState, Input, InputEvent, InputState, Textarea, TextareaState},
     menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
     notification::Notification,
     scroll::Scrollbar,
     spinner::Spinner,
     v_flex,
 };
+use one_assets::IconName;
 use one_core::gpui_tokio::Tokio;
 use one_core::storage::{ActiveConnections, StoredConnection};
+use one_ui::IconSize;
 use rust_i18n::t;
 use tracing::{error, info, warn};
 
@@ -202,6 +205,19 @@ impl MongoTreeView {
                 t!("MongoTree.connection_config_not_found", node_id = node_id).to_string()
             );
             return;
+        };
+        let connection = match resolve_connection_for_runtime(connection, cx) {
+            Ok(connection) => connection,
+            Err(error) => {
+                warn!(
+                    node_id,
+                    %error,
+                    "Failed to resolve MongoDB credentials before connecting"
+                );
+                self.error_nodes.insert(node_id, error);
+                cx.notify();
+                return;
+            }
         };
 
         info!(
@@ -694,9 +710,10 @@ impl MongoTreeView {
                 .button_props(
                     DialogButtonProps::default()
                         .ok_text(t!("Common.create").to_string())
-                        .cancel_text(t!("Common.cancel").to_string()),
+                        .cancel_text(t!("Common.cancel").to_string())
+                        .show_cancel(true),
                 )
-                .on_ok(move |_, window, cx| {
+                .on_ok(move |_, window, cx: &mut App| {
                     let name = input_for_ok.read(cx).text().to_string();
                     let name = name.trim().to_string();
                     if name.is_empty() {
@@ -770,9 +787,10 @@ impl MongoTreeView {
                 .button_props(
                     DialogButtonProps::default()
                         .ok_text(t!("Common.create").to_string())
-                        .cancel_text(t!("Common.cancel").to_string()),
+                        .cancel_text(t!("Common.cancel").to_string())
+                        .show_cancel(true),
                 )
-                .on_ok(move |_, window, cx| {
+                .on_ok(move |_, window, cx: &mut App| {
                     let database_name = db_input_for_ok.read(cx).text().to_string();
                     let database_name = database_name.trim().to_string();
                     let collection_name = collection_input_for_ok.read(cx).text().to_string();
@@ -826,7 +844,6 @@ impl MongoTreeView {
 
             dialog
                 .title(t!("MongoTree.delete_database_title").to_string())
-                .confirm()
                 .child(
                     v_flex()
                         .gap_2()
@@ -836,12 +853,14 @@ impl MongoTreeView {
                         )
                         .child(t!("Common.irreversible").to_string()),
                 )
+                .confirm()
                 .button_props(
                     DialogButtonProps::default()
                         .ok_text(t!("Common.delete").to_string())
-                        .cancel_text(t!("Common.cancel").to_string()),
+                        .cancel_text(t!("Common.cancel").to_string())
+                        .show_cancel(true),
                 )
-                .on_ok(move |_, window, cx| {
+                .on_ok(move |_, window, cx: &mut App| {
                     view_for_ok.update(cx, |view, cx| {
                         view.submit_drop_database(
                             connection_id_for_ok.clone(),
@@ -891,15 +910,14 @@ impl MongoTreeView {
         let connection_name = stored.name.clone();
         let connection_string = config.connection_string.clone();
         let connection_input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).multi_line(true).auto_grow(2, 4);
+            let mut state = TextareaState::new(window, cx).auto_grow(2, 4);
             state.set_value(connection_string.clone(), window, cx);
             state
         });
         let params_input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx)
-                .code_editor("json")
+            let mut state = EditorState::new(window, cx)
+                .language("json")
                 .line_number(false)
-                .rows(10)
                 .soft_wrap(true);
             state.set_value(params_json.clone(), window, cx);
             state
@@ -930,7 +948,7 @@ impl MongoTreeView {
                                         .text_sm()
                                         .child(t!("MongoTree.connection_string_label")),
                                 )
-                                .child(Input::new(&connection_input).w_full().disabled(true)),
+                                .child(Textarea::new(&connection_input).w_full().disabled(true)),
                         )
                         .child(
                             v_flex()
@@ -940,16 +958,17 @@ impl MongoTreeView {
                                         .text_sm()
                                         .child(t!("MongoTree.connection_params_label")),
                                 )
-                                .child(Input::new(&params_input).w_full().disabled(true)),
+                                .child(Editor::new(&params_input).w_full().disabled(true)),
                         ),
                 )
                 .confirm()
                 .button_props(
                     DialogButtonProps::default()
                         .ok_text(t!("MongoTree.copy_connection_string").to_string())
-                        .cancel_text(t!("Common.close").to_string()),
+                        .cancel_text(t!("Common.close").to_string())
+                        .show_cancel(true),
                 )
-                .on_ok(move |_, window, cx| {
+                .on_ok(move |_, window, cx: &mut App| {
                     cx.write_to_clipboard(ClipboardItem::new_string(connection_string.clone()));
                     window.push_notification(
                         Notification::success(t!("MongoTree.connection_string_copied").to_string())
@@ -1270,7 +1289,7 @@ impl MongoTreeView {
         let icon = Icon::new(icon_name).color().with_size(IconSize::Default);
 
         let indent = MONGO_TREE_INDENT * entry.depth;
-        let tree = cx.theme().geometry.tree;
+        let tree = one_ui::theme_geometry().tree;
         let click_node_id = node_id.clone();
         let view_for_click = cx.entity().clone();
         let view_for_double_click = cx.entity().clone();
@@ -1290,7 +1309,10 @@ impl MongoTreeView {
             .py_1()
             .cursor_pointer()
             .when(is_selected, |this| this.bg(cx.theme().list_active))
-            .when(!is_selected, |this| this.text_color(cx.theme().foreground))
+            .when(!is_selected, |this| {
+                this.text_color(cx.theme().foreground)
+                    .hover(|style| style.bg(cx.theme().foreground.opacity(0.06)))
+            })
             .on_mouse_down(MouseButton::Left, move |event, _window, cx| {
                 if event.click_count == 2 {
                     view_for_double_click.update(cx, |view, cx| {
@@ -1669,5 +1691,14 @@ mod tests {
 
         assert_eq!(selected_node.as_deref(), Some("mongo-2"));
         assert_eq!(context_menu_node_id, None);
+    }
+
+    #[test]
+    fn 侧栏行悬停在外壳灰面板上可见() {
+        let source = include_str!("mongo_tree_view.rs");
+        assert!(
+            source.contains("this.text_color(cx.theme().foreground)\n                    .hover(|style| style.bg(cx.theme().foreground.opacity(0.06)))"),
+            "Mongo 树行原本没有悬停反馈，面板灰上必须用前景色叠层"
+        );
     }
 }

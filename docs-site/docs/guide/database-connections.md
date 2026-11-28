@@ -1,6 +1,8 @@
 # 数据库连接
 
-Navop 内置支持 MySQL、PostgreSQL、SQLite、DuckDB、SQL Server、Oracle 和 ClickHouse，并可通过扩展增加达梦、金仓、GBase 8s、OceanBase、openGauss、IoTDB 等数据库。具体字段和能力取决于驱动与服务器版本。
+Navop 内置支持 MySQL、PostgreSQL、SQLite、DuckDB、SQL Server、Oracle、ClickHouse；TDengine 改为通过扩展市场安装的驱动提供（官方 taos WebSocket 驱动，经 taosAdapter :6041 连接，纯 Rust 无需本地 C 依赖），并可通过扩展增加达梦、金仓、GBase 8s、OceanBase、openGauss、IoTDB 等数据库。历史内置 TDengine 连接在打开时会提示安装对应驱动扩展。具体字段和能力取决于驱动与服务器版本。
+
+内置 Oracle 驱动依赖 [Oracle Instant Client](https://www.oracle.com/database/technologies/instant-client/downloads.html)；若不希望安装 Instant Client，可从扩展市场安装纯 Go Oracle 驱动。连接 Oracle 时可按需选择 Native 或 Go 驱动。
 
 ![数据库工作区](/images/database.png)
 
@@ -24,6 +26,8 @@ SQLite 和 DuckDB 可以直接选择本地文件，也可以通过系统文件�
 
 SSH 隧道可以引用已保存的 SSH/SFTP 连接，也可以手动填写跳板机。认证支持密码、私钥文件、私钥内容和 SSH Agent；需要时配置实际隧道目标，而不是默认假设数据库就在 SSH 主机本机。先测试 SSH，再测试数据库，有助于区分隧道与数据库错误。
 
+SSH 跳板机配置在禁用后仍会保留，便于快速重新启用，不必重新填写认证信息。
+
 ## SSL/TLS 与证书
 
 服务器要求加密时启用 SSL/TLS，并按驱动提供 CA、客户端证书、客户端私钥或验证模式。严格验证能防止连接到伪造服务器，生产环境不应为方便而长期关闭证书验证。主机名必须与证书匹配，系统时间错误也可能导致证书被判定无效。
@@ -35,6 +39,8 @@ SSH 隧道可以引用已保存的 SSH/SFTP 连接，也可以手动填写跳板
 Schema 过滤可自动隐藏系统对象、仅包含指定 Schema、排除指定 Schema，或显示全部。过滤只影响导航树的可见范围，不会改变账号权限，也不会阻止 SQL 直接访问被隐藏对象。排查“对象不存在”时同时检查当前数据库、当前 Schema、名称大小写和过滤规则。
 
 连接建立后，先浏览数据库与 Schema，再打开只读查询确认默认上下文。需要修改连接时先关闭依赖它的 SQL 编辑器、表数据页和比较任务，避免活动会话仍使用旧参数。
+
+外部驱动（走 IPC 的驱动）的请求超时按调用类别区分：查询、执行、游标、导入导出等用户操作默认 30 分钟，元数据与结构浏览类保持 30 秒。连接的高级设置里可填「请求超时（秒）」按连接覆盖类别默认值——留空跟随默认，填 0 表示不限制；慢库上的大查询或大导入可据此放宽，不必再担心被统一的 30 秒硬超时打断。
 
 ## 通用字段说明
 

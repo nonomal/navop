@@ -29,6 +29,11 @@ pub(super) enum PendingTerminalAction {
         accepts_live_input: bool,
         had_block_selection: bool,
     },
+    /// 复制完成后清空终端选区。
+    ///
+    /// 与 `ResolveClearSelection` 分开：后者在 VI 模式且无选区时会切换 VI 模式，
+    /// 而复制只应清掉选中背景，不能顺带改变模式或被当作 Escape。
+    ClearSelectionAfterCopy,
     SelectAll,
     ClearScreen,
 }
@@ -39,27 +44,23 @@ pub(super) struct PendingTerminalSearch {
     pub(super) repetitions: u16,
 }
 
-pub(super) struct SshMfaInput {
-    pub(super) prompt: String,
-    pub(super) echo: bool,
-    pub(super) input: Entity<InputState>,
-}
-
-pub(super) struct SshCredentialInputs {
-    pub(super) request: TerminalSshCredentialRequest,
-    pub(super) username: Option<Entity<InputState>>,
-    pub(super) password: Option<Entity<InputState>>,
-}
-
 #[derive(Clone)]
 pub(crate) enum TerminalDuplicateSource {
     Local(LocalConfig),
+    /// 由扩展声明的终端型连接启动的本地进程:带固定标题,退出后可按 Enter 重启。
+    Launched {
+        config: LocalConfig,
+        title: String,
+        /// 连接设置里选的图标;复制标签时一并带上。
+        icon: Option<Icon>,
+    },
     Ssh {
         connection: StoredConnection,
         working_dir: Option<String>,
         sync_path_with_terminal: bool,
     },
     Serial(StoredConnection),
+    Telnet(StoredConnection),
 }
 
 #[derive(Clone)]
@@ -113,7 +114,7 @@ pub(super) fn terminal_tab_duplicate_supported(
     matches!(
         (source, live_connection_kind),
         (
-            Some(TerminalDuplicateSource::Local(_)),
+            Some(TerminalDuplicateSource::Local(_) | TerminalDuplicateSource::Launched { .. }),
             Some(TerminalConnectionKind::Local),
         ) | (
             Some(TerminalDuplicateSource::Ssh { .. }),
@@ -121,6 +122,9 @@ pub(super) fn terminal_tab_duplicate_supported(
         ) | (
             Some(TerminalDuplicateSource::Serial(_)),
             Some(TerminalConnectionKind::Serial),
+        ) | (
+            Some(TerminalDuplicateSource::Telnet(_)),
+            Some(TerminalConnectionKind::Telnet),
         )
     )
 }
@@ -130,13 +134,27 @@ impl TerminalView {
         let terminal = self.terminal.read(cx);
         live_terminal_input_supported(terminal.live_connection_kind())
             && terminal.ssh_credential_request().is_none()
+            && terminal.telnet_credential_request().is_none()
             && terminal.ssh_mfa_request().is_none()
             && terminal.host_key_verification_request().is_none()
+            && !terminal.is_locked()
+    }
+
+    /// 粘贴路径的实时终端模式。
+    ///
+    /// 代理到 `resolve_live_term_mode`（见 helpers.rs），集中维护
+    /// 「实时读取 + 快照回退」语义，避免各粘贴入口散落 try_lock。
+    pub(super) fn live_term_mode(&self, cx: &App) -> TermMode {
+        resolve_live_term_mode(
+            self.terminal.read(cx).term(),
+            self.terminal_frame_snapshot.mode,
+        )
     }
 
     pub(super) fn has_blocking_auth_prompt(&self, cx: &App) -> bool {
         let terminal = self.terminal.read(cx);
         terminal.ssh_credential_request().is_some()
+            || terminal.telnet_credential_request().is_some()
             || terminal.ssh_mfa_request().is_some()
             || terminal.host_key_verification_request().is_some()
     }
@@ -160,6 +178,8 @@ pub(super) fn terminal_duplicate_source_with_cwd(
             config.working_dir = Some(cwd);
             TerminalDuplicateSource::Local(config)
         }
+        // 启动参数是扩展声明的固定命令,复制时不改写工作目录。
+        launched @ TerminalDuplicateSource::Launched { .. } => launched,
         TerminalDuplicateSource::Ssh {
             connection,
             sync_path_with_terminal,
@@ -170,6 +190,7 @@ pub(super) fn terminal_duplicate_source_with_cwd(
             sync_path_with_terminal,
         },
         TerminalDuplicateSource::Serial(connection) => TerminalDuplicateSource::Serial(connection),
+        TerminalDuplicateSource::Telnet(connection) => TerminalDuplicateSource::Telnet(connection),
     }
 }
 
@@ -327,6 +348,10 @@ impl TerminalScrollbarHandle {
 }
 
 impl ScrollbarHandle for TerminalScrollbarHandle {
+    fn viewport_bounds(&self) -> Bounds<Pixels> {
+        Bounds::new(Point::default(), self.metrics.borrow().viewport_size)
+    }
+
     fn offset(&self) -> Point<Pixels> {
         let metrics = self.metrics.borrow();
         let line_height = metrics.line_height.max(px(1.0));

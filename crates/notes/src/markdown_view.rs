@@ -1,11 +1,14 @@
 use crate::markdown_file_store::MarkdownFileStore;
-use crate::markdown_mode::{editor_view_mode, focus_markdown_editor, switch_markdown_mode};
+use crate::markdown_mode::{
+    default_markdown_view_mode, editor_view_mode, focus_markdown_editor, markdown_view_mode,
+    switch_markdown_mode,
+};
 use crate::markdown_session::{MarkdownSession, MarkdownSessionState, MarkdownSyncState};
 use crate::notes_notifications::notify_operation_error;
 use crate::path_policy::remap_path;
 use crate::{DocumentDescriptor, MarkdownSaveMode, MarkdownViewMode, NotesView};
 use gpui::{AppContext, AsyncApp, Context, Window};
-use markdown_editor::{MarkdownEditor, MarkdownEditorEvent};
+use markdown_editor::{MarkdownEditor, MarkdownEditorEvent, ViewMode};
 use std::time::Duration;
 
 const MARKDOWN_SAVE_INTERVAL: Duration = Duration::from_secs(2);
@@ -19,12 +22,19 @@ impl NotesView {
     ) -> anyhow::Result<()> {
         let document_id = descriptor.document_id.clone();
         if !self.markdown_sessions.contains_key(&document_id) {
-            let mode = self
-                .tree
-                .markdown_view_modes
-                .get(&document_id)
-                .copied()
-                .unwrap_or_default();
+            // 没有记住过的文档用设置里的默认视图，而不是固定所见即所得（#132）；
+            // 纯文本文档（#429）没有所见即所得视图，固定用源码模式。
+            let configured_default =
+                one_core::settings::AppSettings::current(cx).notes_markdown_default_view_mode;
+            let mode = if descriptor.format.is_plain_text() {
+                MarkdownViewMode::Source
+            } else {
+                self.tree
+                    .markdown_view_modes
+                    .get(&document_id)
+                    .copied()
+                    .unwrap_or_else(|| default_markdown_view_mode(configured_default))
+            };
             self.tree
                 .markdown_view_modes
                 .entry(document_id.clone())
@@ -36,12 +46,14 @@ impl NotesView {
                 crate::markdown_renderer::markdown_editor_theme(self.resolved_editor_theme(cx)),
                 crate::markdown_renderer::block_render_provider(cx),
             );
+            let editor_file_path = descriptor.absolute_path.clone();
             let editor = cx.new(move |cx| {
                 let mut editor = MarkdownEditor::from_markdown_embedded_with_host(
                     cx,
                     snapshot.source,
                     host_services,
                 );
+                editor.set_file_path(editor_file_path, cx);
                 editor.set_view_mode(editor_view_mode(mode), cx);
                 editor
             });
@@ -75,6 +87,9 @@ impl NotesView {
         if let Some(session) = self.markdown_sessions.get(&document_id) {
             focus_markdown_editor(session, window, cx);
         }
+        if self.outline.is_visible() {
+            self.refresh_markdown_outline(cx);
+        }
         Ok(())
     }
 
@@ -102,7 +117,12 @@ impl NotesView {
         if let Some(epoch) = schedule_epoch {
             self.schedule_markdown_auto_save(document_id.to_owned(), epoch, window, cx);
         }
-        if sync_state_changed {
+        let outline_changed = if self.outline.is_visible() {
+            self.refresh_markdown_outline(cx)
+        } else {
+            false
+        };
+        if sync_state_changed || outline_changed {
             cx.notify();
         }
     }
@@ -255,16 +275,32 @@ impl NotesView {
         .detach();
     }
 
-    pub(crate) fn toggle_markdown_mode(
+    /// 直接切换到指定视图模式（工具栏按钮入口），重复选择同一模式为 no-op。
+    pub(crate) fn set_markdown_mode(
         &mut self,
-        document_id: String,
+        document_id: &str,
+        mode: MarkdownViewMode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(mode) = self.switch_markdown_session(&document_id, window, cx) else {
+        if self.is_plain_text_document(document_id) && mode != MarkdownViewMode::Source {
             return;
-        };
-        self.tree.markdown_view_modes.insert(document_id, mode);
+        }
+        let current = self
+            .markdown_sessions
+            .get(document_id)
+            .map(|session| session.state.mode);
+        if current == Some(mode) || current.is_none() {
+            return;
+        }
+        let session = self
+            .markdown_sessions
+            .get_mut(document_id)
+            .expect("checked above");
+        switch_markdown_mode(session, mode, window, cx);
+        self.tree
+            .markdown_view_modes
+            .insert(document_id.to_owned(), mode);
         if let Some(storage) = self.storage.as_ref()
             && let Err(error) = storage.save_state(&self.tree.to_ui_state())
         {
@@ -273,25 +309,45 @@ impl NotesView {
         cx.notify();
     }
 
-    fn switch_markdown_session(
+    /// 纯文本文档（issue #429）：没有 Markdown 渲染，只保留源码编辑视图。
+    pub(crate) fn is_plain_text_document(&self, document_id: &str) -> bool {
+        self.markdown_sessions
+            .get(document_id)
+            .and_then(|session| session.relative_path.extension())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("txt"))
+    }
+
+    pub(crate) fn markdown_editor_view_mode_changed(
         &mut self,
         document_id: &str,
+        mode: ViewMode,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<MarkdownViewMode> {
-        let session = self.markdown_sessions.get_mut(document_id)?;
-        let mode = match session.state.mode {
-            MarkdownViewMode::Source => MarkdownViewMode::Wysiwyg,
-            MarkdownViewMode::Wysiwyg => MarkdownViewMode::Source,
+    ) {
+        let Some(session) = self.markdown_sessions.get_mut(document_id) else {
+            return;
         };
-        switch_markdown_mode(session, mode, window, cx);
-        Some(mode)
+        let mapped = markdown_view_mode(mode);
+        if session.state.mode == mapped {
+            return;
+        }
+        session.state.set_mode(mapped);
+        self.tree
+            .markdown_view_modes
+            .insert(document_id.to_owned(), mapped);
+        if let Some(storage) = self.storage.as_ref()
+            && let Err(error) = storage.save_state(&self.tree.to_ui_state())
+        {
+            notify_operation_error(window, cx, error);
+        }
+        cx.notify();
     }
 
     pub(crate) fn remap_markdown_sessions(
         &mut self,
         old: &std::path::Path,
         new: &std::path::Path,
+        cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
         let updates = self
             .markdown_sessions
@@ -302,8 +358,13 @@ impl NotesView {
         for (id, relative_path) in updates {
             let absolute_path = self.storage()?.descriptor(&relative_path)?.absolute_path;
             if let Some(session) = self.markdown_sessions.get_mut(&id) {
-                session.store.set_path(absolute_path)?;
+                session.store.set_path(absolute_path.clone())?;
                 session.relative_path = relative_path;
+                // 重命名后同步编辑器绑定的文件路径，保证相对路径图片引用
+                // 仍以新路径的父目录为基准解析。
+                session
+                    .editor
+                    .update(cx, |editor, cx| editor.set_file_path(absolute_path, cx));
             }
         }
         Ok(())
@@ -342,6 +403,9 @@ fn subscribe_markdown_changes(
         move |view, _, event: &MarkdownEditorEvent, window, cx| match event {
             MarkdownEditorEvent::Changed { revision } => {
                 view.markdown_document_changed(&document_id, *revision, window, cx);
+            }
+            MarkdownEditorEvent::ViewModeChanged { mode } => {
+                view.markdown_editor_view_mode_changed(&document_id, *mode, window, cx);
             }
         },
     )

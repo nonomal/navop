@@ -6,7 +6,11 @@ Table data views provide paging, filtering, copying, and row editing. Committing
 
 Open Data from a table or view and use paging to control load. Search on the current page filters only rows already loaded; use SQL for server-wide filtering or aggregation. Refresh to read the latest server state.
 
-Keep page size and maximum rows reasonable for large tables. Whether a view is editable depends on the database and view definition; use the base table or explicit SQL when it is read-only.
+Press Cmd/Ctrl+F while browsing to open the find bar: matched cells get an outlined highlight, and Cmd/Ctrl+G / Cmd/Ctrl+Shift+G jump between matches and scroll the hit column into view. Hits are re-scanned after paging or refresh. Finding highlights matches — it never filters or modifies data.
+
+Choose "View selected record as JSON" from a record's context menu to inspect every field and nested structure in a read-only window; this helps with JSON columns or wide tables, and you can return to the large-text editor to edit. Press F5 to re-read the current table data and Ctrl+S to submit local changes, matching the toolbar buttons; still open SQL Preview before submitting.
+
+Wide tables can hide columns via the column-header dropdown that selects visible fields. Field filtering affects display only; exports and SQL preview still use the full column set. Keep page size and maximum rows reasonable for large tables. Whether a view is editable depends on the database and view definition; use the base table or explicit SQL when it is read-only.
 
 ## Edit values correctly
 
@@ -18,7 +22,7 @@ New rows can be entered from scratch or cloned. Change primary and unique fields
 
 Local row changes remain pending until submitted. Before deleting, confirm the count and primary keys, especially while sorted, paged, or filtered. Tables without a stable key may not be safe for single-row editing.
 
-If the selection is wrong, discard pending changes before submission. Production deletions should use a controlled query, transaction, and backup rather than relying on manual recovery.
+If the selection is wrong, discard pending changes before submission. Selecting multiple cells enables batch editing, applying one value to every selected cell at once — useful for normalizing status or category fields. Production deletions should use a controlled query, transaction, and backup rather than relying on manual recovery.
 
 ## Preview SQL and submit
 

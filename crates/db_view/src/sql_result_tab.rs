@@ -10,24 +10,30 @@ use gpui::{
     UniformListScrollHandle, Window, div, px, uniform_list,
 };
 use gpui_component::{
-    ActiveTheme, Icon, IconName, Sizable, Size, StyledExt,
+    ActiveTheme, Icon, Sizable, Size, StyledExt,
     button::{Button, ButtonVariants},
     clipboard::Clipboard,
     h_flex,
     popover::Popover,
     progress::Progress,
-    scroll::{ScrollableElement, Scrollbar, ScrollbarShow},
+    scroll::{ScrollableElement, Scrollbar, ScrollbarMode},
     spinner::Spinner,
     tab::{Tab, TabBar},
     v_flex,
 };
+use one_assets::IconName;
 use one_ui::edit_table::Column;
 use smol::Timer;
 use tracing::log::error;
 
+use crate::sidebar::execution_history::ExecutionContext;
+use crate::sidebar::execution_history_panel::ExecutionHistoryPanel;
 use crate::table_data::cell_preview_host::CellPreviewHost;
 use crate::table_data::data_grid::{DataGrid, DataGridConfig, DataGridUsage};
 use ai_chat_view::AskAiButton;
+use db::cache_manager::{GlobalNodeCache, SchemaInvalidationPlan, SchemaInvalidationScope};
+use db::sql_editor::execution::SqlExecutionResultSource;
+use one_core::connection_notifier::{ConnectionDataEvent, GlobalConnectionNotifier};
 use one_core::gpui_tokio::Tokio;
 use one_core::settings::AppSettings;
 use parking_lot::Mutex;
@@ -46,6 +52,7 @@ pub struct SqlResultTab {
     pub rows_count: String,
     pub data_grid: Option<Entity<DataGrid>>,
     pub content: Option<Entity<CellPreviewHost>>,
+    pub source: SqlExecutionResultSource,
 }
 
 /// 执行状态
@@ -54,6 +61,7 @@ pub enum ExecutionState {
     Idle,
     Executing { current: usize, total: usize },
     Completed,
+    Cancelled,
 }
 
 /// 语句列表项 - 用于虚拟滚动列表
@@ -81,6 +89,7 @@ struct ResultExecutionContext {
     schema: Option<String>,
     session_id: Option<String>,
     database_type: one_core::storage::DatabaseType,
+    source: SqlExecutionResultSource,
 }
 
 struct ResultsBatchUpdate {
@@ -103,6 +112,53 @@ pub(crate) struct SessionSqlRun {
     pub database: Option<String>,
     pub schema: Option<String>,
     pub database_type: one_core::storage::DatabaseType,
+    pub schema_invalidation: SessionSchemaInvalidation,
+    pub source: SqlExecutionResultSource,
+    /// 会话连接丢失信号（Auto 粘性会话用）。执行返回连接级错误时置位，
+    /// 编辑器下次执行前丢弃重建。`None` 表示调用方不关心（Manual 事务）。
+    pub connection_lost: Option<Arc<AtomicBool>>,
+}
+
+#[derive(Clone)]
+pub(crate) enum SessionSchemaInvalidation {
+    Immediate,
+    Deferred(Arc<Mutex<SchemaInvalidationPlan>>),
+}
+
+/// 按失效范围分类发射连接通知事件。
+///
+/// 数据级范围（TRUNCATE / 无 WHERE 的整表 DELETE）发 `TableDataCleared`，
+/// 让打开的表数据网格重新拉取；结构级范围发 `SchemaChanged`，触发树/元数据
+/// 刷新。与非流式执行路径（`emit_invalidation_scope_event`）保持同一语义。
+pub(crate) fn emit_invalidation_events(
+    cx: &mut AsyncApp,
+    notifier: Option<&GlobalConnectionNotifier>,
+    connection_id: &str,
+    scopes: Vec<SchemaInvalidationScope>,
+) {
+    let Some(notifier) = notifier else {
+        return;
+    };
+    let _ = cx.update(|cx| {
+        notifier.0.update(cx, |_, cx| {
+            for scope in scopes {
+                if let (true, Some(table)) = (scope.data_only, scope.table.as_deref()) {
+                    cx.emit(ConnectionDataEvent::TableDataCleared {
+                        connection_id: connection_id.to_string(),
+                        database: scope.database.clone(),
+                        schema: scope.schema.clone(),
+                        table: table.to_string(),
+                    });
+                } else {
+                    cx.emit(ConnectionDataEvent::SchemaChanged {
+                        connection_id: connection_id.to_string(),
+                        database: scope.database.clone(),
+                        schema: scope.schema.clone(),
+                    });
+                }
+            }
+        });
+    });
 }
 
 impl StatementListData {
@@ -200,6 +256,7 @@ pub struct SqlResultTabContainer {
     pub total_elapsed_ms: Entity<f64>,
     /// 执行开始时间，用于实时更新运行时间
     pub execution_start: Entity<Option<Instant>>,
+    execution_history: Entity<ExecutionHistoryPanel>,
     /// 停止计时器的标志
     timer_stop_flag: Arc<AtomicBool>,
     /// 当前执行的取消令牌
@@ -209,7 +266,11 @@ pub struct SqlResultTabContainer {
 }
 
 impl SqlResultTabContainer {
-    pub(crate) fn new(_window: &mut Window, cx: &mut Context<Self>) -> SqlResultTabContainer {
+    pub(crate) fn new(
+        execution_history: Entity<ExecutionHistoryPanel>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> SqlResultTabContainer {
         let result_tabs = cx.new(|_| vec![]);
         let active_result_tab = cx.new(|_| 0);
         let all_results = cx.new(|_| vec![]);
@@ -236,6 +297,7 @@ impl SqlResultTabContainer {
             show_errors_only,
             total_elapsed_ms,
             execution_start,
+            execution_history,
             timer_stop_flag,
             execution_cancellation,
             execution_generation,
@@ -264,58 +326,19 @@ impl SqlResultTabContainer {
         }
     }
 
-    /// 取消当前 SQL 执行。返回是否确实存在运行中的任务。
-    pub fn cancel_execution(&mut self, cx: &mut App) -> bool {
-        if !self.is_executing(cx) {
-            return false;
-        }
-
-        self.execution_generation.fetch_add(1, Ordering::SeqCst);
-        if let Some(cancellation) = self.execution_cancellation.lock().take() {
-            cancellation.cancel();
-        }
-        self.timer_stop_flag.store(true, Ordering::SeqCst);
-
-        let elapsed_ms = self
-            .execution_start
-            .read(cx)
-            .as_ref()
-            .map(|start| start.elapsed().as_millis() as f64);
+    /// 进入运行态：把结果面板切到“执行中”并强制可见，同时启动 100ms 计时任务。
+    ///
+    /// 计时任务让“运行时间”在结果返回前就持续走动，而不是等查询结束才显示耗时；
+    /// 界面立即出现加载指示，避免大查询期间被误认为执行没有生效。
+    fn enter_running_state(&mut self, started_at: Instant, cx: &mut App) {
         self.execution_start.update(cx, |start, cx| {
-            *start = None;
+            *start = Some(started_at);
             cx.notify();
         });
-        self.execution_state.update(cx, |state, cx| {
-            *state = ExecutionState::Completed;
+        self.total_elapsed_ms.update(cx, |elapsed, cx| {
+            *elapsed = 0.0;
             cx.notify();
         });
-        if let Some(elapsed_ms) = elapsed_ms {
-            self.total_elapsed_ms.update(cx, |elapsed, cx| {
-                *elapsed = elapsed_ms;
-                cx.notify();
-            });
-        }
-
-        true
-    }
-
-    pub fn handle_run_query(
-        &mut self,
-        sql: String,
-        connection_id: String,
-        current_database_value: Option<String>,
-        current_schema_value: Option<String>,
-        _window: &mut Window,
-        cx: &mut App,
-    ) {
-        let clone_self = self.clone();
-        let connection_id_clone = connection_id.clone();
-        let database_clone = current_database_value.clone();
-        let schema_clone = current_schema_value.clone();
-        let (generation, cancellation) = self.begin_execution();
-
-        self.clear_results(cx);
-
         self.execution_state.update(cx, |state, cx| {
             *state = ExecutionState::Executing {
                 current: 0,
@@ -323,28 +346,13 @@ impl SqlResultTabContainer {
             };
             cx.notify();
         });
-
         self.active_result_tab.update(cx, |active, cx| {
             *active = 0;
             cx.notify();
         });
         self.tab_scroll_handle.scroll_to_item(0);
-
         self.is_visible.update(cx, |visible, cx| {
             *visible = true;
-            cx.notify();
-        });
-
-        // 记录执行开始时间
-        let execution_start = Instant::now();
-        self.execution_start.update(cx, |start, cx| {
-            *start = Some(execution_start);
-            cx.notify();
-        });
-
-        // 重置运行时间
-        self.total_elapsed_ms.update(cx, |elapsed, cx| {
-            *elapsed = 0.0;
             cx.notify();
         });
 
@@ -356,7 +364,7 @@ impl SqlResultTabContainer {
 
         // 启动定时器，每100ms更新运行时间
         let timer_self = self.clone();
-        let timer_stop = new_stop_flag.clone();
+        let timer_stop = new_stop_flag;
         cx.spawn(async move |cx: &mut AsyncApp| {
             loop {
                 Timer::after(Duration::from_millis(100)).await;
@@ -387,6 +395,94 @@ impl SqlResultTabContainer {
             }
         })
         .detach();
+    }
+
+    /// 用户已发起执行、SQL 尚未送出（建会话 / 建事务阶段）时的可见运行态。
+    ///
+    /// 首次连接或新建事务会话可能耗时数秒，这一段同样要有“正在运行”的指示，
+    /// 否则用户会以为执行没生效。这里不清空上一轮结果：真正开始执行时才清，
+    /// 会话建立失败时旧结果得以保留。
+    ///
+    /// 返回该次执行的代次，供 [`Self::end_run_pending`] 判断是否仍是同一次运行。
+    pub fn begin_run_pending(&mut self, cx: &mut App) -> u64 {
+        let (generation, _cancellation) = self.begin_execution();
+        self.enter_running_state(Instant::now(), cx);
+        generation
+    }
+
+    /// 建会话 / 建事务失败或被打断：撤下运行态，避免指示器卡在“运行中”。
+    ///
+    /// 只有代次仍然匹配（期间没有真正开始执行）时才撤下，防止误清正在跑的查询。
+    pub fn end_run_pending(&mut self, generation: u64, cx: &mut App) {
+        if !self.is_current_execution(generation) || !self.is_executing(cx) {
+            return;
+        }
+        self.timer_stop_flag.store(true, Ordering::SeqCst);
+        self.execution_start.update(cx, |start, cx| {
+            *start = None;
+            cx.notify();
+        });
+        self.execution_state.update(cx, |state, cx| {
+            *state = ExecutionState::Idle;
+            cx.notify();
+        });
+    }
+
+    /// 取消当前 SQL 执行。返回是否确实存在运行中的任务。
+    pub fn cancel_execution(&mut self, cx: &mut App) -> bool {
+        if !self.is_executing(cx) {
+            return false;
+        }
+
+        self.execution_generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(cancellation) = self.execution_cancellation.lock().take() {
+            cancellation.cancel();
+        }
+        self.timer_stop_flag.store(true, Ordering::SeqCst);
+
+        let elapsed_ms = self
+            .execution_start
+            .read(cx)
+            .as_ref()
+            .map(|start| start.elapsed().as_millis() as f64);
+        self.execution_start.update(cx, |start, cx| {
+            *start = None;
+            cx.notify();
+        });
+        self.execution_state.update(cx, |state, cx| {
+            *state = ExecutionState::Cancelled;
+            cx.notify();
+        });
+        if let Some(elapsed_ms) = elapsed_ms {
+            self.total_elapsed_ms.update(cx, |elapsed, cx| {
+                *elapsed = elapsed_ms;
+                cx.notify();
+            });
+        }
+
+        true
+    }
+
+    pub fn handle_run_query(
+        &mut self,
+        sql: String,
+        source: SqlExecutionResultSource,
+        connection_id: String,
+        current_database_value: Option<String>,
+        current_schema_value: Option<String>,
+        _window: &mut Window,
+        cx: &mut App,
+    ) {
+        let clone_self = self.clone();
+        let connection_id_clone = connection_id.clone();
+        let database_clone = current_database_value.clone();
+        let schema_clone = current_schema_value.clone();
+        let (generation, cancellation) = self.begin_execution();
+
+        self.clear_results(cx);
+        // 记录执行开始时间
+        let execution_start = Instant::now();
+        self.enter_running_state(execution_start, cx);
 
         cx.spawn(async move |cx: &mut AsyncApp| {
             let (global_state, database_type, max_rows) = cx.update(|cx| {
@@ -417,10 +513,23 @@ impl SqlResultTabContainer {
                 Ok(receiver) => receiver,
                 Err(e) => {
                     error!("Error starting streaming execution: {:?}", e);
+                    let error_message = e.to_string();
                     cx.update(|cx| {
                         if !clone_self.is_current_execution(generation) {
                             return;
                         }
+                        clone_self.execution_history.update(cx, |history, cx| {
+                            history.record_transport_error(
+                                ExecutionContext {
+                                    connection_id: connection_id_clone.clone(),
+                                    database: database_clone.clone(),
+                                    schema: schema_clone.clone(),
+                                },
+                                sql.clone(),
+                                error_message,
+                                cx,
+                            );
+                        });
                         // 停止计时器
                         clone_self.timer_stop_flag.store(true, Ordering::SeqCst);
                         // 清除开始时间
@@ -443,6 +552,7 @@ impl SqlResultTabContainer {
                 schema: schema_clone,
                 session_id: None,
                 database_type,
+                source,
             };
 
             let mut has_query_result = false;
@@ -567,75 +677,107 @@ impl SqlResultTabContainer {
         let (generation, cancellation) = self.begin_execution();
 
         self.clear_results(cx);
-        self.timer_stop_flag.store(true, Ordering::SeqCst);
-        self.execution_start.update(cx, |start, cx| {
-            *start = Some(execution_start);
-            cx.notify();
-        });
-        self.total_elapsed_ms.update(cx, |elapsed, cx| {
-            *elapsed = 0.0;
-            cx.notify();
-        });
-        self.execution_state.update(cx, |state, cx| {
-            *state = ExecutionState::Executing {
-                current: 0,
-                total: 0,
-            };
-            cx.notify();
-        });
-        self.active_result_tab.update(cx, |active, cx| {
-            *active = 0;
-            cx.notify();
-        });
-        self.is_visible.update(cx, |visible, cx| {
-            *visible = true;
-            cx.notify();
-        });
+        self.enter_running_state(execution_start, cx);
 
         cx.spawn(async move |cx: &mut AsyncApp| {
-            let (global_state, max_rows) = cx.update(|cx| {
+            let (global_state, max_rows, cache, notifier) = cx.update(|cx| {
                 let global_state = cx.global::<GlobalDbState>().clone();
                 let sql_query_max_rows = AppSettings::current(cx).sql_query_max_rows;
                 let max_rows = (sql_query_max_rows > 0).then_some(sql_query_max_rows as usize);
-                (global_state, max_rows)
+                let cache = cx.try_global::<GlobalNodeCache>().cloned();
+                let notifier = cx.try_global::<GlobalConnectionNotifier>().cloned();
+                (global_state, max_rows, cache, notifier)
             });
             let exec_opts = db::ExecOptions {
                 stop_on_error: false,
                 max_rows,
+                // 粘性会话（`connection_lost` 为 Some）允许 db 层在“语句根本没发出去”
+                // 的断连上就地重连并重试一次；Manual 事务不重试，新连接没有事务上下文。
+                reconnect_on_lost_connection: request.connection_lost.is_some(),
                 ..Default::default()
             };
             let session_id = request.session_id.clone();
             let sql = request.sql.clone();
             let execution_state = global_state.clone();
-            let execution_task = Tokio::spawn_result(cx, async move {
-                execution_state
+            let mut execution_task = Tokio::spawn_result(cx, async move {
+                Ok(execution_state
                     .execute_session(session_id, sql, Some(exec_opts))
-                    .await
+                    .await)
             });
             let execution_result = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => None,
-                result = execution_task => Some(result),
+                result = &mut execution_task => Some(result),
             };
             let Some(execution_result) = execution_result else {
-                if let Err(error) = global_state
-                    .close_session(cx, request.session_id.clone())
-                    .await
-                {
-                    error!(
-                        "Failed to close cancelled manual transaction session: {:?}",
-                        error
-                    );
-                }
+                // Dropping the GPUI task aborts the Tokio execution future and
+                // releases its session guard. The editor owns session close;
+                // close waits for that guard before disconnecting the driver.
+                drop(execution_task);
                 return None;
             };
+            let execution_result = execution_result.unwrap_or_else(Err);
             let results = match execution_result {
-                Ok(results) => results,
-                Err(error) => vec![SqlResult::Error(SqlErrorInfo {
-                    sql: request.sql.clone(),
-                    message: error.to_string(),
-                })],
+                Ok(results) => {
+                    // 驱动把断连包成 `Ok(vec![SqlResult::Error])`（PostgreSQL、MySQL 都是），
+                    // 这不是 Err 但连接确实已经死了：同样置位信号，让持有方下次执行前
+                    // 重建会话，而不是一直复用死连接反复报 `connection closed`。
+                    if let Some(flag) = request.connection_lost.as_ref() {
+                        if results.iter().any(SqlResult::looks_like_connection_lost) {
+                            flag.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    results
+                }
+                Err(error) => {
+                    // 连接级失败（断连/会话丢失）：置位信号，粘性会话持有方
+                    // 下次执行前重建；Manual 事务无信号，行为不变。
+                    if let Some(flag) = request.connection_lost.as_ref() {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                    vec![SqlResult::Error(SqlErrorInfo {
+                        sql: request.sql.clone(),
+                        message: error.to_string(),
+                    })]
+                }
             };
+            if let Some(cache) = cache {
+                let mut plan = SchemaInvalidationPlan::default();
+                for result in &results {
+                    let sql = match result {
+                        SqlResult::Query(result) => Some(result.sql.as_str()),
+                        SqlResult::Exec(result) => Some(result.sql.as_str()),
+                        SqlResult::Error(_) => None,
+                    };
+                    if let Some(sql) = sql.filter(|sql| !sql.trim().is_empty()) {
+                        plan.merge(global_state.plan_sql_cache_invalidation(
+                            &cache,
+                            &request.connection_id,
+                            sql,
+                            request.database.as_deref(),
+                            request.schema.as_deref(),
+                        ));
+                    }
+                }
+                match &request.schema_invalidation {
+                    SessionSchemaInvalidation::Immediate => {
+                        // 缓存失效会删除文件缓存（tokio::fs），必须在应用 Tokio
+                        // 运行时上轮询；前台 executor 没有运行时上下文会 panic。
+                        let scopes = global_state
+                            .apply_sql_cache_invalidation_plan_on_runtime(
+                                cx,
+                                cache.clone(),
+                                request.connection_id.clone(),
+                                plan,
+                            )
+                            .await;
+                        emit_invalidation_events(cx, notifier.as_ref(), &request.connection_id, scopes);
+                    }
+                    SessionSchemaInvalidation::Deferred(pending) => {
+                        pending.lock().merge(plan);
+                    }
+                }
+            }
             let has_query_result = results
                 .iter()
                 .any(|result| matches!(result, SqlResult::Query(_)));
@@ -646,6 +788,7 @@ impl SqlResultTabContainer {
                 schema: request.schema,
                 session_id: Some(request.session_id),
                 database_type: request.database_type,
+                source: request.source,
             };
 
             cx.update(|cx| {
@@ -757,7 +900,19 @@ impl SqlResultTabContainer {
             schema,
             session_id,
             database_type,
+            source,
         } = execution;
+        self.execution_history.update(cx, |history, cx| {
+            history.record_sql_results(
+                ExecutionContext {
+                    connection_id: connection_id.clone(),
+                    database: database.clone(),
+                    schema: schema.clone(),
+                },
+                &results,
+                cx,
+            );
+        });
         let mut new_all_results = Vec::new();
         let mut new_tabs = Vec::new();
 
@@ -769,14 +924,13 @@ impl SqlResultTabContainer {
             new_all_results.push(result.clone());
 
             if let SqlResult::Query(query_result) = result {
-                let (editable, table_name) = if let Some(ref plugin) = plugin {
-                    match plugin.analyze_select_editability(&query_result.sql) {
-                        Some(parsed_table_name) => (true, parsed_table_name),
-                        None => (false, "".to_string()),
-                    }
+                let analysis = if let Some(ref plugin) = plugin {
+                    plugin.analyze_select_query(&query_result.sql)
                 } else {
-                    (false, "".to_string())
+                    db::SelectQueryAnalysis::default()
                 };
+                let editable = analysis.editable;
+                let table_name = analysis.table_name.unwrap_or_default();
 
                 let mut config = DataGridConfig::new(
                     db_name.clone(),
@@ -785,6 +939,7 @@ impl SqlResultTabContainer {
                     database_type.clone(),
                 )
                 .editable(editable)
+                .schema_metadata_safe(analysis.schema_metadata_safe)
                 .show_toolbar(true)
                 .usage(DataGridUsage::SqlResult)
                 .rows_count(query_result.rows.len())
@@ -797,7 +952,7 @@ impl SqlResultTabContainer {
                     config = config.with_session_id(session_id);
                 }
 
-                let data_grid = cx.new(|cx| DataGrid::new(config, _window, cx));
+                let data_grid = cx.new(|cx| DataGrid::new(config, None, _window, cx));
                 let content = cx.new(|cx| CellPreviewHost::new(data_grid.clone(), _window, cx));
 
                 let columns = query_result
@@ -812,14 +967,17 @@ impl SqlResultTabContainer {
                     .collect();
 
                 data_grid.update(cx, |this, cx| {
-                    this.update_data_with_binary_cells(
+                    this.update_data_with_typed_batch(
                         columns,
                         rows,
                         vec![],
                         query_result.binary_cells.clone(),
+                        query_result.typed_batch.clone(),
                         cx,
                     );
-                    this.load_column_meta_if_editable(cx);
+                    this.set_sql_result_column_meta(query_result.column_meta.clone(), cx);
+                    this.load_column_meta_for_sql_result(cx);
+                    this.load_sql_result_column_comments(cx);
                 });
 
                 if editable
@@ -831,6 +989,7 @@ impl SqlResultTabContainer {
                     let database_name = db_name.clone();
                     let table_name = table_name.clone();
                     let data_grid = data_grid.clone();
+                    let expected_generation = data_grid.read(cx).current_data_generation();
                     cx.spawn(async move |cx: &mut AsyncApp| {
                         let result = global_state
                             .list_views_view(cx, connection_id, database_name)
@@ -851,7 +1010,9 @@ impl SqlResultTabContainer {
                         if is_view {
                             cx.update(|cx| {
                                 data_grid.update(cx, |grid, cx| {
-                                    grid.set_editable(false, cx);
+                                    if grid.is_data_generation_current(expected_generation) {
+                                        grid.set_editable(false, cx);
+                                    }
                                 });
                             });
                         }
@@ -866,6 +1027,7 @@ impl SqlResultTabContainer {
                     rows_count: format!("{} rows", query_result.rows.len()),
                     data_grid: Some(data_grid),
                     content: Some(content),
+                    source,
                 };
 
                 new_tabs.push(tab);
@@ -1168,10 +1330,7 @@ impl SqlResultTabContainer {
                     .right_0()
                     .bottom_0()
                     .w(px(16.))
-                    .child(
-                        Scrollbar::vertical(&self.scroll_handle)
-                            .scrollbar_show(ScrollbarShow::Always),
-                    ),
+                    .child(Scrollbar::vertical(&self.scroll_handle).mode(ScrollbarMode::Always)),
             )
             .into_any_element()
     }
@@ -1249,7 +1408,7 @@ impl SqlResultTabContainer {
     fn render_sql_column(
         item: &StatementListItem,
         sql_display: String,
-        status_color: impl Into<gpui::Hsla>,
+        status_color: gpui::Hsla,
         idx: usize,
         _cx: &Context<Self>,
     ) -> impl IntoElement {
@@ -1319,7 +1478,7 @@ impl SqlResultTabContainer {
     fn render_message_column(
         &self,
         item: &StatementListItem,
-        status_color: impl Into<gpui::Hsla>,
+        status_color: gpui::Hsla,
         idx: usize,
         _cx: &Context<Self>,
     ) -> impl IntoElement {

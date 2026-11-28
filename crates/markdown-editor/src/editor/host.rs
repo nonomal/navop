@@ -7,6 +7,10 @@ use super::*;
 pub enum EditorEvent {
     /// The canonical Markdown document changed.
     Changed { revision: u64 },
+    /// The active editor view mode changed (for example through the context
+    /// menu or a shortcut handled inside the editor). Hosts that render their
+    /// own source/preview toggle should sync their button state from this event.
+    ViewModeChanged { mode: ViewMode },
 }
 
 impl EventEmitter<EditorEvent> for Editor {}
@@ -43,7 +47,6 @@ impl Editor {
     ) {
         self.end_block_pointer_selection_sessions(cx);
         self.clear_cross_block_selection(cx);
-        self.rendered_select_all_cycle = None;
         self.document.replace_roots(replacement, cx);
         if self.view_mode == ViewMode::Rendered {
             self.rebuild_table_runtimes(cx);
@@ -64,6 +67,29 @@ impl Editor {
     /// Returns the monotonically increasing document revision.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Returns the file path this editor is currently bound to, if any.
+    ///
+    /// Relative image references and image-paste destinations resolve against
+    /// this path's parent directory.
+    pub fn file_path(&self) -> Option<&Path> {
+        self.file_path.as_deref()
+    }
+
+    /// Binds the editor to the file it edits, or rebinds it after a rename.
+    ///
+    /// Relative image references resolve against the file's parent directory,
+    /// and image-paste destinations derive from the file stem, so changing the
+    /// binding refreshes every block's image runtime. The document itself,
+    /// selection, history, and dirty state are untouched.
+    pub fn set_file_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.file_path.as_deref() == Some(path.as_path()) {
+            return;
+        }
+        self.file_path = Some(path);
+        self.rebuild_image_runtimes(cx);
+        cx.notify();
     }
 
     /// Replaces host-only rendering services without changing the document,

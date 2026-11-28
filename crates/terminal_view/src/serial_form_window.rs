@@ -6,17 +6,19 @@ use connection_form::team::{
 use gpui::prelude::FluentBuilder;
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
+    div, px,
 };
 use gpui_component::{
-    ActiveTheme, Disableable, IconName, IndexPath, Sizable,
+    ActiveTheme, Disableable, IndexPath, Sizable,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
-    input::{Input, InputState},
-    select::{Select, SelectItem, SelectState},
+    input::{Input, InputState, MaskPattern, Textarea, TextareaState},
+    select::{Select, SelectEvent, SelectItem, SelectState},
     v_flex,
 };
+use one_assets::IconName;
 use one_core::cloud_sync::TeamOption;
 use one_core::connection_notifier::{ConnectionDataEvent, get_notifier};
 use one_core::storage::traits::Repository;
@@ -25,8 +27,16 @@ use one_core::storage::{
 };
 use rust_i18n::t;
 
+mod baud_rate;
+
+use baud_rate::{custom_baud_rate_text, is_valid_baud_rate_text, resolve_baud_rate};
+
+/// 串口表单窗口配置。`Clone` 见 `one_core::popup_window::open_reusable_popup_window`。
+#[derive(Clone)]
 pub struct SerialFormWindowConfig {
     pub editing_connection: Option<StoredConnection>,
+    /// 新建连接向导打开时指定的目标分组：仅新建（非编辑、非复制）时预选，用户仍可修改。
+    pub initial_workspace_id: Option<i64>,
     pub workspaces: Vec<Workspace>,
     pub teams: Vec<TeamOption>,
 }
@@ -182,17 +192,19 @@ pub struct SerialFormWindow {
     port_name_input: Entity<InputState>,
     port_select: Entity<SelectState<Vec<PortItem>>>,
     baud_rate_select: Entity<SelectState<Vec<BaudRateItem>>>,
+    baud_rate_input: Entity<InputState>,
     data_bits_select: Entity<SelectState<Vec<DataBitsItem>>>,
     stop_bits_select: Entity<SelectState<Vec<StopBitsItem>>>,
     parity_select: Entity<SelectState<Vec<ParityItem>>>,
     flow_control_select: Entity<SelectState<Vec<FlowControlItem>>>,
     workspace_select: Entity<SelectState<Vec<WorkspaceSelectItem>>>,
     team_select: Entity<SelectState<Vec<TeamSelectItem>>>,
-    remark_input: Entity<InputState>,
+    remark_input: Entity<TextareaState>,
     sync_enabled: bool,
 
     is_testing: bool,
     test_result: Option<Result<(), String>>,
+    _subscriptions: Vec<Subscription>,
 }
 
 fn enumerate_ports() -> Vec<PortItem> {
@@ -235,7 +247,7 @@ impl SerialFormWindow {
         let port_name_input = cx
             .new(|cx| InputState::new(window, cx).placeholder(t!("Serial.port_name_placeholder")));
         let remark_input = cx.new(|cx| {
-            InputState::new(window, cx)
+            TextareaState::new(window, cx)
                 .placeholder(t!("Serial.remark_placeholder"))
                 .auto_grow(3, 10)
         });
@@ -258,6 +270,23 @@ impl SerialFormWindow {
                 cx,
             )
         });
+        let baud_rate_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t!("Serial.custom_baud_rate_placeholder"))
+                .mask_pattern(MaskPattern::number(None))
+                .validate(|text, _| is_valid_baud_rate_text(text))
+        });
+        let baud_rate_select_subscription = cx.subscribe_in(
+            &baud_rate_select,
+            window,
+            |this, _, event: &SelectEvent<Vec<BaudRateItem>>, window, cx| {
+                if matches!(event, SelectEvent::Confirm(Some(_))) {
+                    this.baud_rate_input.update(cx, |input, cx| {
+                        input.set_value("", window, cx);
+                    });
+                }
+            },
+        );
 
         // 数据位选择，默认 8（索引 3）
         let data_bits_items: Vec<DataBitsItem> = vec![
@@ -324,7 +353,12 @@ impl SerialFormWindow {
         let team_select = create_team_select(&config.teams, None, window, cx);
 
         let mut sync_enabled = true;
-        let mut workspace_id: Option<i64> = None;
+        // 新建连接向导指定了目标分组时预选该分组（编辑连接走下面的回填逻辑）。
+        let mut workspace_id: Option<i64> = if is_editing {
+            None
+        } else {
+            config.initial_workspace_id
+        };
         let mut team_id: Option<String> = None;
 
         // 编辑模式：加载已有数据
@@ -338,9 +372,16 @@ impl SerialFormWindow {
                 port_select.update(cx, |s, cx| {
                     s.set_selected_value(&params.port_name, window, cx);
                 });
-                baud_rate_select.update(cx, |s, cx| {
-                    s.set_selected_value(&params.baud_rate, window, cx);
-                });
+                if let Some(custom_baud_rate) = custom_baud_rate_text(params.baud_rate, BAUD_RATES)
+                {
+                    baud_rate_input.update(cx, |s, cx| {
+                        s.set_value(&custom_baud_rate, window, cx);
+                    });
+                } else {
+                    baud_rate_select.update(cx, |s, cx| {
+                        s.set_selected_value(&params.baud_rate, window, cx);
+                    });
+                }
                 data_bits_select.update(cx, |s, cx| {
                     s.set_selected_value(&params.data_bits, window, cx);
                 });
@@ -385,6 +426,7 @@ impl SerialFormWindow {
             port_name_input,
             port_select,
             baud_rate_select,
+            baud_rate_input,
             data_bits_select,
             stop_bits_select,
             parity_select,
@@ -395,6 +437,7 @@ impl SerialFormWindow {
             sync_enabled,
             is_testing: false,
             test_result: None,
+            _subscriptions: vec![baud_rate_select_subscription],
         }
     }
 
@@ -434,12 +477,9 @@ impl SerialFormWindow {
             return None;
         }
 
-        let baud_rate = self
-            .baud_rate_select
-            .read(cx)
-            .selected_value()
-            .copied()
-            .unwrap_or(115200);
+        let custom_baud_rate = self.baud_rate_input.read(cx).text().to_string();
+        let selected_baud_rate = self.baud_rate_select.read(cx).selected_value().copied();
+        let baud_rate = resolve_baud_rate(&custom_baud_rate, selected_baud_rate)?;
         let data_bits = self
             .data_bits_select
             .read(cx)
@@ -584,8 +624,10 @@ impl SerialFormWindow {
             .storage
             .clone();
         let is_editing = self.is_editing;
+        // 保存落地之后还要回到这个窗口：切「已保存」状态、并重试一次关窗（见下面）。
+        let window_handle = window.window_handle();
 
-        cx.spawn(async move |_this, cx| {
+        cx.spawn(async move |this, cx| {
             let result: Result<StoredConnection, anyhow::Error> = (|| {
                 let repo = storage
                     .get::<one_core::storage::ConnectionRepository>()
@@ -601,6 +643,14 @@ impl SerialFormWindow {
 
             match result {
                 Ok(saved_conn) => {
+                    // 保存已经落地：把表单切到「已保存」，并**再关一次窗**。
+                    // 前面那次关窗是同步发生的，窗口正常已经消失；只有隐藏失败时它会留在屏幕上
+                    // （关闭漏斗返回 `Retained`）—— 那一次拿不到保存结果，所以提示要从这里发：
+                    // 到这个点才知道「已保存」，也只有到这里下一次保存才会变成更新而不是新建。
+                    _ = cx.update_window(window_handle, |_, window, cx| {
+                        let _ = this.update(cx, |form, cx| form.mark_saved(&saved_conn, cx));
+                        let _ = one_core::window_close::close_window_after_save(window, cx);
+                    });
                     let _ = cx.update(|cx| {
                         if let Some(notifier) = get_notifier(cx) {
                             let event = if is_editing {
@@ -625,11 +675,27 @@ impl SerialFormWindow {
         })
         .detach();
 
-        window.remove_window();
+        // 同步先关一次：保存还没落地，这里没什么可告诉用户的（提示和「已保存」状态都在保存
+        // 完成后补上）。保留这一步是为了不让窗口在保存期间一直开着 —— 那样连点两次「保存」
+        // 会并发插两条。
+        let _ = one_core::window_close::close_window_for_reuse(window, cx);
     }
 
-    fn on_cancel(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
-        window.remove_window();
+    /// 保存已经落地：把表单切到「已保存」（编辑）状态。
+    ///
+    /// 不能依赖「窗口反正会消失」来结束这轮操作：关闭漏斗返回 `Retained` 时窗口会留在
+    /// 屏幕上（隐藏失败），没有这一步用户再点一次「保存」会按「新建」再插一条连接。
+    fn mark_saved(&mut self, saved: &StoredConnection, cx: &mut Context<Self>) {
+        self.is_editing = true;
+        self.editing_id = saved.id;
+        self.editing_cloud_id = saved.cloud_id.clone();
+        self.editing_last_synced_at = saved.last_synced_at;
+        self.editing_owner_id = saved.owner_id.clone();
+        cx.notify();
+    }
+
+    fn on_cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = one_core::window_close::close_window_for_reuse(window, cx);
     }
 
     fn on_refresh_ports(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -734,10 +800,21 @@ impl Render for SerialFormWindow {
                                 ),
                             )
                             .child(self.render_form_row("", Input::new(&self.port_name_input)))
-                            .child(self.render_form_row(
-                                &t!("Serial.baud_rate"),
-                                Select::new(&self.baud_rate_select).w_full(),
-                            ))
+                            .child(
+                                self.render_form_row(
+                                    &t!("Serial.baud_rate"),
+                                    h_flex()
+                                        .gap_2()
+                                        .child(
+                                            div().flex_1().child(
+                                                Select::new(&self.baud_rate_select).w_full(),
+                                            ),
+                                        )
+                                        .child(
+                                            div().flex_1().child(Input::new(&self.baud_rate_input)),
+                                        ),
+                                ),
+                            )
                             .child(self.render_form_row(
                                 &t!("Serial.data_bits"),
                                 Select::new(&self.data_bits_select).w_full(),
@@ -811,7 +888,7 @@ impl Render for SerialFormWindow {
                             })
                             .child(self.render_form_row(
                                 &t!("Serial.remark"),
-                                Input::new(&self.remark_input),
+                                Textarea::new(&self.remark_input),
                             )),
                     ),
             )
@@ -860,5 +937,137 @@ impl Render for SerialFormWindow {
                             })),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::TestAppContext;
+    use gpui_component::select::SelectEvent;
+    use one_core::settings::AppSettings;
+    use one_core::storage::{SerialFlowControl, SerialParams, SerialParity, StoredConnection};
+
+    fn custom_baud_rate_connection() -> StoredConnection {
+        StoredConnection::new_serial(
+            "custom baud rate".to_string(),
+            SerialParams {
+                port_name: "/dev/ttyUSB0".to_string(),
+                baud_rate: 1_500_000,
+                data_bits: 8,
+                stop_bits: 1,
+                parity: SerialParity::None,
+                flow_control: SerialFlowControl::None,
+            },
+            None,
+        )
+    }
+
+    #[gpui::test]
+    fn serial_form_preserves_and_builds_custom_baud_rate(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(AppSettings::default());
+            gpui_component::init(cx);
+        });
+
+        let (form, cx) = cx.add_window_view(|window, cx| {
+            super::SerialFormWindow::new(
+                super::SerialFormWindowConfig {
+                    initial_workspace_id: None,
+                    editing_connection: Some(custom_baud_rate_connection()),
+                    workspaces: Vec::new(),
+                    teams: Vec::new(),
+                },
+                window,
+                cx,
+            )
+        });
+
+        let (custom_baud_rate, built) = form.read_with(cx, |form, cx| {
+            (
+                form.baud_rate_input.read(cx).text().to_string(),
+                form.build_serial_params(cx),
+            )
+        });
+
+        assert_eq!(custom_baud_rate, "1500000");
+        assert_eq!(
+            built.expect("自定义波特率串口表单应能构建参数").baud_rate,
+            1_500_000
+        );
+    }
+
+    #[gpui::test]
+    fn serial_form_builds_user_entered_custom_baud_rate(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(AppSettings::default());
+            gpui_component::init(cx);
+        });
+
+        let (form, cx) = cx.add_window_view(|window, cx| {
+            super::SerialFormWindow::new(
+                super::SerialFormWindowConfig {
+                    initial_workspace_id: None,
+                    editing_connection: None,
+                    workspaces: Vec::new(),
+                    teams: Vec::new(),
+                },
+                window,
+                cx,
+            )
+        });
+
+        form.update_in(cx, |form, window, cx| {
+            form.port_name_input.update(cx, |input, cx| {
+                input.set_value("/dev/ttyUSB0", window, cx);
+            });
+            form.baud_rate_input.update(cx, |input, cx| {
+                input.set_value("1500000", window, cx);
+            });
+        });
+
+        assert_eq!(
+            form.read_with(cx, |form, cx| form.build_serial_params(cx))
+                .expect("用户输入自定义波特率后应能构建串口参数")
+                .baud_rate,
+            1_500_000
+        );
+    }
+
+    #[gpui::test]
+    fn selecting_preset_clears_custom_baud_rate(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(AppSettings::default());
+            gpui_component::init(cx);
+        });
+
+        let (form, cx) = cx.add_window_view(|window, cx| {
+            super::SerialFormWindow::new(
+                super::SerialFormWindowConfig {
+                    initial_workspace_id: None,
+                    editing_connection: Some(custom_baud_rate_connection()),
+                    workspaces: Vec::new(),
+                    teams: Vec::new(),
+                },
+                window,
+                cx,
+            )
+        });
+        form.update_in(cx, |form, window, cx| {
+            form.baud_rate_select.update(cx, |select, cx| {
+                select.set_selected_value(&921_600, window, cx);
+                cx.emit(SelectEvent::Confirm(Some(921_600)));
+            });
+        });
+
+        let (custom_baud_rate, built_baud_rate) = form.read_with(cx, |form, cx| {
+            (
+                form.baud_rate_input.read(cx).text().to_string(),
+                form.build_serial_params(cx)
+                    .expect("选择预设波特率后应能构建串口参数")
+                    .baud_rate,
+            )
+        });
+        assert_eq!(custom_baud_rate, "");
+        assert_eq!(built_baud_rate, 921_600);
     }
 }

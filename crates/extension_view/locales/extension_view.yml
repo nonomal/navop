@@ -36,9 +36,17 @@ Extension:
     zh-CN: 离线包下载
     zh-HK: 離線包下載
   offline_package_hint:
-    en: Download the extension offline package from GitHub Releases and install it locally.
-    zh-CN: 前往 GitHub Releases 下载扩展离线包,再通过本地安装导入。
-    zh-HK: 前往 GitHub Releases 下載擴展離線包,再通過本機安裝匯入。
+    en: Choose a channel below to get the extension package, then install it locally.
+    zh-CN: 从以下渠道获取扩展安装包,再通过本地安装导入。
+    zh-HK: 從以下渠道獲取擴展安裝包,再通過本機安裝匯入。
+  offline_package_releases_label:
+    en: GitHub Releases
+    zh-CN: GitHub Releases 离线包
+    zh-HK: GitHub Releases 離線包
+  offline_package_mirror_label:
+    en: Domestic Mirror
+    zh-CN: 国内扩展下载
+    zh-HK: 國內擴展下載
   local_install:
     en: Local Install
     zh-CN: 本地安装
@@ -63,6 +71,14 @@ Extension:
     en: No matching marketplace extensions
     zh-CN: 没有匹配的市场扩展
     zh-HK: 沒有匹配的市場擴展
+  updates_only:
+    en: Has Update
+    zh-CN: 有更新
+    zh-HK: 有更新
+  no_updates_available:
+    en: All extensions are up to date
+    zh-CN: 没有需要更新的扩展
+    zh-HK: 沒有需要更新的擴展
   retry:
     en: Retry
     zh-CN: 重试
@@ -107,6 +123,14 @@ Extension:
     en: Language Bundle
     zh-CN: 语言包
     zh-HK: 語言包
+  languages_supported:
+    en: "Supports %{names}"
+    zh-CN: "支持 %{names}"
+    zh-HK: "支援 %{names}"
+  languages_supported_more:
+    en: "Supports %{names} and %{count} languages"
+    zh-CN: "支持 %{names} 等 %{count} 种语言"
+    zh-HK: "支援 %{names} 等 %{count} 種語言"
   kind_database_driver:
     en: Database Driver
     zh-CN: 数据库驱动
@@ -119,10 +143,6 @@ Extension:
     en: MCP Helper
     zh-CN: MCP 助手
     zh-HK: MCP 助手
-  kind_acp_agent:
-    en: ACP Agent
-    zh-CN: ACP 智能体
-    zh-HK: ACP 智能體
   kind_composite:
     en: Composite Extension
     zh-CN: 复合扩展
@@ -175,6 +195,10 @@ Extension:
     en: Install cancelled
     zh-CN: 已取消安装
     zh-HK: 已取消安裝
+  tabs_close_failed:
+    en: Extension tabs could not be closed
+    zh-CN: 扩展标签页无法关闭，操作已中止
+    zh-HK: 擴展標籤頁無法關閉，操作已中止
   high_risk_permission_summary:
     en: "This extension declares %{count} high-risk permission(s). Confirm that you trust its source."
     zh-CN: "该扩展声明了 %{count} 个高危权限。请确认你信任该扩展来源。"
@@ -215,3 +239,95 @@ Extension:
     en: Failed to load extension marketplace
     zh-CN: 加载扩展市场失败
     zh-HK: 載入擴展市場失敗
+  hero_badge_extension_count:
+    en: "%{count} EXTENSIONS"
+    zh-CN: "%{count} 个扩展"
+    zh-HK: "%{count} 個擴展"
+  hero_badge_updated:
+    en: UPDATED JUST NOW
+    zh-CN: 刚刚更新
+    zh-HK: 剛剛更新
+  hero_title_top:
+    en: Discover the best
+    zh-CN: 发现最佳
+    zh-HK: 發現最佳
+  hero_title_bottom:
+    en: Extensions
+    zh-CN: 扩展
+    zh-HK: 擴展
+  hero_title_installed_top:
+    en: Manage your
+    zh-CN: 管理你的
+    zh-HK: 管理你的
+  hero_title_installed_bottom:
+    en: Extensions
+    zh-CN: 扩展
+    zh-HK: 擴展
+  hero_subtitle:
+    en: A directory of quality extensions to connect AI agents with your favorite tools.
+    zh-CN: 优质扩展目录，帮助 AI 智能体连接到你喜爱的工具。
+    zh-HK: 優質擴展目錄，幫助 AI 智能體連接到你喜愛的工具。
+  hero_subtitle_installed:
+    en: View installed extensions, reload or uninstall them at any time.
+    zh-CN: 查看已安装的扩展，随时重新加载或卸载。
+    zh-HK: 查看已安裝的擴展，隨時重新載入或解除安裝。
+  view_all:
+    en: View all
+    zh-CN: 查看全部
+    zh-HK: 查看全部
+  view_all_count:
+    en: "View all %{count}"
+    zh-CN: "查看全部 %{count} 个"
+    zh-HK: "查看全部 %{count} 個"
+  chips_more:
+    en: More
+    zh-CN: 更多
+    zh-HK: 更多
+  chips_collapse:
+    en: Collapse
+    zh-CN: 收起
+    zh-HK: 收起
+  detail_title:
+    en: Extension Details
+    zh-CN: 扩展详情
+    zh-HK: 擴展詳情
+  detail_info:
+    en: Information
+    zh-CN: 基本信息
+    zh-HK: 基本資訊
+  detail_id:
+    en: ID
+    zh-CN: 标识
+    zh-HK: 標識
+  detail_kind:
+    en: Type
+    zh-CN: 类型
+    zh-HK: 類型
+  detail_version:
+    en: Version
+    zh-CN: 版本
+    zh-HK: 版本
+  detail_file_extensions:
+    en: File Types
+    zh-CN: 文件类型
+    zh-HK: 檔案類型
+  detail_languages:
+    en: Supported Languages
+    zh-CN: 支持语言
+    zh-HK: 支援語言
+  detail_requires_host:
+    en: Requires
+    zh-CN: 宿主要求
+    zh-HK: 宿主要求
+  detail_download:
+    en: Download
+    zh-CN: 下载地址
+    zh-HK: 下載地址
+  detail_screenshots:
+    en: Screenshots
+    zh-CN: 界面预览
+    zh-HK: 介面預覽
+  detail_no_screenshots:
+    en: No screenshots provided
+    zh-CN: 暂无截图
+    zh-HK: 暫無截圖

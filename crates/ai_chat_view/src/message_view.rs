@@ -1,25 +1,28 @@
 use crate::card::{CardMessage, CardRegistry};
 use crate::code_block::CodeBlockActionRegistry;
 use crate::message_code_actions::apply_code_block_features;
-use crate::message_tool_group::{
-    MessageRenderItem, message_render_items, render_tool_target_group,
-};
+use crate::message_image::MessageImage;
+use crate::message_tool_group::{MessageRenderItem, message_render_items, render_tool_call_group};
+use crate::message_turn_view::{MessageListAction, MessageListActionHandler};
 use crate::theme::{
-    AgentChatTheme, resolve_agent_chat_theme, themed_markdown, with_agent_chat_theme,
+    AgentChatTheme, resolve_agent_chat_theme, themed_html, themed_markdown, with_agent_chat_theme,
 };
 use crate::{
     ChatMessageUI, ChatMessageUIGeneric, ChatRole, MessageExtension, MessageVariant,
     render_reasoning_block,
 };
+use std::time::Duration;
+
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, App, Div, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    Animation, AnimationExt, AnyElement, App, Div, InteractiveElement, IntoElement, ParentElement,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div,
+    ease_out_quint, img, px,
 };
 use gpui_component::{
-    ActiveTheme, Icon, IconName, Sizable, Size, clipboard::Clipboard, h_flex, scroll::Scrollbar,
-    text::TextView, v_flex,
+    ActiveTheme, Icon, Sizable, Size, clipboard::Clipboard, h_flex, spinner::Spinner, v_flex,
 };
+use one_assets::IconName;
 use rust_i18n::t;
 
 fn message_copy_id(message_id: &str) -> SharedString {
@@ -92,7 +95,10 @@ pub fn render_messages_with_code_actions(
         scroll_handle,
         code_actions,
         theme,
-        MessageListLayout::Centered,
+        MessageListExtras {
+            layout: MessageListLayout::Centered,
+            activity: None,
+        },
         window,
         cx,
     )
@@ -111,41 +117,116 @@ pub fn render_sidebar_messages_with_code_actions(
         scroll_handle,
         code_actions,
         theme,
-        MessageListLayout::EdgeToEdge,
+        MessageListExtras {
+            layout: MessageListLayout::EdgeToEdge,
+            activity: None,
+        },
         window,
         cx,
     )
 }
 
-#[derive(Clone, Copy)]
-enum MessageListLayout {
-    Centered,
-    EdgeToEdge,
-}
-
-fn render_messages_with_layout(
+/// 与 [`render_messages_with_code_actions`] 相同，但在消息列表末尾额外渲染一段
+/// 活动指示（例如"执行中…"），用于在 Agent 运行期间给出实时的进行中反馈。
+pub fn render_messages_with_code_actions_and_activity(
     messages: &[ChatMessageUI],
     scroll_handle: &ScrollHandle,
     code_actions: Option<&CodeBlockActionRegistry>,
     theme: Option<&AgentChatTheme>,
-    layout: MessageListLayout,
+    activity: Option<AnyElement>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let theme = resolve_agent_chat_theme(theme, cx);
-    let items: Vec<AnyElement> = message_render_items(messages)
-        .into_iter()
-        .map(|item| {
-            div()
-                .debug_selector(|| "ai-chat-message-slot".to_string())
-                .min_w_0()
-                .self_stretch()
-                .flex_shrink_0()
-                .child(render_item(item, code_actions, &theme, window, cx))
-                .into_any_element()
-        })
-        .collect();
+    render_messages_with_layout(
+        messages,
+        scroll_handle,
+        code_actions,
+        theme,
+        MessageListExtras {
+            layout: MessageListLayout::Centered,
+            activity,
+        },
+        window,
+        cx,
+    )
+}
 
+/// 侧边栏版，带活动指示（见 [`render_messages_with_code_actions_and_activity`]）。
+pub fn render_sidebar_messages_with_code_actions_and_activity(
+    messages: &[ChatMessageUI],
+    scroll_handle: &ScrollHandle,
+    code_actions: Option<&CodeBlockActionRegistry>,
+    theme: Option<&AgentChatTheme>,
+    activity: Option<AnyElement>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    render_messages_with_layout(
+        messages,
+        scroll_handle,
+        code_actions,
+        theme,
+        MessageListExtras {
+            layout: MessageListLayout::EdgeToEdge,
+            activity,
+        },
+        window,
+        cx,
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MessageListLayout {
+    Centered,
+    EdgeToEdge,
+}
+
+/// 消息列表的外层滚动容器。
+///
+/// 三个 `debug_selector` 是布局测试的断言目标（`ai-chat-messages` /
+/// `ai-chat-messages-scroll` / `ai-chat-message-column`），**两条渲染路径共用**
+/// 这一份实现，避免轮次视图与扁平视图的宽度约束漂移。
+///
+/// # 为什么条目是滚动容器的**直接子元素**
+///
+/// GPUI 在滚动容器 prepaint 时会把**每个直接子元素**的布局边界填进
+/// `ScrollHandle` 的 `child_bounds`（`elements/div.rs` 里 `tracked_scroll_handle` 分支），
+/// `scroll_to_item` / `bounds_for_item` / `top_item` 全都以这个数组为索引。
+/// 早先这里只有一层「列」包装，直接子元素恒为 1 个 ⇒ 索引不到具体条目，
+/// 「跳到第 N 轮」只能自己抓几何再算偏移。让条目直接做子元素之后，
+/// 跳转复用 GPUI 自己的最小滚动策略（`ScrollStrategy::FirstVisible`），
+/// 不再维护第二套坐标换算。
+///
+/// 代价是两点必须显式写：
+/// - 容器得是 `v_flex()`（`div()` 默认 `display: block`，拿不到 `gap`）；
+/// - 每个条目要 `flex_shrink_0`，否则高条目在定高容器里会被压扁而不是撑出滚动区。
+pub(crate) fn message_scroll_container(
+    scroll_handle: &ScrollHandle,
+    layout: MessageListLayout,
+    items: Vec<AnyElement>,
+    overlays: Vec<AnyElement>,
+    empty_state: Option<AnyElement>,
+    cx: &App,
+) -> AnyElement {
+    // 一条消息都没有时的起手态：没有内容可滚，于是让这一列撑满高度、内容居中，
+    // 而不是像消息那样从上往下堆。
+    let items: Vec<AnyElement> = match empty_state {
+        Some(empty_state) => vec![
+            message_column(layout)
+                .flex_1()
+                .child(empty_state)
+                .into_any_element(),
+        ],
+        None => items
+            .into_iter()
+            .map(|item| {
+                message_column(layout)
+                    .flex_shrink_0()
+                    .child(item)
+                    .into_any_element()
+            })
+            .collect(),
+    };
     div()
         .id("ai-chat-messages")
         .debug_selector(|| "ai-chat-messages".to_string())
@@ -156,7 +237,7 @@ fn render_messages_with_layout(
         .relative()
         .overflow_hidden()
         .child(
-            div()
+            v_flex()
                 .id("ai-chat-messages-scroll")
                 .debug_selector(|| "ai-chat-messages-scroll".to_string())
                 .size_full()
@@ -164,7 +245,8 @@ fn render_messages_with_layout(
                 .overflow_y_scroll()
                 .track_scroll(scroll_handle)
                 .p_4()
-                .child(message_column(layout).gap_3().children(items)),
+                .gap_3()
+                .children(items),
         )
         .child(
             div()
@@ -172,13 +254,83 @@ fn render_messages_with_layout(
                 .top_0()
                 .right_0()
                 .bottom_0()
-                .w(px(16.0))
-                .child(Scrollbar::vertical(scroll_handle)),
+                .w(crate::scrollbar::track_extent())
+                .child(crate::scrollbar::overlay_scrollbar(scroll_handle, cx)),
         )
+        .children(overlays)
         .into_any_element()
 }
 
-fn message_column(layout: MessageListLayout) -> Div {
+struct MessageListExtras {
+    layout: MessageListLayout,
+    activity: Option<AnyElement>,
+}
+
+fn render_messages_with_layout(
+    messages: &[ChatMessageUI],
+    scroll_handle: &ScrollHandle,
+    code_actions: Option<&CodeBlockActionRegistry>,
+    theme: Option<&AgentChatTheme>,
+    extras: MessageListExtras,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let MessageListExtras { layout, activity } = extras;
+    let theme = resolve_agent_chat_theme(theme, cx);
+    let mut items: Vec<AnyElement> = message_render_items(messages)
+        .into_iter()
+        .map(|item| {
+            let id = item.element_id();
+            message_entrance(
+                div()
+                    .debug_selector(|| "ai-chat-message-slot".to_string())
+                    .min_w_0()
+                    .self_stretch()
+                    .flex_shrink_0()
+                    .child(render_item(item, code_actions, None, &theme, window, cx)),
+                id,
+            )
+        })
+        .collect();
+    if let Some(activity) = activity {
+        items.push(
+            div()
+                .debug_selector(|| "ai-chat-message-slot".to_string())
+                .min_w_0()
+                .self_stretch()
+                .flex_shrink_0()
+                .child(activity)
+                .into_any_element(),
+        );
+    }
+
+    message_scroll_container(scroll_handle, layout, items, Vec::new(), None, cx)
+}
+
+/// 新消息进场动效时长。
+///
+/// 180ms 与主题的 `duration_normal` 同量级:快到不挡事,又足够让眼睛
+/// 捕到「这条是新来的」。
+const MESSAGE_ENTRANCE_DURATION: Duration = Duration::from_millis(180);
+
+/// 给一条消息挂上「淡入」进场动画。
+///
+/// 动画状态按 `id` 记在窗口里(而 `id` 来自消息本身),所以一条消息只在
+/// 第一次出现时播一次;流式追加 token 时 id 不变,不会每帧重放。
+///
+/// 逐块(段落级)渐显要自研 markdown 渲染器,本项目用 `TextView` 整体
+/// 渲染,只能做到消息级——这也是 `App::reduce_motion` 时能整块跳过的
+/// 最小粒度。
+fn message_entrance(slot: Div, id: SharedString) -> AnyElement {
+    slot.with_animation(
+        SharedString::from(format!("ai-chat-message-enter:{id}")),
+        Animation::new(MESSAGE_ENTRANCE_DURATION).with_easing(ease_out_quint()),
+        |slot, delta| slot.opacity(delta),
+    )
+    .into_any_element()
+}
+
+pub(crate) fn message_column(layout: MessageListLayout) -> Div {
     let column = v_flex()
         .debug_selector(|| "ai-chat-message-column".to_string())
         .w_full()
@@ -190,35 +342,39 @@ fn message_column(layout: MessageListLayout) -> Div {
     }
 }
 
-fn render_item(
+pub(crate) fn render_item(
     item: MessageRenderItem<'_>,
     code_actions: Option<&CodeBlockActionRegistry>,
+    on_action: Option<&MessageListActionHandler>,
     theme: &AgentChatTheme,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     match item {
-        MessageRenderItem::Single(msg) => render_one(msg, code_actions, theme, window, cx),
-        MessageRenderItem::ToolTargetGroup(group) => {
+        MessageRenderItem::Single(msg) => {
+            render_one(msg, code_actions, on_action, theme, window, cx)
+        }
+        MessageRenderItem::ToolCallGroup(group) => {
             let children = group
                 .messages()
                 .iter()
-                .map(|msg| render_one(msg, code_actions, theme, window, cx))
+                .map(|msg| render_one(msg, code_actions, on_action, theme, window, cx))
                 .collect();
-            render_tool_target_group(group, children, theme, cx)
+            render_tool_call_group(group, children, theme, cx)
         }
     }
 }
 
-fn render_one(
+pub(crate) fn render_one(
     msg: &ChatMessageUI,
     code_actions: Option<&CodeBlockActionRegistry>,
+    on_action: Option<&MessageListActionHandler>,
     theme: &AgentChatTheme,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     match msg.role {
-        ChatRole::User => render_user_message_themed(msg, theme),
+        ChatRole::User => render_user_message_themed(msg, theme, on_action),
         ChatRole::System => render_system_message_themed(msg, theme),
         ChatRole::Assistant => match &msg.variant {
             MessageVariant::Status { title, is_done } => {
@@ -238,16 +394,19 @@ pub fn render_user_message<E: MessageExtension>(
     cx: &App,
 ) -> AnyElement {
     let theme = AgentChatTheme::from_app(cx);
-    render_user_message_themed(msg, &theme)
+    // 独立入口（宿主自己塞消息的场景）没有动作通道，图片就只展示、不可放大。
+    render_user_message_themed(msg, &theme, None)
 }
 
 fn render_user_message_themed<E: MessageExtension>(
     msg: &ChatMessageUIGeneric<E>,
     theme: &AgentChatTheme,
+    on_action: Option<&MessageListActionHandler>,
 ) -> AnyElement {
-    let bubble_width = user_message_bubble_width(&msg.content);
+    let bubble_width = user_message_bubble_width(&msg.content, msg.images.len());
     let plain_text_html = user_plain_text_html(&msg.content);
     let copy = render_message_copy(msg);
+    let images = msg.images.clone();
 
     h_flex()
         .debug_selector(|| "ai-chat-user-row".to_string())
@@ -271,21 +430,104 @@ fn render_user_message_themed<E: MessageExtension>(
                 .text_color(theme.foreground)
                 .child(
                     div()
-                        .debug_selector(|| "ai-chat-user-plain-text".to_string())
                         .w_full()
                         .min_w_0()
-                        .whitespace_normal()
-                        .child(
-                            TextView::html(
-                                SharedString::from(format!("user-msg-{}", msg.id)),
-                                plain_text_html,
+                        // 图片放在正文上方：跟聊天软件里「图 + 一句话」的读法一致。
+                        .when(!images.is_empty(), |this| {
+                            this.child(render_user_images(&images, &msg.id, theme, on_action))
+                        })
+                        .when(!msg.content.trim().is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .debug_selector(|| "ai-chat-user-plain-text".to_string())
+                                    .w_full()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .child(
+                                        themed_html(
+                                            SharedString::from(format!("user-msg-{}", msg.id)),
+                                            plain_text_html,
+                                            theme,
+                                        )
+                                        .selectable(true)
+                                        .w_full(),
+                                    ),
                             )
-                            .selectable(true)
-                            .w_full(),
-                        ),
+                        }),
                 ),
         )
         .into_any_element()
+}
+
+/// 用户消息里的图片：定高缩略图，多张横向排开、放不下就换行。
+///
+/// 尺寸写死而不是「按原图比例铺开」：一屏里几条带图消息如果各自撑到原尺寸，
+/// 转录就没法看了。点开放大留给后续（要给视图加一层预览状态），
+/// 这里先保证「看得见、看得清是什么」。
+fn render_user_images(
+    images: &[MessageImage],
+    message_id: &str,
+    theme: &AgentChatTheme,
+    on_action: Option<&MessageListActionHandler>,
+) -> AnyElement {
+    let mut row = h_flex()
+        .debug_selector(|| format!("ai-chat-user-images:{message_id}"))
+        .w_full()
+        .min_w_0()
+        .flex_wrap()
+        .gap_2();
+    for (index, item) in images.iter().enumerate() {
+        let mut tile = div()
+            .id(SharedString::from(format!(
+                "ai-chat-user-image-{message_id}-{index}"
+            )))
+            .debug_selector({
+                let message_id = message_id.to_string();
+                move || format!("ai-chat-user-image:{message_id}:{index}")
+            })
+            .flex_none()
+            .cursor_pointer()
+            .overflow_hidden()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.inset)
+            .child(
+                img(item.image.clone())
+                    .w(USER_IMAGE_MAX_EDGE)
+                    .h(USER_IMAGE_MAX_EDGE)
+                    .object_fit(gpui::ObjectFit::ScaleDown),
+            );
+        // 点整块（图 + 文件名）都能放大：点文件名而没反应会显得像坏了。
+        if let Some(on_action) = on_action {
+            let on_action = on_action.clone();
+            let image = item.clone();
+            tile = tile.on_click(move |_, window, cx| {
+                on_action(
+                    MessageListAction::PreviewImage {
+                        image: image.clone(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        }
+        if let Some(name) = item.name.as_deref().filter(|name| !name.is_empty()) {
+            tile = tile.child(
+                div()
+                    .w(USER_IMAGE_MAX_EDGE)
+                    .min_w_0()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .truncate()
+                    .text_color(theme.text_ghost)
+                    .child(name.to_string()),
+            );
+        }
+        row = row.child(tile);
+    }
+    row.into_any_element()
 }
 
 fn user_plain_text_html(text: &str) -> String {
@@ -313,13 +555,20 @@ fn user_plain_text_html(text: &str) -> String {
     html
 }
 
-fn user_message_bubble_width(content: &str) -> gpui::Pixels {
+/// 用户消息图片槽的边长上限。
+///
+/// 240 是「一眼看得出是什么」与「不至于占掉半屏」之间的折中；配合
+/// `ObjectFit::ScaleDown`，小图不会被放大成马赛克，大图等比缩到框内。
+const USER_IMAGE_MAX_EDGE: gpui::Pixels = px(240.0);
+
+fn user_message_bubble_width(content: &str, image_count: usize) -> gpui::Pixels {
     const MIN_WIDTH: f32 = 128.0;
     const MAX_WIDTH: f32 = 820.0;
     const HORIZONTAL_PADDING_AND_SLACK: f32 = 32.0;
     const ASCII_CHAR_WIDTH: f32 = 8.0;
     const WIDE_CHAR_WIDTH: f32 = 16.0;
     const WIDTH_SAFETY_FACTOR: f32 = 1.08;
+    const IMAGE_SLOT_SLACK: f32 = 248.0;
 
     let content_width = content
         .lines()
@@ -335,6 +584,14 @@ fn user_message_bubble_width(content: &str) -> gpui::Pixels {
                 .sum::<f32>()
         })
         .fold(0.0, f32::max);
+
+    // 带图的短句（「看下这个」）按字数算会很窄，图被挤成一条；
+    // 至少要放得下一个图槽。
+    let content_width = if image_count > 0 {
+        content_width.max(IMAGE_SLOT_SLACK)
+    } else {
+        content_width
+    };
 
     px(
         (content_width * WIDTH_SAFETY_FACTOR + HORIZONTAL_PADDING_AND_SLACK)
@@ -491,6 +748,33 @@ fn render_assistant_text_with_code_actions<E: MessageExtension>(
 pub fn render_thinking(cx: &App) -> AnyElement {
     let theme = AgentChatTheme::from_app(cx);
     render_thinking_themed(&theme)
+}
+
+/// 一段"执行中…"活动指示，渲染在消息列表末尾，作为 Agent 运行期间的实时进行中反馈。
+pub fn render_running_activity(theme: &AgentChatTheme) -> AnyElement {
+    let color = theme.muted_foreground;
+    h_flex()
+        .debug_selector(|| "ai-chat-activity".to_string())
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .gap_2()
+        .py_1()
+        .text_xs()
+        .text_color(color)
+        .child(
+            Spinner::new()
+                .small()
+                .color(color)
+                .animation_id("ai-chat-activity-spinner"),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(t!("AgentUi.running").to_string()),
+        )
+        .into_any_element()
 }
 
 fn render_thinking_themed(theme: &AgentChatTheme) -> AnyElement {

@@ -5,7 +5,10 @@
 #[cfg(test)]
 mod tests {
     use crate::sql_editor::{
-        DefaultSqlCompletionProvider, SqlSchema, TableMentionCompletionProvider,
+        DefaultSqlCompletionProvider, SqlCompletionSources, SqlDotCompletionTarget, SqlSchema,
+        TableMentionCompletionProvider, clip_sql_offset, current_statement_has_from_keyword,
+        cursor_is_in_sql_literal_or_comment, insert_column_target_table, sql_dot_completion_target,
+        update_target_table,
     };
     use db::plugin::SqlCompletionInfo;
     use db::sql_editor::sql_context_inferrer::{ContextInferrer, SqlContext};
@@ -47,13 +50,71 @@ mod tests {
         SymbolTable::build_from_tokens(&tokens)
     }
 
-    /// Helper to infer context from SQL at given offset
-    #[allow(dead_code)]
-    fn infer_context(sql: &str, offset: usize) -> SqlContext {
-        let mut tokenizer = SqlTokenizer::new(sql);
-        let tokens = tokenizer.tokenize();
-        let symbol_table = SymbolTable::build_from_tokens(&tokens);
-        ContextInferrer::infer(&tokens, offset, &symbol_table)
+    fn tokenize(sql: &str) -> Vec<db::sql_editor::sql_tokenizer::SqlToken> {
+        SqlTokenizer::new(sql).tokenize()
+    }
+
+    #[test]
+    fn clips_completion_offsets_to_utf8_boundaries() {
+        let sql = "中SELECT";
+        assert_eq!(clip_sql_offset(sql, 1), 0);
+        assert_eq!(clip_sql_offset(sql, 2), 0);
+        assert_eq!(clip_sql_offset(sql, 3), 3);
+        assert_eq!(clip_sql_offset(sql, usize::MAX), sql.len());
+    }
+
+    #[test]
+    fn detects_cursor_inside_sql_literals_and_comments() {
+        for sql in [
+            "SELECT 'unterminated",
+            "SELECT 1 -- comment",
+            "SELECT /* comment",
+        ] {
+            let tokens = tokenize(sql);
+            assert!(
+                cursor_is_in_sql_literal_or_comment(sql, &tokens, sql.len()),
+                "expected cursor to be ignored for {sql:?}"
+            );
+        }
+
+        for sql in [
+            "SELECT 'a--b' || us",
+            "SELECT 'closed' ",
+            "SELECT /* closed */ us",
+            "SELECT 1 -- comment\nus",
+        ] {
+            let tokens = tokenize(sql);
+            assert!(
+                !cursor_is_in_sql_literal_or_comment(sql, &tokens, sql.len()),
+                "expected cursor to remain completable for {sql:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn detects_from_keyword_only_in_current_statement_code() {
+        for sql in [
+            "SELECT id\nFROM users",
+            "SELECT id FROM(users)",
+            "SELECT id\tFROM\tusers",
+        ] {
+            let tokens = tokenize(sql);
+            assert!(current_statement_has_from_keyword(
+                sql,
+                &tokens,
+                sql.find("id").unwrap() + 1
+            ));
+        }
+
+        for sql in [
+            "SELECT ' FROM fake '",
+            "SELECT id /* FROM fake */",
+            "SELECT id -- FROM fake",
+            "SELECT id; SELECT 'FROM fake'",
+        ] {
+            let tokens = tokenize(sql);
+            assert!(!current_statement_has_from_keyword(sql, &tokens, sql.len()));
+        }
     }
 
     /// Simulate DotColumn completion filtering logic
@@ -120,6 +181,7 @@ mod tests {
                 columns: vec![],
                 functions: vec![],
                 columns_by_table,
+                ..Default::default()
             };
 
             // Build SQL with alias
@@ -184,6 +246,7 @@ mod tests {
                 columns: vec![],
                 functions: vec![],
                 columns_by_table,
+                ..Default::default()
             };
 
             // Build SQL with alias
@@ -234,6 +297,7 @@ mod tests {
                 columns: vec![],
                 functions: vec![],
                 columns_by_table,
+                ..Default::default()
             };
 
             // Build SQL with both aliases
@@ -289,6 +353,7 @@ mod tests {
                 columns: vec![],
                 functions: vec![],
                 columns_by_table,
+                ..Default::default()
             };
 
             // Build SQL without alias (table maps to itself)
@@ -333,6 +398,7 @@ mod tests {
                 columns: vec![],
                 functions: vec![],
                 columns_by_table,
+                ..Default::default()
             };
 
             // Build SQL with AS keyword
@@ -374,6 +440,7 @@ mod tests {
                 columns: vec![],
                 functions: vec![],
                 columns_by_table,
+                ..Default::default()
             };
 
             // Build SQL with lowercase alias
@@ -871,6 +938,33 @@ mod tests {
         accepts_completion_provider(trait_obj);
     }
 
+    #[test]
+    fn metadata_source_updates_share_long_lived_provider() {
+        let provider = DefaultSqlCompletionProvider::new(SqlSchema::default());
+        let cloned = provider.clone();
+
+        provider.set_sources(
+            SqlSchema::default().with_tables([("orders", "Order table")]),
+            SqlCompletionInfo {
+                keywords: vec![("OVER", "SQL window clause")],
+                ..SqlCompletionInfo::default()
+            },
+        );
+
+        let SqlCompletionSources {
+            schema,
+            db_completion_info,
+        } = cloned.sources();
+        assert_eq!(schema.tables.len(), 1);
+        assert_eq!(schema.tables[0].0, "orders");
+        assert_eq!(
+            db_completion_info
+                .expect("metadata should be attached")
+                .keywords,
+            vec![("OVER", "SQL window clause")]
+        );
+    }
+
     /// Test: SqlSchema Clone implementation
     /// **Validates: Requirement 7.2 (Clone is needed for internal use)**
     #[test]
@@ -1025,6 +1119,53 @@ mod tests {
             provider.is_completion_trigger_check("."),
             "Dot should trigger completion (table.column)"
         );
+    }
+
+    #[test]
+    fn database_or_user_dot_completes_tables_while_alias_dot_completes_columns() {
+        let schema = SqlSchema::default()
+            .with_scope(Some("app_db".to_string()), Some("APP_USER".to_string()))
+            .with_tables([("users", "User table"), ("orders", "Order table")])
+            .with_table_columns("users", [("id", "User ID"), ("name", "User name")]);
+
+        assert_eq!(
+            SqlDotCompletionTarget::Tables,
+            sql_dot_completion_target(&schema, "APP_DB")
+        );
+        assert_eq!(
+            SqlDotCompletionTarget::Tables,
+            sql_dot_completion_target(&schema, "app_user")
+        );
+        assert_eq!(
+            SqlDotCompletionTarget::Columns("users".to_string()),
+            sql_dot_completion_target(&schema, "USERS")
+        );
+        assert_eq!(
+            SqlDotCompletionTarget::None,
+            sql_dot_completion_target(&schema, "missing")
+        );
+    }
+
+    #[test]
+    fn completion_context_resolves_insert_and_update_target_tables() {
+        let insert = "INSERT INTO users (na";
+        assert_eq!(
+            Some("users".to_string()),
+            insert_column_target_table(insert, insert.len())
+        );
+
+        let update = "UPDATE users SET na";
+        assert_eq!(
+            Some("users".to_string()),
+            update_target_table(update, update.len())
+        );
+    }
+
+    #[test]
+    fn dot_completion_keeps_the_source_qualifier_before_alias_resolution() {
+        let sql = "SELECT r. FROM recent r";
+        let chain = dot_qualifier_chain(sql, sql.find("r. ").unwrap() + 2);
+        assert_eq!(chain.last().map(String::as_str), Some("r"));
     }
 
     /// 测试：左括号触发自动完成（函数参数）
@@ -1366,6 +1507,7 @@ mod tests {
             columns: vec![],
             functions: vec![],
             columns_by_table,
+            ..Default::default()
         };
 
         // 验证 schema 中两个表都有 id 列
@@ -1511,6 +1653,7 @@ mod tests {
             columns: vec![],
             functions: vec![],
             columns_by_table,
+            ..Default::default()
         };
 
         // 使用小写查找
@@ -1694,6 +1837,516 @@ mod tests {
         assert_eq!(
             TableMentionCompletionProvider::format_table_mention("user info"),
             "@`user info` "
+        );
+    }
+
+    // =========================================================================
+    // **Feature: 跨 database/schema 限定名补全（懒加载）**
+    // =========================================================================
+
+    use crate::sql_editor::{
+        ForeignSchema, ForeignSchemaScope, SqlContext as LocalSqlContext, dot_qualifier_chain,
+        find_columns_with_foreign, foreign_column_items, foreign_table_items,
+        pending_foreign_qualifiers, qualifier_name_items, sql_dot_completion_target_for_chain,
+    };
+    use lsp_types::{CompletionItem, CompletionTextEdit, Position, Range as LspRange};
+
+    fn hover_range() -> LspRange {
+        LspRange::new(Position::new(0, 0), Position::new(0, 0))
+    }
+
+    fn item_labels(items: &[CompletionItem]) -> Vec<String> {
+        items.iter().map(|item| item.label.clone()).collect()
+    }
+
+    fn item_new_text(item: &CompletionItem) -> String {
+        match &item.text_edit {
+            Some(CompletionTextEdit::InsertAndReplace(edit)) => edit.new_text.clone(),
+            _ => item.label.clone(),
+        }
+    }
+
+    fn foreign_schema_fixture() -> ForeignSchema {
+        let mut columns_by_table = HashMap::new();
+        columns_by_table.insert(
+            "t1".to_string(),
+            vec![("c1".to_string(), "INT".to_string(), String::new())],
+        );
+        ForeignSchema {
+            name: "test2".to_string(),
+            scope: ForeignSchemaScope {
+                database: "test2".to_string(),
+                schema: None,
+            },
+            tables: vec![("t1".to_string(), "Foreign table".to_string())],
+            columns_by_table,
+            table_details: HashMap::new(),
+        }
+    }
+
+    fn cross_schema_fixture() -> SqlSchema {
+        SqlSchema::default()
+            .with_scope(Some("app".to_string()), Some("public".to_string()))
+            .with_qualifiers(vec![("test2".to_string(), "Database".to_string())])
+            .with_foreign_schema(foreign_schema_fixture())
+            .with_table_columns_typed("users", vec![("id", "INT", "用户ID")])
+    }
+
+    #[test]
+    fn dot_qualifier_chain_parses_trailing_qualified_prefix() {
+        let sql = "SELECT test2.users.";
+        assert_eq!(
+            dot_qualifier_chain(sql, sql.len()),
+            vec!["test2".to_string(), "users".to_string()]
+        );
+
+        let sql = "SELECT test.us";
+        assert_eq!(
+            dot_qualifier_chain(sql, sql.len()),
+            vec!["test".to_string()]
+        );
+
+        let sql = "SELECT a.b.c.";
+        assert_eq!(
+            dot_qualifier_chain(sql, sql.len()),
+            vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        );
+
+        let sql = "SELECT users.";
+        assert_eq!(
+            dot_qualifier_chain(sql, sql.len()),
+            vec!["users".to_string()]
+        );
+
+        assert!(dot_qualifier_chain("SELECT 1", 8).is_empty());
+    }
+
+    #[test]
+    fn dot_completion_target_resolves_foreign_chain() {
+        let schema = cross_schema_fixture();
+
+        // 当前 scope 前缀 → 当前库表列表
+        assert_eq!(
+            sql_dot_completion_target_for_chain(&schema, &["app".to_string()]),
+            SqlDotCompletionTarget::Tables
+        );
+        assert_eq!(
+            sql_dot_completion_target_for_chain(&schema, &["public".to_string()]),
+            SqlDotCompletionTarget::Tables
+        );
+
+        // 已知外部 qualifier → 外部表列表
+        assert_eq!(
+            sql_dot_completion_target_for_chain(&schema, &["test2".to_string()]),
+            SqlDotCompletionTarget::ForeignTables("test2".to_string())
+        );
+        assert_eq!(
+            sql_dot_completion_target_for_chain(&schema, &["TEST2".to_string()]),
+            SqlDotCompletionTarget::ForeignTables("test2".to_string())
+        );
+
+        // 当前库表名 → 列
+        assert_eq!(
+            sql_dot_completion_target_for_chain(&schema, &["users".to_string()]),
+            SqlDotCompletionTarget::Columns("users".to_string())
+        );
+
+        // 外部 qualifier.表 → 外部列
+        assert_eq!(
+            sql_dot_completion_target_for_chain(&schema, &["test2".to_string(), "t1".to_string()]),
+            SqlDotCompletionTarget::ForeignColumns("test2".to_string(), "t1".to_string())
+        );
+        assert_eq!(
+            sql_dot_completion_target_for_chain(&schema, &["TEST2".to_string(), "t1".to_string()]),
+            SqlDotCompletionTarget::ForeignColumns("test2".to_string(), "t1".to_string())
+        );
+
+        // 当前库前缀.表 → 列（等价于裸表名）
+        assert_eq!(
+            sql_dot_completion_target_for_chain(&schema, &["app".to_string(), "users".to_string()]),
+            SqlDotCompletionTarget::Columns("users".to_string())
+        );
+
+        // 未知 qualifier → None
+        assert_eq!(
+            sql_dot_completion_target_for_chain(&schema, &["missing".to_string()]),
+            SqlDotCompletionTarget::None
+        );
+        assert_eq!(
+            sql_dot_completion_target_for_chain(
+                &schema,
+                &["missing".to_string(), "t1".to_string()]
+            ),
+            SqlDotCompletionTarget::None
+        );
+        // 超过两级限定链暂不支持
+        assert_eq!(
+            sql_dot_completion_target_for_chain(
+                &schema,
+                &["a".to_string(), "b".to_string(), "c".to_string()]
+            ),
+            SqlDotCompletionTarget::None
+        );
+    }
+
+    #[test]
+    fn pending_foreign_qualifiers_dedupe_and_skip_cached() {
+        let sql = "SELECT test2.t1 FROM app.users; SELECT test2.t2";
+        let pending_schema = SqlSchema::default()
+            .with_scope(Some("app".to_string()), None)
+            .with_qualifiers(vec![("test2".to_string(), "Database".to_string())]);
+        assert_eq!(
+            pending_foreign_qualifiers(sql, &pending_schema),
+            vec!["test2".to_string()]
+        );
+
+        // 已缓存后不再触发
+        let cached_schema = pending_schema
+            .clone()
+            .with_foreign_schema(foreign_schema_fixture());
+        assert!(pending_foreign_qualifiers(sql, &cached_schema).is_empty());
+    }
+
+    #[test]
+    fn foreign_items_respect_prefix_filter_and_insert_text() {
+        let schema = cross_schema_fixture();
+
+        let tables = foreign_table_items(
+            find_foreign_fixture(&schema),
+            &LocalSqlContext::TableName,
+            "T",
+            hover_range(),
+        );
+        assert_eq!(item_labels(&tables), vec!["t1".to_string()]);
+        assert_eq!(item_new_text(&tables[0]), "t1");
+
+        let all_tables = foreign_table_items(
+            find_foreign_fixture(&schema),
+            &LocalSqlContext::TableName,
+            "",
+            hover_range(),
+        );
+        assert_eq!(item_labels(&all_tables), vec!["t1".to_string()]);
+
+        let columns = foreign_column_items(
+            find_foreign_fixture(&schema),
+            "t1",
+            &LocalSqlContext::DotColumn("test2".to_string()),
+            "C",
+            hover_range(),
+        );
+        assert_eq!(item_labels(&columns), vec!["c1".to_string()]);
+    }
+
+    fn find_foreign_fixture(schema: &SqlSchema) -> &ForeignSchema {
+        schema
+            .foreign_schemas
+            .get("test2")
+            .expect("foreign schema fixture should be cached")
+    }
+
+    #[test]
+    fn qualifier_items_insert_trailing_dot() {
+        let schema = cross_schema_fixture();
+        let items = qualifier_name_items(&schema, &LocalSqlContext::TableName, "TE", hover_range());
+        assert_eq!(item_labels(&items), vec!["test2".to_string()]);
+        assert_eq!(item_new_text(&items[0]), "test2.");
+        assert_eq!(items[0].kind, Some(CompletionItemKind::MODULE));
+
+        let current =
+            qualifier_name_items(&schema, &LocalSqlContext::TableName, "AP", hover_range());
+        assert_eq!(item_labels(&current), vec!["app".to_string()]);
+        assert_eq!(item_new_text(&current[0]), "app.");
+
+        // 不匹配的前缀不出现在列表
+        let none = qualifier_name_items(&schema, &LocalSqlContext::TableName, "zzz", hover_range());
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn find_columns_with_foreign_falls_back_to_foreign_cache() {
+        let schema = cross_schema_fixture();
+
+        // 当前库表优先
+        let current = find_columns_with_foreign(&schema, "users").unwrap();
+        assert_eq!(current[0].0, "id");
+
+        // 当前库没有时回退到外部缓存
+        let foreign = find_columns_with_foreign(&schema, "t1").unwrap();
+        assert_eq!(foreign[0].0, "c1");
+
+        // 都没有 → None
+        assert!(find_columns_with_foreign(&schema, "missing").is_none());
+    }
+}
+
+// =========================================================================
+// **Feature: 跨库限定名补全 —— provider 端到端行为（gpui 测试）**
+// =========================================================================
+
+#[cfg(test)]
+mod cross_schema_provider_tests {
+    use crate::sql_editor::{
+        DefaultSqlCompletionProvider, ForeignSchema, ForeignSchemaScope, SqlSchema,
+    };
+    use gpui::{AppContext, Context, Entity, IntoElement, Render, Window, div};
+    use gpui_component::input::{CompletionProvider, InputState};
+    use gpui_component::{Rope, Theme};
+    use lsp_types::{CompletionContext, CompletionResponse, CompletionTriggerKind};
+    use std::collections::HashMap;
+
+    struct Root(Entity<InputState>);
+
+    impl Render for Root {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    fn cross_schema_fixture() -> SqlSchema {
+        let mut columns_by_table = HashMap::new();
+        columns_by_table.insert(
+            "t1".to_string(),
+            vec![("c1".to_string(), "INT".to_string(), String::new())],
+        );
+        SqlSchema::default()
+            .with_scope(Some("app".to_string()), None)
+            .with_tables([("users", "")])
+            .with_qualifiers(vec![("test2".to_string(), "Database".to_string())])
+            .with_foreign_schema(ForeignSchema {
+                name: "test2".to_string(),
+                scope: ForeignSchemaScope {
+                    database: "test2".to_string(),
+                    schema: None,
+                },
+                tables: vec![("t1".to_string(), String::new())],
+                columns_by_table,
+                table_details: HashMap::new(),
+            })
+    }
+
+    #[gpui::test]
+    async fn provider_completes_qualifiers_tables_and_columns(cx: &mut gpui::TestAppContext) {
+        let provider = DefaultSqlCompletionProvider::new(cross_schema_fixture());
+
+        let handle = cx.update(|cx| {
+            cx.open_window(gpui::WindowOptions::default(), |window, cx| {
+                cx.set_global(Theme::default());
+                let input = cx.new(|cx| InputState::new(window, cx));
+                cx.new(|_| Root(input))
+            })
+            .unwrap()
+        });
+        let (
+            qualifiers,
+            current_qualifier,
+            tables,
+            columns,
+            from_tables,
+            from_prefix,
+            from_current_qualifier,
+            scoped_tables,
+        ) = handle
+            .update(cx, |root, window, cx| {
+                let input = root.0.clone();
+                let mut run = |rope: Rope| {
+                    input.update(cx, |_state, cx| {
+                        let trigger = CompletionContext {
+                            trigger_kind: CompletionTriggerKind::INVOKED,
+                            trigger_character: None,
+                        };
+                        provider.completions(&rope, rope.len(), trigger, window, cx)
+                    })
+                };
+                let t1 = run(Rope::from_str("SELECT te"));
+                let t2 = run(Rope::from_str("SELECT ap"));
+                let t3 = run(Rope::from_str("SELECT * FROM test2."));
+                let t4 = run(Rope::from_str("SELECT test2.t1."));
+                let t5 = run(Rope::from_str("SELECT * FROM "));
+                let t6 = run(Rope::from_str("SELECT * FROM us"));
+                let t7 = run(Rope::from_str("SELECT * FROM ap"));
+                let t8 = run(Rope::from_str("SELECT * FROM app."));
+                cx.spawn(async move |_, _| {
+                    let labels = |response: anyhow::Result<CompletionResponse>| -> anyhow::Result<Vec<String>> {
+                        let items = match response? {
+                            CompletionResponse::Array(items) => items,
+                            CompletionResponse::List(list) => list.items,
+                        };
+                        Ok(items.into_iter().map(|item| item.label).collect())
+                    };
+                    anyhow::Ok((
+                        labels(t1.await)?,
+                        labels(t2.await)?,
+                        labels(t3.await)?,
+                        labels(t4.await)?,
+                        labels(t5.await)?,
+                        labels(t6.await)?,
+                        labels(t7.await)?,
+                        labels(t8.await)?,
+                    ))
+                })
+            })
+            .unwrap()
+            .await
+            .unwrap();
+
+        assert!(
+            qualifiers.iter().any(|label| label == "test2"),
+            "输入库名前缀应提示其他数据库，实际 {qualifiers:?}"
+        );
+        assert!(
+            current_qualifier.iter().any(|label| label == "app"),
+            "输入当前库前缀应提示选中的数据库，实际 {current_qualifier:?}"
+        );
+        assert!(
+            tables.iter().any(|label| label == "t1"),
+            "`db.` 应提示该库的表，实际 {tables:?}"
+        );
+        assert!(
+            columns.iter().any(|label| label == "c1"),
+            "`db.tbl.` 应提示该表的列，实际 {columns:?}"
+        );
+        assert!(
+            from_tables.iter().any(|label| label == "users"),
+            "`FROM ` 应提示当前数据库的表，实际 {from_tables:?}"
+        );
+        assert!(
+            from_prefix.iter().any(|label| label == "users"),
+            "`FROM us` 应按前缀提示当前数据库的表，实际 {from_prefix:?}"
+        );
+        assert!(
+            from_current_qualifier.iter().any(|label| label == "app"),
+            "`FROM ap` 应提示选中的数据库，实际 {from_current_qualifier:?}"
+        );
+        assert!(
+            scoped_tables.iter().any(|label| label == "users"),
+            "当前 database 限定名应提示当前表，实际 {scoped_tables:?}"
+        );
+    }
+}
+
+/// 回归测试：多语句文档里的字段补全必须按「当前语句」收窄（issue #329）。
+///
+/// 症状：写 `select * from user where ` 时，候选里混进文档中其他语句的表的字段，
+/// 并且因为跨表出现同名列，裸列名被迫退化成 `table.column` 形式，用户不得不加别名。
+#[cfg(test)]
+mod statement_scope_provider_tests {
+    use crate::sql_editor::{DefaultSqlCompletionProvider, SqlSchema};
+    use gpui::{AppContext, Context, Entity, IntoElement, Render, Task, Window, div};
+    use gpui_component::input::{CompletionProvider, InputState};
+    use gpui_component::{Rope, Theme};
+    use lsp_types::{CompletionContext, CompletionResponse, CompletionTriggerKind};
+
+    struct Root(Entity<InputState>);
+
+    impl Render for Root {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    /// `users(id, name)` 与 `logs(id, message)`：两表有同名列 `id`。
+    fn fixture() -> SqlSchema {
+        SqlSchema::default()
+            .with_tables([("users", ""), ("logs", "")])
+            .with_table_columns("users", [("id", ""), ("name", "")])
+            .with_table_columns("logs", [("id", ""), ("message", "")])
+    }
+
+    async fn completion_labels(
+        tasks: Vec<Task<anyhow::Result<CompletionResponse>>>,
+    ) -> anyhow::Result<Vec<Vec<String>>> {
+        let mut all = Vec::new();
+        for task in tasks {
+            let items = match task.await? {
+                CompletionResponse::Array(items) => items,
+                CompletionResponse::List(list) => list.items,
+            };
+            all.push(items.into_iter().map(|item| item.label).collect());
+        }
+        anyhow::Ok(all)
+    }
+
+    #[gpui::test]
+    async fn columns_do_not_leak_from_other_statements(cx: &mut gpui::TestAppContext) {
+        let provider = DefaultSqlCompletionProvider::new(fixture());
+
+        let handle = cx.update(|cx| {
+            cx.open_window(gpui::WindowOptions::default(), |window, cx| {
+                cx.set_global(Theme::default());
+                let input = cx.new(|cx| InputState::new(window, cx));
+                cx.new(|_| Root(input))
+            })
+            .unwrap()
+        });
+
+        let labels = handle
+            .update(cx, |root, window, cx| {
+                let input = root.0.clone();
+                let mut run = |sql: &str| {
+                    let rope = Rope::from_str(sql);
+                    let end = rope.len();
+                    input.update(cx, |_state, cx| {
+                        let trigger = CompletionContext {
+                            trigger_kind: CompletionTriggerKind::INVOKED,
+                            trigger_character: None,
+                        };
+                        provider.completions(&rope, end, trigger, window, cx)
+                    })
+                };
+                // 单语句：基线，候选只应来自 users
+                let single = run("SELECT * FROM users WHERE ");
+                // 多语句：当前语句是 users，前一条语句的表 logs 不得参与
+                let multi = run("SELECT * FROM logs WHERE id > 1;\nSELECT * FROM users WHERE ");
+                // 单语句限定列：别名 u 应能解析到 users
+                let dot_single = run("SELECT * FROM users u WHERE u.");
+                // 多语句限定列：别名只在当前语句内解析
+                let dot_multi = run("SELECT * FROM logs l;\nSELECT * FROM users u WHERE u.");
+                // 多语句：上一条语句的别名 l 不应再解析出 logs 的列
+                let stale_alias = run("SELECT * FROM logs l;\nSELECT l.");
+                let tasks = vec![single, multi, dot_single, dot_multi, stale_alias];
+                cx.spawn(async move |_, _| completion_labels(tasks).await)
+            })
+            .unwrap()
+            .await
+            .unwrap();
+
+        let [single, multi, dot_single, dot_multi, stale_alias] =
+            <[Vec<String>; 5]>::try_from(labels).expect("应返回 5 组候选");
+
+        assert!(
+            single.iter().any(|label| label == "id") && single.iter().any(|label| label == "name"),
+            "单语句 `FROM users WHERE` 应提示 users 的字段，实际 {single:?}"
+        );
+        assert!(
+            multi.iter().any(|label| label == "id") && multi.iter().any(|label| label == "name"),
+            "多语句下当前语句仍应提示 users 的字段，实际 {multi:?}"
+        );
+        assert!(
+            !multi.iter().any(|label| label == "message"),
+            "多语句下不应出现其他语句表 logs 的字段，实际 {multi:?}"
+        );
+        assert!(
+            !multi.iter().any(|label| label.starts_with("logs.")),
+            "多语句下不应出现其他语句表的限定名候选，实际 {multi:?}"
+        );
+        assert!(
+            dot_single.iter().any(|label| label == "id")
+                && dot_single.iter().any(|label| label == "name"),
+            "`u.` 应提示别名对应表的字段，实际 {dot_single:?}"
+        );
+        assert!(
+            dot_multi.iter().any(|label| label == "id")
+                && dot_multi.iter().any(|label| label == "name"),
+            "多语句下 `u.` 仍应提示当前语句别名对应表的字段，实际 {dot_multi:?}"
+        );
+        assert!(
+            !dot_multi.iter().any(|label| label == "message"),
+            "多语句下 `u.` 不应提示其他语句表的字段，实际 {dot_multi:?}"
+        );
+        assert!(
+            !stale_alias.iter().any(|label| label == "message"),
+            "上一条语句的别名不应在当前语句里解析出字段，实际 {stale_alias:?}"
         );
     }
 }

@@ -2,17 +2,26 @@ use anyhow::Result;
 use gpui::{App, SharedString};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
+use crate::crypto;
 use crate::storage::connection::SqliteConnection;
+use crate::storage::credential_vault::CredentialRepository;
 use crate::storage::manager::{GlobalStorageState, now};
-use crate::storage::models::has_decrypt_failure_in_sensitive_fields;
+use crate::storage::models::{ExtensionConnectionParams, has_connection_decrypt_failure};
 use crate::storage::quick_command::QuickCommandRepository;
 use crate::storage::row_mapping::FromSqliteRow;
 use crate::storage::sftp_favorite_path::SftpFavoritePathRepository;
+use crate::storage::sql_execution_history::SqlExecutionHistoryRepository;
 use crate::storage::team_key_cache::TeamKeyCacheRepository;
 use crate::storage::team_membership_cache::TeamMembershipCacheRepository;
 use crate::storage::terminal_command_history::TerminalCommandHistoryRepository;
 use crate::storage::traits::Repository;
-use crate::storage::{ConnectionType, StoredConnection, Workspace};
+use crate::storage::{ConnectionType, PreferredOpenMode, StoredConnection, Workspace};
+
+/// `preferred_open_mode` 列的序列化形态（与云同步 JSON 保持一致）。
+fn serialize_preferred_open_mode(mode: Option<PreferredOpenMode>) -> Result<Option<String>> {
+    mode.map(|mode| serde_json::to_string(&mode).map_err(Into::into))
+        .transpose()
+}
 
 struct ConnectionRow {
     id: i64,
@@ -32,6 +41,8 @@ struct ConnectionRow {
     updated_at: i64,
     team_id: Option<String>,
     owner_id: Option<String>,
+    preferred_open_mode: Option<String>,
+    ai_access_level: Option<String>,
 }
 
 impl FromSqliteRow for ConnectionRow {
@@ -57,6 +68,8 @@ impl FromSqliteRow for ConnectionRow {
             updated_at: row.get("updated_at")?,
             team_id: row.get("team_id").unwrap_or(None),
             owner_id: row.get("owner_id").unwrap_or(None),
+            preferred_open_mode: row.get("preferred_open_mode").unwrap_or(None),
+            ai_access_level: row.get("ai_access_level").unwrap_or(None),
         })
     }
 }
@@ -81,6 +94,14 @@ impl From<ConnectionRow> for StoredConnection {
             updated_at: Some(row.updated_at),
             team_id: row.team_id,
             owner_id: row.owner_id,
+            preferred_open_mode: row
+                .preferred_open_mode
+                .as_deref()
+                .and_then(|mode| serde_json::from_str::<Option<PreferredOpenMode>>(mode).ok())
+                .flatten(),
+            ai_access_level: tool_runtime::AiAccessLevel::from_storage(
+                row.ai_access_level.as_deref(),
+            ),
         };
         // 从数据库读取后自动解密敏感字段
         conn.params = conn.decrypt_params();
@@ -148,6 +169,139 @@ impl ConnectionRepository {
         Self { conn }
     }
 
+    /// Returns a credential repository backed by the same local database.
+    ///
+    /// Runtime connection consumers use this to resolve vault references into
+    /// temporary connection clones immediately before connecting.
+    pub fn credential_repository(&self) -> CredentialRepository {
+        CredentialRepository::new(self.conn.clone())
+    }
+
+    /// 连接级 AI 访问策略的读写入口（issue #437）。
+    ///
+    /// 策略是 `connections.ai_access_level` 列（`NULL` = 默认「允许」），随连接一起
+    /// 云同步与导入导出。
+    /// 读取连接的 AI 访问策略（`NULL` 按允许处理）。
+    pub fn ai_access_level(&self, connection_id: i64) -> Result<tool_runtime::AiAccessLevel> {
+        self.conn.with_connection(|conn| {
+            let level: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT ai_access_level FROM connections WHERE id = ?1",
+                    params![connection_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let level =
+                level.ok_or_else(|| anyhow::anyhow!("connection {connection_id} was not found"))?;
+            Ok(tool_runtime::AiAccessLevel::from_storage(level.as_deref()))
+        })
+    }
+
+    /// 批量读取连接的 AI 访问策略，只返回非默认档位的连接。
+    pub fn ai_access_levels(
+        &self,
+    ) -> Result<std::collections::HashMap<i64, tool_runtime::AiAccessLevel>> {
+        self.conn.with_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, ai_access_level FROM connections WHERE ai_access_level IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+            })?;
+            let mut levels = std::collections::HashMap::new();
+            for row in rows {
+                let (id, level) = row?;
+                levels.insert(
+                    id,
+                    tool_runtime::AiAccessLevel::from_storage(level.as_deref()),
+                );
+            }
+            Ok(levels)
+        })
+    }
+
+    /// 列出被限制（只读或禁止）AI 操作的连接，按策略从重到轻排序。
+    pub fn ai_access_restricted(&self) -> Result<Vec<tool_runtime::RestrictedConnection>> {
+        self.conn.with_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, ai_access_level FROM connections WHERE ai_access_level IS NOT NULL AND ai_access_level != 'allowed'",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(tool_runtime::RestrictedConnection {
+                    connection_id: row.get(0)?,
+                    name: row.get(1)?,
+                    level: tool_runtime::AiAccessLevel::from_storage(
+                        row.get::<_, Option<String>>(2)?.as_deref(),
+                    ),
+                })
+            })?;
+            let mut restricted = Vec::new();
+            for row in rows {
+                restricted.push(row?);
+            }
+            Ok(restricted)
+        })
+    }
+
+    pub fn set_ai_access_level(
+        &self,
+        connection_id: i64,
+        level: tool_runtime::AiAccessLevel,
+    ) -> Result<()> {
+        // 「允许」写回 `NULL`，让默认值不落库（升级上来的旧行同样保持为空）。
+        let stored = (level != tool_runtime::AiAccessLevel::Allowed).then(|| level.as_str());
+        self.conn.with_connection(|conn| {
+            let updated = conn.execute(
+                "UPDATE connections SET ai_access_level = ?1 WHERE id = ?2",
+                params![stored, connection_id],
+            )?;
+            anyhow::ensure!(updated == 1, "Connection {connection_id} not found");
+            Ok(())
+        })
+    }
+
+    pub fn resolve_extension_secret(&self, extension_id: &str, reference: &str) -> Result<Vec<u8>> {
+        let (connection_id, field_id) = reference
+            .split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("extension secret reference must be <id>:<field>"))?;
+        let connection_id = connection_id.parse::<i64>()?;
+        let raw = self.conn.with_connection(|conn| {
+            conn.query_row(
+                "SELECT connection_type, params FROM connections WHERE id = ?1",
+                [connection_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+        })?;
+        let (connection_type, params) =
+            raw.ok_or_else(|| anyhow::anyhow!("extension connection was not found"))?;
+        anyhow::ensure!(
+            ConnectionType::from_str(&connection_type) == ConnectionType::Extension,
+            "connection is not an extension connection"
+        );
+        let params: ExtensionConnectionParams = serde_json::from_str(&params)?;
+        params.validate()?;
+        anyhow::ensure!(
+            params.extension_id == extension_id,
+            "extension does not own this connection"
+        );
+        let encrypted = params
+            .secrets
+            .get(field_id)
+            .ok_or_else(|| anyhow::anyhow!("extension connection secret was not found"))?;
+        anyhow::ensure!(
+            crypto::has_master_key() && crypto::is_encrypted(encrypted),
+            "extension connection secret cannot be decrypted safely"
+        );
+        let secret = crypto::decrypt_password(encrypted);
+        anyhow::ensure!(
+            !secret.is_empty(),
+            "extension connection secret decryption failed"
+        );
+        Ok(secret.into_bytes())
+    }
+
     pub fn get_for_sensitive_export(
         &self,
         id: i64,
@@ -156,7 +310,7 @@ impl ConnectionRepository {
     ) -> Result<Option<StoredConnection>> {
         self.conn.with_connection(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, credential_revision, name, connection_type, params, workspace_id, selected_databases, remark, sync_enabled, cloud_id, last_synced_at, last_used_at, sort_order, created_at, updated_at, team_id, owner_id
+                "SELECT id, credential_revision, name, connection_type, params, workspace_id, selected_databases, remark, sync_enabled, cloud_id, last_synced_at, last_used_at, sort_order, created_at, updated_at, team_id, owner_id, preferred_open_mode, ai_access_level
                  FROM connections
                  WHERE id = ?1
                    AND ((team_id = ?2) OR (team_id IS NULL AND ?2 IS NULL))
@@ -169,9 +323,11 @@ impl ConnectionRepository {
             let row = ConnectionRow::from_row(row)?;
             let params_are_valid_json =
                 serde_json::from_str::<serde_json::Value>(&row.params).is_ok();
-            if !params_are_valid_json
-                || has_decrypt_failure_in_sensitive_fields(&row.params)
-            {
+            let decrypt_failure = has_connection_decrypt_failure(
+                ConnectionType::from_str(&row.connection_type),
+                &row.params,
+            );
+            if !params_are_valid_json || decrypt_failure {
                 anyhow::bail!("Sensitive connection information is unavailable");
             }
             Ok(Some(row.into()))
@@ -179,13 +335,19 @@ impl ConnectionRepository {
     }
 
     pub fn upsert_cloud_connection(&self, item: &mut StoredConnection) -> Result<()> {
+        // 云端下行可能携带旧版 Mqtt 形态,写入前归一为扩展连接
+        item.try_migrate_legacy_middleware_connection();
         let cloud_id = item
             .cloud_id
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("Cloud connection requires cloud_id"))?;
         let connection_type = item.connection_type.to_string();
-        let encrypted_params = item.encrypt_params();
+        let encrypted_params = item.try_encrypt_params()?;
         let sync_enabled = i64::from(item.sync_enabled);
+        let preferred_open_mode = serialize_preferred_open_mode(item.preferred_open_mode)?;
+        // 默认「允许」写 `NULL`，与 `set_ai_access_level` 的语义保持一致。
+        let ai_access_level = (item.ai_access_level != tool_runtime::AiAccessLevel::Allowed)
+            .then(|| item.ai_access_level.as_str());
         let ts = now();
         let (id, credential_revision) = self.conn.with_connection(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(
@@ -201,8 +363,8 @@ impl ConnectionRepository {
                 .optional()?;
             let id = if let Some(id) = existing_id {
                 let updated = tx.execute(
-                    "UPDATE connections SET name = ?1, connection_type = ?2, params = ?3, workspace_id = ?4, selected_databases = ?5, remark = ?6, sync_enabled = ?7, cloud_id = ?8, last_synced_at = ?9, team_id = ?10, owner_id = ?11, updated_at = ?12, credential_revision = credential_revision + 1 WHERE id = ?13 AND credential_revision < ?14",
-                    params![item.name, connection_type, encrypted_params, item.workspace_id, item.selected_databases, item.remark, sync_enabled, cloud_id, item.last_synced_at, item.team_id, item.owner_id, ts, id, i64::MAX],
+                    "UPDATE connections SET name = ?1, connection_type = ?2, params = ?3, workspace_id = ?4, selected_databases = ?5, remark = ?6, sync_enabled = ?7, cloud_id = ?8, last_synced_at = ?9, team_id = ?10, owner_id = ?11, preferred_open_mode = ?12, ai_access_level = ?13, updated_at = ?14, credential_revision = credential_revision + 1 WHERE id = ?15 AND credential_revision < ?16",
+                    params![item.name, connection_type, encrypted_params, item.workspace_id, item.selected_databases, item.remark, sync_enabled, cloud_id, item.last_synced_at, item.team_id, item.owner_id, preferred_open_mode, ai_access_level, ts, id, i64::MAX],
                 )?;
                 anyhow::ensure!(
                     updated == 1,
@@ -211,8 +373,8 @@ impl ConnectionRepository {
                 id
             } else {
                 tx.execute(
-                    "INSERT INTO connections (name, connection_type, params, workspace_id, selected_databases, remark, sync_enabled, cloud_id, last_synced_at, team_id, owner_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                    params![item.name, connection_type, encrypted_params, item.workspace_id, item.selected_databases, item.remark, sync_enabled, cloud_id, item.last_synced_at, item.team_id, item.owner_id, ts, ts],
+                    "INSERT INTO connections (name, connection_type, params, workspace_id, selected_databases, remark, sync_enabled, cloud_id, last_synced_at, team_id, owner_id, preferred_open_mode, ai_access_level, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                    params![item.name, connection_type, encrypted_params, item.workspace_id, item.selected_databases, item.remark, sync_enabled, cloud_id, item.last_synced_at, item.team_id, item.owner_id, preferred_open_mode, ai_access_level, ts, ts],
                 )?;
                 tx.last_insert_rowid()
             };
@@ -252,9 +414,11 @@ impl Repository for ConnectionRepository {
     }
 
     fn insert(&self, item: &mut Self::Entity) -> Result<i64> {
+        // 导入/恢复等路径可能落库旧版 Mqtt 形态,写入前归一为扩展连接
+        item.try_migrate_legacy_middleware_connection();
         let name = item.name.clone();
         let connection_type = item.connection_type.to_string();
-        let params_str = item.encrypt_params();
+        let params_str = item.try_encrypt_params()?;
         let workspace_id = item.workspace_id;
         let selected_databases = item.selected_databases.clone();
         let remark = item.remark.clone();
@@ -263,13 +427,16 @@ impl Repository for ConnectionRepository {
         let last_synced_at = item.last_synced_at;
         let team_id = item.team_id.clone();
         let owner_id = item.owner_id.clone();
+        // 默认「允许」写 `NULL`，与 `set_ai_access_level` 的语义保持一致。
+        let ai_access_level = (item.ai_access_level != tool_runtime::AiAccessLevel::Allowed)
+            .then(|| item.ai_access_level.as_str());
         let ts = now();
 
         let id = self.conn.with_connection(|conn| {
             conn.execute(
-                "INSERT INTO connections (name, connection_type, params, workspace_id, selected_databases, remark, sync_enabled, cloud_id, last_synced_at, team_id, owner_id, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                params![name, connection_type, params_str, workspace_id, selected_databases, remark, sync_enabled, cloud_id, last_synced_at, team_id, owner_id, ts, ts],
+                "INSERT INTO connections (name, connection_type, params, workspace_id, selected_databases, remark, sync_enabled, cloud_id, last_synced_at, team_id, owner_id, ai_access_level, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![name, connection_type, params_str, workspace_id, selected_databases, remark, sync_enabled, cloud_id, last_synced_at, team_id, owner_id, ai_access_level, ts, ts],
             )?;
             Ok(conn.last_insert_rowid())
         })?;
@@ -288,7 +455,7 @@ impl Repository for ConnectionRepository {
             .ok_or_else(|| anyhow::anyhow!("Cannot update without ID"))?;
         let name = item.name.clone();
         let connection_type = item.connection_type.to_string();
-        let params_str = item.encrypt_params();
+        let params_str = item.try_encrypt_params()?;
         let workspace_id = item.workspace_id;
         let selected_databases = item.selected_databases.clone();
         let remark = item.remark.clone();
@@ -297,12 +464,16 @@ impl Repository for ConnectionRepository {
         let last_synced_at = item.last_synced_at;
         let team_id = item.team_id.clone();
         let owner_id = item.owner_id.clone();
+        let preferred_open_mode = serialize_preferred_open_mode(item.preferred_open_mode)?;
+        // 默认「允许」写 `NULL`，与 `set_ai_access_level` 的语义保持一致。
+        let ai_access_level = (item.ai_access_level != tool_runtime::AiAccessLevel::Allowed)
+            .then(|| item.ai_access_level.as_str());
         let ts = now();
 
         self.conn.with_connection(|conn| {
             let updated = conn.execute(
-                "UPDATE connections SET name = ?1, connection_type = ?2, params = ?3, workspace_id = ?4, selected_databases = ?5, remark = ?6, sync_enabled = ?7, cloud_id = ?8, last_synced_at = ?9, team_id = ?10, owner_id = ?11, updated_at = ?12, credential_revision = credential_revision + 1 WHERE id = ?13 AND credential_revision < ?14",
-                params![name, connection_type, params_str, workspace_id, selected_databases, remark, sync_enabled, cloud_id, last_synced_at, team_id, owner_id, ts, id, i64::MAX],
+                "UPDATE connections SET name = ?1, connection_type = ?2, params = ?3, workspace_id = ?4, selected_databases = ?5, remark = ?6, sync_enabled = ?7, cloud_id = ?8, last_synced_at = ?9, team_id = ?10, owner_id = ?11, preferred_open_mode = ?12, ai_access_level = ?13, updated_at = ?14, credential_revision = credential_revision + 1 WHERE id = ?15 AND credential_revision < ?16",
+                params![name, connection_type, params_str, workspace_id, selected_databases, remark, sync_enabled, cloud_id, last_synced_at, team_id, owner_id, preferred_open_mode, ai_access_level, ts, id, i64::MAX],
             )?;
             anyhow::ensure!(
                 updated == 1,
@@ -322,7 +493,7 @@ impl Repository for ConnectionRepository {
     fn get(&self, id: i64) -> Result<Option<Self::Entity>> {
         self.conn.with_connection(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, credential_revision, name, connection_type, params, workspace_id, selected_databases, remark, sync_enabled, cloud_id, last_synced_at, last_used_at, sort_order, created_at, updated_at, team_id, owner_id FROM connections WHERE id = ?1",
+                "SELECT id, credential_revision, name, connection_type, params, workspace_id, selected_databases, remark, sync_enabled, cloud_id, last_synced_at, last_used_at, sort_order, created_at, updated_at, team_id, owner_id, preferred_open_mode, ai_access_level FROM connections WHERE id = ?1",
             )?;
             let mut rows = stmt.query(params![id])?;
             if let Some(row) = rows.next()? {
@@ -336,7 +507,7 @@ impl Repository for ConnectionRepository {
     fn list(&self) -> Result<Vec<Self::Entity>> {
         self.conn.with_connection(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, credential_revision, name, connection_type, params, workspace_id, selected_databases, remark, sync_enabled, cloud_id, last_synced_at, last_used_at, sort_order, created_at, updated_at, team_id, owner_id FROM connections ORDER BY COALESCE(last_used_at, updated_at, created_at) DESC, id DESC",
+                "SELECT id, credential_revision, name, connection_type, params, workspace_id, selected_databases, remark, sync_enabled, cloud_id, last_synced_at, last_used_at, sort_order, created_at, updated_at, team_id, owner_id, preferred_open_mode, ai_access_level FROM connections ORDER BY COALESCE(last_used_at, updated_at, created_at) DESC, id DESC",
             )?;
             let rows = stmt.query_map([], |row| ConnectionRow::from_row(row))?;
             let mut results = Vec::new();
@@ -371,9 +542,9 @@ impl ConnectionRepository {
     pub fn list_by_workspace(&self, workspace_id: Option<i64>) -> Result<Vec<StoredConnection>> {
         self.conn.with_connection(|conn| {
             let sql = if workspace_id.is_some() {
-                "SELECT id, credential_revision, name, connection_type, params, workspace_id, selected_databases, remark, sync_enabled, cloud_id, last_synced_at, last_used_at, sort_order, created_at, updated_at, team_id, owner_id FROM connections WHERE workspace_id = ?1 ORDER BY COALESCE(last_used_at, updated_at, created_at) DESC, id DESC"
+                "SELECT id, credential_revision, name, connection_type, params, workspace_id, selected_databases, remark, sync_enabled, cloud_id, last_synced_at, last_used_at, sort_order, created_at, updated_at, team_id, owner_id, preferred_open_mode, ai_access_level FROM connections WHERE workspace_id = ?1 ORDER BY COALESCE(last_used_at, updated_at, created_at) DESC, id DESC"
             } else {
-                "SELECT id, credential_revision, name, connection_type, params, workspace_id, selected_databases, remark, sync_enabled, cloud_id, last_synced_at, last_used_at, sort_order, created_at, updated_at, team_id, owner_id FROM connections WHERE workspace_id IS NULL ORDER BY COALESCE(last_used_at, updated_at, created_at) DESC, id DESC"
+                "SELECT id, credential_revision, name, connection_type, params, workspace_id, selected_databases, remark, sync_enabled, cloud_id, last_synced_at, last_used_at, sort_order, created_at, updated_at, team_id, owner_id, preferred_open_mode, ai_access_level FROM connections WHERE workspace_id IS NULL ORDER BY COALESCE(last_used_at, updated_at, created_at) DESC, id DESC"
             };
             let mut stmt = conn.prepare(sql)?;
 
@@ -427,6 +598,20 @@ impl ConnectionRepository {
         })
     }
 
+    /// 对齐连接所属的工作空间（同步时按云端记录解析结果写入）
+    ///
+    /// 与 [`Self::update_sync_status`] 不同，这里刻意不改动 `updated_at`：
+    /// 归属对齐属于同步过程自身的收敛动作，不应该看起来像一次本地修改。
+    pub fn update_workspace_id(&self, id: i64, workspace_id: Option<i64>) -> Result<()> {
+        self.conn.with_connection(|conn| {
+            conn.execute(
+                "UPDATE connections SET workspace_id = ?1 WHERE id = ?2",
+                params![workspace_id, id],
+            )?;
+            Ok(())
+        })
+    }
+
     /// 记录连接最近一次被打开的时间，不影响内容更新时间和云同步判断。
     pub fn touch_last_used(&self, id: i64) -> Result<()> {
         let ts = now();
@@ -439,8 +624,18 @@ impl ConnectionRepository {
         })
     }
 
-    /// 暂停连接拖拽排序：当前连接列表以 LRU 为准，后续重新设计手动排序与 LRU 的关系后再启用。
-    #[allow(dead_code)]
+    /// 清除最近使用时间，使连接从"最近使用"列表中消失；同样不影响内容更新时间和云同步判断。
+    pub fn clear_last_used(&self, id: i64) -> Result<()> {
+        self.conn.with_connection(|conn| {
+            conn.execute(
+                "UPDATE connections SET last_used_at = NULL WHERE id = ?1",
+                params![id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// 批量更新连接手动排序；仅 `ConnectionSortOrder::Manual` 模式会触发。
     pub fn update_sort_orders(&self, orders: &[(i64, i32)]) -> Result<()> {
         self.conn.with_connection(|conn| {
             for (id, sort_order) in orders {
@@ -457,7 +652,7 @@ impl ConnectionRepository {
     pub fn list_pending_sync(&self) -> Result<Vec<StoredConnection>> {
         self.conn.with_connection(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, credential_revision, name, connection_type, params, workspace_id, selected_databases, remark, sync_enabled, cloud_id, last_synced_at, last_used_at, sort_order, created_at, updated_at, team_id, owner_id
+                "SELECT id, credential_revision, name, connection_type, params, workspace_id, selected_databases, remark, sync_enabled, cloud_id, last_synced_at, last_used_at, sort_order, created_at, updated_at, team_id, owner_id, preferred_open_mode, ai_access_level
                  FROM connections
                  WHERE sync_enabled = 1 AND (cloud_id IS NULL OR updated_at > COALESCE(last_synced_at, 0))
                  ORDER BY updated_at DESC",
@@ -475,7 +670,7 @@ impl ConnectionRepository {
     pub fn get_by_cloud_id(&self, cloud_id: &str) -> Result<Option<StoredConnection>> {
         self.conn.with_connection(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, credential_revision, name, connection_type, params, workspace_id, selected_databases, remark, sync_enabled, cloud_id, last_synced_at, last_used_at, sort_order, created_at, updated_at, team_id, owner_id
+                "SELECT id, credential_revision, name, connection_type, params, workspace_id, selected_databases, remark, sync_enabled, cloud_id, last_synced_at, last_used_at, sort_order, created_at, updated_at, team_id, owner_id, preferred_open_mode, ai_access_level
                  FROM connections WHERE cloud_id = ?1",
             )?;
             let mut rows = stmt.query(params![cloud_id])?;
@@ -493,19 +688,23 @@ impl ConnectionRepository {
     pub fn list_sync_decrypt_failures(&self) -> Result<Vec<(i64, String)>> {
         self.conn.with_connection(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, name, params FROM connections WHERE sync_enabled = 1 ORDER BY updated_at DESC",
+                "SELECT id, name, connection_type, params FROM connections WHERE sync_enabled = 1 ORDER BY updated_at DESC",
             )?;
             let rows = stmt.query_map([], |row| {
                 let id: i64 = row.get("id")?;
                 let name: String = row.get("name")?;
+                let connection_type: String = row.get("connection_type")?;
                 let params: String = row.get("params")?;
-                Ok((id, name, params))
+                Ok((id, name, connection_type, params))
             })?;
 
             let mut failures = Vec::new();
             for row in rows {
-                let (id, name, params) = row?;
-                if has_decrypt_failure_in_sensitive_fields(&params) {
+                let (id, name, connection_type, params) = row?;
+                if has_connection_decrypt_failure(
+                    ConnectionType::from_str(&connection_type),
+                    &params,
+                ) {
                     failures.push((id, name));
                 }
             }
@@ -517,7 +716,7 @@ impl ConnectionRepository {
     pub fn list_by_team(&self, team_id: &str) -> Result<Vec<StoredConnection>> {
         self.conn.with_connection(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, credential_revision, name, connection_type, params, workspace_id, selected_databases, remark, sync_enabled, cloud_id, last_synced_at, last_used_at, sort_order, created_at, updated_at, team_id, owner_id FROM connections WHERE team_id = ?1 ORDER BY COALESCE(last_used_at, updated_at, created_at) DESC, id DESC",
+                "SELECT id, credential_revision, name, connection_type, params, workspace_id, selected_databases, remark, sync_enabled, cloud_id, last_synced_at, last_used_at, sort_order, created_at, updated_at, team_id, owner_id, preferred_open_mode, ai_access_level FROM connections WHERE team_id = ?1 ORDER BY COALESCE(last_used_at, updated_at, created_at) DESC, id DESC",
             )?;
             let rows = stmt.query_map(params![team_id], |row| ConnectionRow::from_row(row))?;
             let mut results = Vec::new();
@@ -532,7 +731,7 @@ impl ConnectionRepository {
     pub fn list_personal(&self) -> Result<Vec<StoredConnection>> {
         self.conn.with_connection(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, credential_revision, name, connection_type, params, workspace_id, selected_databases, remark, sync_enabled, cloud_id, last_synced_at, last_used_at, sort_order, created_at, updated_at, team_id, owner_id FROM connections WHERE team_id IS NULL ORDER BY COALESCE(last_used_at, updated_at, created_at) DESC, id DESC",
+                "SELECT id, credential_revision, name, connection_type, params, workspace_id, selected_databases, remark, sync_enabled, cloud_id, last_synced_at, last_used_at, sort_order, created_at, updated_at, team_id, owner_id, preferred_open_mode, ai_access_level FROM connections WHERE team_id IS NULL ORDER BY COALESCE(last_used_at, updated_at, created_at) DESC, id DESC",
             )?;
             let rows = stmt.query_map([], |row| ConnectionRow::from_row(row))?;
             let mut results = Vec::new();
@@ -581,6 +780,20 @@ impl WorkspaceRepository {
             conn.execute(
                 "UPDATE workspaces SET cloud_id = ?1 WHERE id = ?2",
                 params![cloud_id, local_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// 对齐工作空间的父分组（同步时按云端记录解析结果写入）
+    ///
+    /// 刻意不改动 `updated_at`：层级对齐属于同步过程自身的收敛动作，
+    /// 不应该看起来像一次本地修改。
+    pub fn update_parent_id(&self, local_id: i64, parent_id: Option<i64>) -> Result<()> {
+        self.conn.with_connection(|conn| {
+            conn.execute(
+                "UPDATE workspaces SET parent_id = ?1 WHERE id = ?2",
+                params![parent_id, local_id],
             )?;
             Ok(())
         })
@@ -708,13 +921,28 @@ impl Repository for WorkspaceRepository {
     fn delete(&self, id: i64) -> Result<()> {
         self.conn.with_connection(|conn| {
             let transaction = conn.unchecked_transaction()?;
+            // 删除分组时把子分组和直属连接「提升一层」到被删分组的父级；
+            // 直接置 NULL 会让它们在连接树里跳到根级或随分组一起消失。
+            let Some(parent_id) = transaction
+                .query_row(
+                    "SELECT parent_id FROM workspaces WHERE id = ?1",
+                    params![id],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .optional()?
+            else {
+                return Ok(());
+            };
+            let ts = now();
+            // 提升属于真实的本地归属变更，需要刷新 updated_at 让云同步把它当作
+            // 待上传修改，否则下载端会把连接/子分组重新指回已删除的分组。
             transaction.execute(
-                "UPDATE connections SET workspace_id = NULL WHERE workspace_id = ?1",
-                params![id],
+                "UPDATE workspaces SET parent_id = ?1, updated_at = ?2 WHERE parent_id = ?3",
+                params![parent_id, ts, id],
             )?;
             transaction.execute(
-                "UPDATE workspaces SET parent_id = NULL WHERE parent_id = ?1",
-                params![id],
+                "UPDATE connections SET workspace_id = ?1, updated_at = ?2 WHERE workspace_id = ?3",
+                params![parent_id, ts, id],
             )?;
             transaction.execute("DELETE FROM workspaces WHERE id = ?1", params![id])?;
             transaction.commit()?;
@@ -871,12 +1099,216 @@ mod tests {
     use super::{ConnectionRepository, WorkspaceRepository};
     use crate::storage::connection::SqliteConnection;
     use crate::storage::migration::run_migrations;
-    use crate::storage::models::{SshAuthMethod, SshParams};
+    use crate::storage::models::{ExtensionConnectionParams, SshAuthMethod, SshParams};
     use crate::storage::traits::Repository;
     use crate::storage::{StoredConnection, Workspace};
     use rusqlite::params;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Barrier};
+
+    fn ai_access_test_repository() -> (SqliteConnection, ConnectionRepository) {
+        let _crypto_guard = crate::crypto::crypto_test_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::crypto::set_master_key_for_session("ai-access-test-key").unwrap();
+        test_repository()
+    }
+
+    #[test]
+    fn ai_access_level_roundtrips_through_the_connection_row() {
+        let (conn, repo) = ai_access_test_repository();
+        let mut connection = ssh_connection("prod-db");
+        repo.insert(&mut connection).unwrap();
+        let id = connection.id.unwrap();
+
+        // 默认（NULL）按「允许」处理，且不出现批量映射里。
+        assert_eq!(
+            tool_runtime::AiAccessLevel::Allowed,
+            repo.ai_access_level(id).unwrap()
+        );
+        assert!(!repo.ai_access_levels().unwrap().contains_key(&id));
+
+        repo.set_ai_access_level(id, tool_runtime::AiAccessLevel::Denied)
+            .unwrap();
+        assert_eq!(
+            tool_runtime::AiAccessLevel::Denied,
+            repo.ai_access_level(id).unwrap()
+        );
+        assert_eq!(
+            Some(tool_runtime::AiAccessLevel::Denied),
+            repo.ai_access_levels().unwrap().get(&id).copied()
+        );
+        let stored: Option<String> = conn
+            .with_connection(|conn| {
+                conn.query_row(
+                    "SELECT ai_access_level FROM connections WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .unwrap();
+        assert_eq!(Some("denied".to_string()), stored);
+
+        // 「允许」等价于默认值：列回到 NULL，批量映射里也不再出现。
+        repo.set_ai_access_level(id, tool_runtime::AiAccessLevel::Allowed)
+            .unwrap();
+        let stored: Option<String> = conn
+            .with_connection(|conn| {
+                conn.query_row(
+                    "SELECT ai_access_level FROM connections WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .unwrap();
+        assert_eq!(None, stored);
+        assert!(!repo.ai_access_levels().unwrap().contains_key(&id));
+        assert_eq!(
+            tool_runtime::AiAccessLevel::Allowed,
+            repo.ai_access_level(id).unwrap()
+        );
+    }
+
+    #[test]
+    fn ai_access_level_survives_loading_and_updating_the_connection() {
+        let (_conn, repo) = ai_access_test_repository();
+        let mut connection = ssh_connection("prod-db");
+        repo.insert(&mut connection).unwrap();
+        let id = connection.id.unwrap();
+        repo.set_ai_access_level(id, tool_runtime::AiAccessLevel::ReadOnly)
+            .unwrap();
+
+        // SELECT 列清单漏了该列时这里会读到默认值，测试即失败。
+        let mut loaded = repo.get(id).unwrap().expect("connection");
+        assert_eq!(
+            tool_runtime::AiAccessLevel::ReadOnly,
+            loaded.ai_access_level
+        );
+
+        // 表单整体更新（改备注）不应把策略重置回默认。
+        loaded.remark = Some("touched".to_string());
+        repo.update(&loaded).unwrap();
+        assert_eq!(
+            tool_runtime::AiAccessLevel::ReadOnly,
+            repo.ai_access_level(id).unwrap()
+        );
+
+        // 通过结构体写回策略同样生效（表单/侧栏统一走这条路）。
+        loaded.ai_access_level = tool_runtime::AiAccessLevel::Denied;
+        repo.update(&loaded).unwrap();
+        assert_eq!(
+            tool_runtime::AiAccessLevel::Denied,
+            repo.ai_access_level(id).unwrap()
+        );
+    }
+
+    #[test]
+    fn ai_access_restricted_joins_connection_names() {
+        let (_conn, repo) = ai_access_test_repository();
+        let mut connection = ssh_connection("prod-bastion");
+        repo.insert(&mut connection).unwrap();
+        let id = connection.id.unwrap();
+        repo.set_ai_access_level(id, tool_runtime::AiAccessLevel::Denied)
+            .unwrap();
+
+        let restricted = repo.ai_access_restricted().unwrap();
+        assert_eq!(1, restricted.len());
+        assert_eq!(id, restricted[0].connection_id);
+        assert_eq!("prod-bastion", restricted[0].name);
+        assert_eq!(tool_runtime::AiAccessLevel::Denied, restricted[0].level);
+
+        repo.set_ai_access_level(id, tool_runtime::AiAccessLevel::Allowed)
+            .unwrap();
+        assert!(repo.ai_access_restricted().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cloud_down_sync_applies_and_keeps_ai_access_level() {
+        let (_conn, repo) = ai_access_test_repository();
+        let mut from_cloud = ssh_connection("prod-db");
+        from_cloud.cloud_id = Some("cloud-prod".to_string());
+        from_cloud.ai_access_level = tool_runtime::AiAccessLevel::Denied;
+        repo.upsert_cloud_connection(&mut from_cloud).unwrap();
+
+        let local_id = from_cloud.id.expect("upsert assigns the local id");
+        assert_eq!(
+            tool_runtime::AiAccessLevel::Denied,
+            repo.ai_access_level(local_id).unwrap()
+        );
+
+        // 再次下行时本地 id 不变（云端 upsert 按 cloud_id 就地更新），策略随之更新。
+        let mut refresh = ssh_connection("prod-db");
+        refresh.cloud_id = Some("cloud-prod".to_string());
+        refresh.ai_access_level = tool_runtime::AiAccessLevel::ReadOnly;
+        repo.upsert_cloud_connection(&mut refresh).unwrap();
+        assert_eq!(local_id, refresh.id.expect("local id is preserved"));
+        assert_eq!(
+            tool_runtime::AiAccessLevel::ReadOnly,
+            repo.ai_access_level(local_id).unwrap()
+        );
+    }
+
+    #[test]
+    fn ai_access_level_reports_missing_connections() {
+        let (_conn, repo) = ai_access_test_repository();
+        assert!(repo.ai_access_level(424242).is_err());
+        assert!(
+            repo.set_ai_access_level(424242, tool_runtime::AiAccessLevel::Denied)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn extension_connections_use_standard_repository_and_scoped_secrets() {
+        let _crypto_guard = crate::crypto::crypto_test_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::crypto::set_master_key_for_session("extension-connection-test-key").unwrap();
+        let (conn, repo) = test_repository();
+        let params = ExtensionConnectionParams::new(
+            "com.example.search",
+            "search",
+            serde_json::Map::from_iter([(
+                "url".into(),
+                serde_json::Value::String("https://example.test".into()),
+            )]),
+            std::collections::BTreeMap::from([("api_key".into(), "secret-value".into())]),
+        )
+        .unwrap();
+        let mut connection = StoredConnection::new_extension("Search".into(), params, None);
+
+        repo.insert(&mut connection).unwrap();
+
+        let raw: String = conn
+            .with_connection(|conn| {
+                conn.query_row(
+                    "SELECT params FROM connections WHERE id = ?1",
+                    [connection.id.unwrap()],
+                    |row| row.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .unwrap();
+        assert!(!raw.contains("secret-value"));
+        assert_eq!(
+            b"secret-value",
+            repo.resolve_extension_secret(
+                "com.example.search",
+                &format!("{}:api_key", connection.id.unwrap()),
+            )
+            .unwrap()
+            .as_slice()
+        );
+        assert!(
+            repo.resolve_extension_secret(
+                "com.example.other",
+                &format!("{}:api_key", connection.id.unwrap()),
+            )
+            .is_err()
+        );
+    }
 
     static DB_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -902,10 +1334,16 @@ mod tests {
         StoredConnection::new_ssh(
             name.to_string(),
             SshParams {
+                otp: None,
+                remote_file: None,
+                sftp_default_directory: None,
+                disabled_jump_server: None,
+                sftp_account: None,
                 host: format!("{name}.example.com"),
                 port: 22,
                 username: "deploy".to_string(),
                 auth_method: SshAuthMethod::Agent,
+                credential_reference: None,
                 prompt_username: None,
                 prompt_password: None,
                 keyboard_interactive: None,
@@ -923,6 +1361,11 @@ mod tests {
                 proxy: None,
                 os_id: None,
                 icon: None,
+                icon_file_path: None,
+                account_expect: Default::default(),
+                forward_agent: None,
+                agent_forward_key: None,
+                proxy_command: None,
             },
             None,
         )
@@ -977,6 +1420,63 @@ mod tests {
         repo.delete(parent_id).unwrap();
 
         assert_eq!(None, repo.get(child_id).unwrap().unwrap().parent_id);
+    }
+
+    #[test]
+    fn workspace_delete_promotes_children_and_connections_one_level() {
+        let (conn, connections) = test_repository();
+        let repo = WorkspaceRepository::new(conn);
+        let mut root = workspace("root");
+        let root_id = repo.insert(&mut root).unwrap();
+        let mut middle = workspace("middle");
+        middle.parent_id = Some(root_id);
+        let middle_id = repo.insert(&mut middle).unwrap();
+        let mut leaf = workspace("leaf");
+        leaf.parent_id = Some(middle_id);
+        let leaf_id = repo.insert(&mut leaf).unwrap();
+
+        let mut direct = ssh_connection("direct");
+        direct.workspace_id = Some(middle_id);
+        let direct_id = connections.insert(&mut direct).unwrap();
+        let mut nested = ssh_connection("nested");
+        nested.workspace_id = Some(leaf_id);
+        let nested_id = connections.insert(&mut nested).unwrap();
+
+        repo.delete(middle_id).unwrap();
+
+        assert!(repo.get(middle_id).unwrap().is_none());
+        assert_eq!(Some(root_id), repo.get(leaf_id).unwrap().unwrap().parent_id);
+        assert_eq!(
+            Some(root_id),
+            connections.get(direct_id).unwrap().unwrap().workspace_id
+        );
+        assert_eq!(
+            Some(leaf_id),
+            connections.get(nested_id).unwrap().unwrap().workspace_id
+        );
+    }
+
+    #[test]
+    fn workspace_delete_of_root_detaches_children_and_connections() {
+        let (conn, connections) = test_repository();
+        let repo = WorkspaceRepository::new(conn);
+        let mut root = workspace("root");
+        let root_id = repo.insert(&mut root).unwrap();
+        let mut child = workspace("child");
+        child.parent_id = Some(root_id);
+        let child_id = repo.insert(&mut child).unwrap();
+
+        let mut attached = ssh_connection("attached");
+        attached.workspace_id = Some(root_id);
+        let attached_id = connections.insert(&mut attached).unwrap();
+
+        repo.delete(root_id).unwrap();
+
+        assert_eq!(None, repo.get(child_id).unwrap().unwrap().parent_id);
+        assert_eq!(
+            None,
+            connections.get(attached_id).unwrap().unwrap().workspace_id
+        );
     }
 
     #[test]
@@ -1182,6 +1682,39 @@ mod tests {
     }
 
     #[test]
+    fn clear_last_used_removes_recent_use_timestamp_without_touching_updated_at() {
+        let (conn, repo) = test_repository();
+        let mut connection = ssh_connection("recent");
+        let id = repo.insert(&mut connection).unwrap();
+
+        repo.touch_last_used(id).unwrap();
+        let (updated_at, last_used_at): (i64, Option<i64>) = conn
+            .with_connection(|conn| {
+                Ok(conn.query_row(
+                    "SELECT updated_at, last_used_at FROM connections WHERE id = ?1",
+                    params![id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            })
+            .unwrap();
+        // 触摸最近使用只更新 last_used_at，不改变内容更新时间。
+        assert!(last_used_at.is_some());
+        assert!(updated_at > 0);
+
+        repo.clear_last_used(id).unwrap();
+        let (_, last_used_at): (i64, Option<i64>) = conn
+            .with_connection(|conn| {
+                Ok(conn.query_row(
+                    "SELECT updated_at, last_used_at FROM connections WHERE id = ?1",
+                    params![id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            })
+            .unwrap();
+        assert!(last_used_at.is_none());
+    }
+
+    #[test]
     fn connection_workspace_update_preserves_connection_params() {
         let (conn, repo) = test_repository();
         let workspace_repo = WorkspaceRepository::new(conn.clone());
@@ -1342,12 +1875,18 @@ mod tests {
         let mut connection = ssh_connection("sensitive-readable");
         let connection_id = repo.insert(&mut connection).expect("connection");
         let plaintext_params = serde_json::to_string(&SshParams {
+            otp: None,
+            remote_file: None,
+            sftp_default_directory: None,
+            disabled_jump_server: None,
+            sftp_account: None,
             host: "sensitive-readable.example.com".to_string(),
             port: 22,
             username: "deploy".to_string(),
             auth_method: SshAuthMethod::Password {
                 password: "plaintext-secret".to_string(),
             },
+            credential_reference: None,
             prompt_username: None,
             prompt_password: None,
             keyboard_interactive: None,
@@ -1365,6 +1904,11 @@ mod tests {
             proxy: None,
             os_id: None,
             icon: None,
+            icon_file_path: None,
+            account_expect: Default::default(),
+            forward_agent: None,
+            agent_forward_key: None,
+            proxy_command: None,
         })
         .expect("serialize SSH params");
         conn.with_connection(|conn| {
@@ -1573,9 +2117,11 @@ pub fn init(cx: &mut App) {
 
     let conn = storage.connection();
     let conn_repo = ConnectionRepository::new(conn.clone());
+    let credential_repo = CredentialRepository::new(conn.clone());
     let workspace_repo = WorkspaceRepository::new(conn.clone());
     let quick_cmd_repo = QuickCommandRepository::new(conn.clone());
     let sftp_favorite_path_repo = SftpFavoritePathRepository::new(conn.clone());
+    let sql_execution_history_repo = SqlExecutionHistoryRepository::new(conn.clone());
     let terminal_command_history_repo = TerminalCommandHistoryRepository::new(conn.clone());
     let pending_deletion_repo = PendingCloudDeletionRepository::new(conn.clone());
     let team_key_cache_repo = TeamKeyCacheRepository::new(conn.clone());
@@ -1587,8 +2133,10 @@ pub fn init(cx: &mut App) {
 
     storage.register(workspace_repo);
     storage.register(conn_repo);
+    storage.register(credential_repo);
     storage.register(quick_cmd_repo);
     storage.register(sftp_favorite_path_repo);
+    storage.register(sql_execution_history_repo);
     storage.register(terminal_command_history_repo);
     storage.register(pending_deletion_repo);
     storage.register(team_key_cache_repo);

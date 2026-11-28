@@ -22,6 +22,7 @@ pub mod conflict;
 mod connection_sync;
 pub mod engine;
 mod generic_sync;
+pub mod master_key_reencrypt;
 mod models;
 pub mod personal;
 pub mod queue;
@@ -29,9 +30,14 @@ mod service;
 pub mod state_manager;
 pub mod supabase;
 pub mod sync_type;
+pub mod team_admin;
 pub mod team_key_envelope;
 pub mod team_key_manager;
 pub mod team_scope;
+
+#[cfg(test)]
+#[path = "team_admin_engine_tests.rs"]
+mod team_admin_engine_tests;
 
 #[cfg(test)]
 #[path = "team_key_envelope_tests.rs"]
@@ -40,6 +46,12 @@ mod team_key_envelope_tests;
 #[cfg(test)]
 #[path = "team_key_manager_status_tests.rs"]
 mod team_key_manager_status_tests;
+
+#[cfg(test)]
+#[path = "workspace_hierarchy_engine_tests.rs"]
+mod workspace_hierarchy_engine_tests;
+
+mod workspace_hierarchy;
 mod workspace_sync;
 
 use std::collections::HashMap;
@@ -50,11 +62,13 @@ use gpui::{App, Global};
 pub use client::*;
 pub use conflict::*;
 pub use engine::*;
+pub use master_key_reencrypt::*;
 pub use models::*;
 pub use queue::*;
 pub use service::*;
 pub use state_manager::*;
 pub use sync_type::*;
+pub use team_admin::*;
 pub use team_key_manager::*;
 pub use team_scope::*;
 

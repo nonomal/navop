@@ -2,19 +2,27 @@ use connection_form::team::{
     TeamSelectItem, create_team_select, resolve_team_assignment, selected_team_id,
 };
 use gpui::{App, AppContext, Context, Entity, FocusHandle, Window};
-use gpui_component::{IndexPath, input::InputState, select::SelectState};
+use gpui_component::{
+    IndexPath,
+    input::{InputState, TextareaState},
+    select::SelectState,
+};
 use one_core::cloud_sync::TeamOption;
 use one_core::storage::{
     ConnectionType, PortForwardingKind, PortForwardingParams, StoredConnection, Workspace,
 };
 use rust_i18n::t;
 
-use crate::input_values::{non_empty_text, parse_port, trimmed_text};
+use crate::input_values::{parse_port, trimmed_text};
 use crate::persistence::save_connection;
 use crate::selects::{ForwardingKindSelectItem, SshConnectionSelectItem, WorkspaceSelectItem};
 
+/// 端口转发表单窗口配置。`Clone` 见 `one_core::popup_window::open_reusable_popup_window`。
+#[derive(Clone)]
 pub struct PortForwardingFormWindowConfig {
     pub editing_connection: Option<StoredConnection>,
+    /// 新建连接向导打开时指定的目标分组：仅新建（非编辑、非复制）时预选，用户仍可修改。
+    pub initial_workspace_id: Option<i64>,
     pub ssh_connections: Vec<StoredConnection>,
     pub workspaces: Vec<Workspace>,
     pub teams: Vec<TeamOption>,
@@ -32,7 +40,7 @@ pub struct PortForwardingFormWindow {
     pub(super) bind_port_input: Entity<InputState>,
     pub(super) target_host_input: Entity<InputState>,
     pub(super) target_port_input: Entity<InputState>,
-    pub(super) remark_input: Entity<InputState>,
+    pub(super) remark_input: Entity<TextareaState>,
     pub(super) ssh_select: Entity<SelectState<Vec<SshConnectionSelectItem>>>,
     pub(super) kind_select: Entity<SelectState<Vec<ForwardingKindSelectItem>>>,
     pub(super) workspace_select: Entity<SelectState<Vec<WorkspaceSelectItem>>>,
@@ -56,7 +64,7 @@ impl PortForwardingFormWindow {
         let target_host_input = cx.new(|cx| InputState::new(window, cx).placeholder("127.0.0.1"));
         let target_port_input = cx.new(|cx| InputState::new(window, cx).placeholder("3306"));
         let remark_input = cx.new(|cx| {
-            InputState::new(window, cx)
+            TextareaState::new(window, cx)
                 .placeholder(t!("PortForwarding.remark_placeholder"))
                 .auto_grow(3, 10)
         });
@@ -87,6 +95,12 @@ impl PortForwardingFormWindow {
             );
             SelectState::new(items, Some(IndexPath::default()), window, cx)
         });
+        // 新建连接向导带着目标分组打开时预选该分组（编辑连接由 load_editing_connection 回填）。
+        if !is_editing && let Some(workspace_id) = config.initial_workspace_id {
+            workspace_select.update(cx, |select, cx| {
+                select.set_selected_value(&Some(workspace_id), window, cx);
+            });
+        }
         let team_select = create_team_select(&config.teams, None, window, cx);
 
         let mut form = Self {
@@ -250,14 +264,39 @@ impl PortForwardingFormWindow {
         };
         conn.team_id = assignment.team_id;
         conn.owner_id = assignment.owner_id;
-        conn.remark = non_empty_text(&self.remark_input, cx);
+        conn.remark = {
+            let text = self
+                .remark_input
+                .read(cx)
+                .text()
+                .to_string()
+                .trim()
+                .to_string();
+            (!text.is_empty()).then_some(text)
+        };
         if self.is_editing {
             conn.id = self.editing_id;
             conn.cloud_id = self.editing_cloud_id.clone();
             conn.last_synced_at = self.editing_last_synced_at;
         }
-        save_connection(conn, self.is_editing, cx);
-        window.remove_window();
+        save_connection(conn, self.is_editing, window.window_handle(), cx);
+        // 同步先关一次：保存还没落地，这里没什么可告诉用户的（提示和「已保存」状态都在保存
+        // 完成后补上）。保留这一步是为了不让窗口在保存期间一直开着 —— 那样连点两次「保存」
+        // 会并发插两条。
+        let _ = one_core::window_close::close_window_for_reuse(window, cx);
+    }
+
+    /// 保存已经落地：把表单切到「已保存」（编辑）状态。
+    ///
+    /// 不能依赖「窗口反正会消失」来结束这轮操作：关闭漏斗返回 `Retained` 时窗口会留在
+    /// 屏幕上（隐藏失败），没有这一步用户再点一次「保存」会按「新建」再插一条连接。
+    pub(super) fn mark_saved(&mut self, saved: &StoredConnection, cx: &mut Context<Self>) {
+        self.is_editing = true;
+        self.editing_id = saved.id;
+        self.editing_cloud_id = saved.cloud_id.clone();
+        self.editing_last_synced_at = saved.last_synced_at;
+        self.editing_owner_id = saved.owner_id.clone();
+        cx.notify();
     }
 
     fn connection_name(&self, params: &PortForwardingParams, cx: &App) -> String {

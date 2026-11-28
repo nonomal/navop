@@ -7,12 +7,11 @@ use gpui::{
     AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable,
     IntoElement, ParentElement, Render, Styled, Subscription, Window, div,
 };
-use gpui_component::{
-    ActiveTheme, IconName, IconSize, ObjectIcon, Selectable, Size, button::IconButton, h_flex,
-    v_flex,
-};
+use gpui_component::{ActiveTheme, Icon, Selectable, Size, h_flex, v_flex};
+use one_assets::IconName;
 use one_core::layout::TOOLBAR_WIDTH;
 use one_core::storage::StoredConnection;
+use one_ui::{IconButton, IconSize};
 use rust_i18n::t;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,11 +43,13 @@ impl RedisSidebar {
         let active_connection = active_conn_id
             .and_then(|id| connections.iter().find(|conn| conn.id == Some(id)))
             .or_else(|| connections.first());
+        let ai_access_levels = ai_chat_view::load_ai_access_levels(cx);
         let ai_chat_panel = if let Some(connection) = active_connection {
             let (scope, catalog, mentions) = build_sidebar_resource_state(
                 connection,
                 &connections,
                 DefaultTargetReason::CurrentConnection,
+                &ai_access_levels,
             );
             cx.new(|cx| {
                 DefaultAgentChatPanel::new_sidebar_with_scope_and_catalog(
@@ -61,12 +62,24 @@ impl RedisSidebar {
 
         let mut subs = Vec::new();
 
+        // 面板除了「关闭」还会发 TurnStarted / TurnFinished / 子代理详情等事件，那些由
+        // 工作台外壳处理。这里以前对任何事件都收起侧栏，用户一发消息（TurnStarted）AI
+        // 面板就自己消失了。
         subs.push(cx.subscribe(
             &ai_chat_panel,
-            |this, _, _event: &DefaultAgentChatPanelEvent, cx| {
-                this.active_panel = None;
-                cx.emit(RedisSidebarEvent::PanelChanged);
-                cx.notify();
+            |this, _, event: &DefaultAgentChatPanelEvent, cx| match event {
+                DefaultAgentChatPanelEvent::Close => {
+                    this.set_active_panel(None, cx);
+                }
+                // Redis 侧栏固定在页签内，没有「移动到另一侧」的去处。
+                DefaultAgentChatPanelEvent::MoveTo(_)
+                | DefaultAgentChatPanelEvent::TurnStarted { .. }
+                | DefaultAgentChatPanelEvent::TurnFinished { .. }
+                | DefaultAgentChatPanelEvent::RestoreTurn { .. }
+                | DefaultAgentChatPanelEvent::OpenFileInReview { .. }
+                | DefaultAgentChatPanelEvent::OpenTurnReview { .. }
+                | DefaultAgentChatPanelEvent::SubagentDetailRequested { .. }
+                | DefaultAgentChatPanelEvent::SubagentDetailUpdated { .. } => {}
             },
         ));
 
@@ -91,13 +104,24 @@ impl RedisSidebar {
     }
 
     pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        let became_active = active && !self.is_active;
         self.is_active = active;
+        if became_active && self.active_panel == Some(SidebarPanel::AiChat) {
+            self.ai_chat_panel.update(cx, |panel, cx| {
+                panel.on_sidebar_shown(cx);
+            });
+        }
         cx.notify();
     }
 
     pub fn set_active_panel(&mut self, panel: Option<SidebarPanel>, cx: &mut Context<Self>) {
         if self.active_panel != panel {
             self.active_panel = panel;
+            if self.is_active && panel == Some(SidebarPanel::AiChat) {
+                self.ai_chat_panel.update(cx, |panel, cx| {
+                    panel.on_sidebar_shown(cx);
+                });
+            }
             cx.emit(RedisSidebarEvent::PanelChanged);
             cx.notify();
         }
@@ -135,11 +159,11 @@ impl RedisSidebar {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let is_active = self.active_panel == Some(panel);
-        let item_size = Size::Size(cx.theme().geometry.layout.global_rail_item);
+        let item_size = Size::Size(one_ui::theme_geometry().layout.global_rail_item);
 
         IconButton::new(
             format!("redis-sidebar-btn-{panel:?}"),
-            ObjectIcon::new(IconName::AILine),
+            Icon::new(IconName::AILine),
         )
         .hit_size(item_size)
         .glyph_size(IconSize::Medium)

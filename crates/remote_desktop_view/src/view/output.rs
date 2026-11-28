@@ -5,6 +5,9 @@ use std::sync::atomic::Ordering;
 
 impl RemoteDesktopView {
     pub(super) fn start_runtime(&mut self, size: (u16, u16), cx: &mut Context<Self>) {
+        if !self.presentation_initialization.allows_canvas_runtime() {
+            return;
+        }
         if self.input_tx.is_some() {
             return;
         }
@@ -51,6 +54,7 @@ impl RemoteDesktopView {
         self._output_ready_task = Some(output_ready_task);
         self.last_resize_size = Some(size);
         self.connected = false;
+        self.failure_detail = None;
         self.status = SharedString::from(t!("RemoteDesktop.status_connecting").to_string());
     }
 
@@ -113,7 +117,7 @@ impl RemoteDesktopView {
                         },
                     );
                     if recovery_required {
-                        self.send_input(RemoteDesktopInput::Reconnect);
+                        self.request_frame_recovery(cx);
                     }
                 }
             }
@@ -189,6 +193,7 @@ impl RemoteDesktopView {
             } => {
                 if result_generation == generation {
                     self.record_rejected_delta(width, height, &reason);
+                    self.request_frame_recovery(cx);
                     should_notify = true;
                 }
             }
@@ -196,19 +201,23 @@ impl RemoteDesktopView {
                 let current_ticket = self
                     .latest_presentation_frame_ticket
                     .load(Ordering::Acquire);
-                if should_commit_prepared_frame(
-                    frame.generation,
-                    generation,
-                    frame.ticket,
-                    current_ticket,
-                ) {
+                // A prepared frame has already been applied to the worker's
+                // framebuffer, so its synchronization state is committed whenever it
+                // belongs to the current session. A newer frame having been queued
+                // since only means this one is no longer worth presenting, not that
+                // the framebuffer reverted: skipping the accounting here used to leave
+                // the frame tracker without the base the framebuffer already had, which
+                // rejected the next delta and restarted the session.
+                if should_commit_prepared_frame(frame.generation, generation) {
+                    let is_latest = frame.ticket == current_ticket;
                     let has_newer_frame =
                         self.presentation_queue.has_pending_frame(frame.generation);
                     match frame.kind {
                         presentation::PreparedFrameKind::Base { encoding } => {
+                            self._frame_recovery_task.take();
                             self.remote_size = Some((frame.width, frame.height));
                             self.frame_sync.accept_base((frame.width, frame.height));
-                            if !has_newer_frame {
+                            if is_latest && !has_newer_frame {
                                 if let Some(surface) = frame.surface {
                                     self.latest_frame = Some(surface);
                                     should_notify = true;
@@ -219,7 +228,9 @@ impl RemoteDesktopView {
                         }
                         presentation::PreparedFrameKind::Delta => {
                             match self.frame_sync.accept_delta((frame.width, frame.height)) {
-                                frame_sync::DeltaDisposition::Applied if !has_newer_frame => {
+                                frame_sync::DeltaDisposition::Applied
+                                    if is_latest && !has_newer_frame =>
+                                {
                                     if let Some(surface) = frame.surface {
                                         self.remote_size = Some((frame.width, frame.height));
                                         self.latest_frame = Some(surface);
@@ -266,7 +277,7 @@ impl RemoteDesktopView {
         if frame_sync_lost {
             self.recover_from_output_delta_overflow(cx);
         }
-        for output in batch.latest_frame.into_iter().chain(batch.latest_delta) {
+        for output in batch.latest_frame.into_iter().chain(batch.deltas) {
             self.apply_output(output, window, cx);
         }
         if stats.outputs_received > 0 {
@@ -307,7 +318,7 @@ impl RemoteDesktopView {
             "pending output deltas exceeded the memory budget",
         );
         if recovery_required {
-            self.send_input(RemoteDesktopInput::Reconnect);
+            self.request_frame_recovery(cx);
         }
         self.pump_presentation_queue(cx);
     }
@@ -327,6 +338,7 @@ impl RemoteDesktopView {
                 self.remote_size = Some((width, height));
                 self.capabilities = Some(capabilities);
                 self.connected = true;
+                self.failure_detail = None;
                 self.frame_sync.connected();
                 let generation = self.frame_sync.snapshot().session_generation;
                 self.enqueue_presentation(
@@ -506,10 +518,42 @@ impl RemoteDesktopView {
                     .take_all_distinct(self.latest_frame.take()),
             );
         }
-        self.last_resize_size = None;
+        if !resize::preserve_resize_state_on_session_reset(reason) {
+            self.last_resize_size = None;
+        }
         self.pending_resize_size = None;
         self.pending_resize_updated_at = None;
         self.last_resize_sent_at = None;
+        self._frame_recovery_task.take();
+    }
+
+    fn request_frame_recovery(&mut self, cx: &mut Context<Self>) {
+        if self._frame_recovery_task.is_some() || !self.connected {
+            return;
+        }
+        let generation = self.frame_sync.snapshot().session_generation;
+        self.send_input(RemoteDesktopInput::RequestFullFrame);
+        self._frame_recovery_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(FRAME_RECOVERY_REQUEST_TIMEOUT)
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view._frame_recovery_task = None;
+                let snapshot = view.frame_sync.snapshot();
+                if should_fallback_to_reconnect(
+                    generation,
+                    snapshot.session_generation,
+                    snapshot.phase,
+                ) {
+                    tracing::warn!(
+                        generation,
+                        "full-frame recovery timed out; reconnecting the remote desktop session"
+                    );
+                    view.send_input(RemoteDesktopInput::Reconnect);
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     fn next_presentation_frame_ticket(&self) -> u64 {
@@ -592,6 +636,19 @@ impl RemoteDesktopView {
     ) {
         self.content_bounds = Some(bounds);
         self.display_scale_factor = resize::scale_factor_percent(display_scale_factor);
+        if self.uses_windows_native_presentation() {
+            // Queue the intent only: the native SetBounds call may pump Win32
+            // messages, so it runs in the maintenance operation outside any
+            // entity borrow. A failed native bounds update must never fall back
+            // to the canvas runtime; the maintenance task re-synchronizes
+            // bounds after LoginComplete/Reconnected.
+            #[cfg(all(feature = "windows-native-rdp", target_os = "windows"))]
+            {
+                self.observe_windows_native_viewport(bounds, display_scale_factor);
+                self.pending_windows_native_bounds = Some((bounds, display_scale_factor));
+            }
+            return;
+        }
         let Some(size) = resize::resize_dimensions(bounds, display_scale_factor) else {
             return;
         };
@@ -705,6 +762,16 @@ impl RemoteDesktopView {
         else {
             return;
         };
+        if resize::is_already_applied(self.remote_size, size) {
+            // The session already runs at this size. Sending the request anyway
+            // is a protocol no-op at best; on hosts that cannot apply dynamic
+            // display updates it is answered with a fallback reconnect, which
+            // re-enters this path and loops the session forever (issue #171).
+            self.pending_resize_size = None;
+            self.pending_resize_updated_at = None;
+            self.last_resize_size = Some(size);
+            return;
+        }
         if updated_at.elapsed() < RESIZE_DEBOUNCE
             || self
                 .last_resize_sent_at
@@ -728,13 +795,21 @@ fn should_apply_remote_cursor_output(protocol: RemoteDesktopProtocol) -> bool {
     protocol == RemoteDesktopProtocol::Rdp
 }
 
-fn should_commit_prepared_frame(
-    frame_generation: u64,
+/// Whether a prepared frame still belongs to the current session.
+///
+/// Presenting it is a separate question: a frame that a newer one superseded while it
+/// was being prepared carries no new information for the screen, but it was still
+/// applied to the worker's framebuffer, so its synchronization state has to be committed.
+fn should_commit_prepared_frame(frame_generation: u64, current_generation: u64) -> bool {
+    frame_generation == current_generation
+}
+
+fn should_fallback_to_reconnect(
+    requested_generation: u64,
     current_generation: u64,
-    frame_ticket: u64,
-    current_ticket: u64,
+    phase: frame_sync::FrameSyncPhase,
 ) -> bool {
-    frame_generation == current_generation && frame_ticket == current_ticket
+    requested_generation == current_generation && phase != frame_sync::FrameSyncPhase::Ready
 }
 
 #[cfg(test)]

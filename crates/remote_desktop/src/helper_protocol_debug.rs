@@ -5,6 +5,12 @@ use crate::helper_protocol::HelperRequest;
 impl fmt::Debug for HelperRequest {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ClientHello {
+                protocol_version, ..
+            } => formatter
+                .debug_struct("ClientHello")
+                .field("protocol_version", protocol_version)
+                .finish(),
             Self::Connect { .. } => debug_connect_request(self, formatter),
             Self::Resize { .. }
             | Self::MouseMove { .. }
@@ -16,6 +22,11 @@ impl fmt::Debug for HelperRequest {
             | Self::ClipboardText { .. }
             | Self::ClipboardFiles { .. }
             | Self::CancelClipboardTransfer { .. } => debug_clipboard_request(self, formatter),
+            Self::RequestFullFrame => formatter.write_str("RequestFullFrame"),
+            Self::Ping { sequence } => formatter
+                .debug_struct("Ping")
+                .field("sequence", sequence)
+                .finish(),
             Self::Close => formatter.write_str("Close"),
         }
     }
@@ -35,7 +46,10 @@ fn debug_connect_request(
         scale_factor,
         audio_playback,
         audio_capture,
+        egfx,
         shared_folders,
+        relay,
+        rdp,
     } = request
     else {
         unreachable!("connect debug called for another request");
@@ -53,7 +67,19 @@ fn debug_connect_request(
         .field("scale_factor", scale_factor)
         .field("audio_playback", audio_playback)
         .field("audio_capture", audio_capture)
+        .field("egfx", egfx)
         .field("shared_folder_count", &shared_folders.len())
+        .field("relay_present", &relay.is_some())
+        .field(
+            "relay_authentication_len",
+            &relay.as_ref().map(|relay| relay.authentication.len()),
+        )
+        .field("rdp_admin_session", &rdp.admin_session)
+        .field("rdp_gateway_mode", &rdp.gateway.mode)
+        .field(
+            "rdp_shared_folder_count",
+            &rdp.resources.shared_folders.len(),
+        )
         .finish()
 }
 

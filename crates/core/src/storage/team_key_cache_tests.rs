@@ -137,7 +137,9 @@ fn seed_pre_scope_database(connection: &Connection) {
              );
              CREATE TABLE connections (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL
+                name TEXT NOT NULL,
+                connection_type TEXT NOT NULL,
+                params TEXT NOT NULL
              );
              CREATE TABLE workspaces (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -147,6 +149,34 @@ fn seed_pre_scope_database(connection: &Connection) {
                 cloud_id TEXT,
                 last_synced_at INTEGER,
                 sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE personal_sync_conflicts (
+                backend_profile_id TEXT NOT NULL,
+                record_id TEXT NOT NULL,
+                data_type TEXT NOT NULL,
+                conflict_type TEXT NOT NULL,
+                local_snapshot TEXT,
+                remote_snapshot TEXT,
+                detected_at INTEGER NOT NULL,
+                PRIMARY KEY (backend_profile_id, record_id)
+             );
+             -- llm_providers 由 init 迁移创建，但本 fixture 只模拟到 20260711 的库，
+             -- 而后续迁移（内置 Navop AI 下线）会清理该表的历史行，故需与真实旧库一致地存在。
+             CREATE TABLE llm_providers (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                provider_type TEXT NOT NULL,
+                api_key TEXT,
+                api_base TEXT,
+                api_version TEXT,
+                model TEXT NOT NULL,
+                models TEXT,
+                max_tokens INTEGER,
+                temperature REAL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                is_default INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
              );

@@ -1,6 +1,6 @@
 [package]
 name = "extension-wasm"
-version = "0.1.0"
+version = "0.15.2"
 edition.workspace = true
 publish.workspace = true
 
@@ -11,10 +11,32 @@ html-preview = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror.workspace = true
-wasmtime = "=36.0.9"
-wasmtime-wasi = "=36.0.9"
+# default 里塞了 wat/profiling/parallel-compilation/pooling-allocator/addr2line/
+# demangle/coredump/debug-builtins/stack-switching —— 本 crate 一个都没用，
+# 只保留实际调用的 API（async_support、component model、Cache、GC 回收器）。
+wasmtime = { version = "=36.0.14", default-features = false, features = [
+    "async",
+    "cache",
+    "component-model",
+    "cranelift",
+    "gc",
+    "gc-drc",
+    "gc-null",
+    "runtime",
+    "std",
+    "threads",
+] }
+# 只用 p2（wasmtime_wasi::p2::add_to_linker_async），不需要 default 的 preview1/wiggle。
+wasmtime-wasi = { version = "=36.0.14", default-features = false }
+
+[features]
+# 文件型 fixture（fixtures/coverage-plugin/wasm/*.wat）是文本，加载时要 wat 解析器。
+# 生产页面只分发编译好的 .wasm，所以默认不开；本 crate 的测试与
+# `extension-runtime` 的契约测试通过 dev 依赖打开它。
+wat-fixtures = ["wasmtime/wat"]
 
 [dev-dependencies]
+wasmtime = { version = "=36.0.14", features = ["wat"] }
 async-trait = { workspace = true }
 futures = { workspace = true }
 tempfile = "3"

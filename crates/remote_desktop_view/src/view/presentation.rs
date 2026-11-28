@@ -12,10 +12,15 @@ use crate::pixels::rgba_to_bgra;
 use super::frames::apply_bgra_rects_to_framebuffer;
 use super::surface::RemoteDesktopSurface;
 
-const MAX_MERGED_DELTA_RECTS: usize = 4096;
-const MAX_MERGED_DELTA_BYTES: usize = 8 * 1024 * 1024;
-const MAX_PENDING_DELTA_RECTS: usize = 8192;
-const MAX_PENDING_DELTA_BYTES: usize = 16 * 1024 * 1024;
+/// Fixed floor for a session that has not reported its desktop size yet.
+const MIN_PENDING_DELTA_RECTS: usize = 8192;
+const MIN_PENDING_DELTA_BYTES: usize = 16 * 1024 * 1024;
+/// Ceiling so a misbehaving stream cannot queue unbounded memory.
+const MAX_PENDING_DELTA_RECTS: usize = 65_536;
+const MAX_PENDING_DELTA_BYTES: usize = 256 * 1024 * 1024;
+/// How many screens worth of pending deltas may accumulate before the chain is dropped.
+const PENDING_DELTA_SCREEN_BUDGET: usize = 3;
+const PIXELS_PER_PENDING_DELTA_RECT: usize = 32;
 const FRAME_PRESENTATION_INTERVAL: Duration = Duration::from_millis(16);
 
 pub(super) enum PresentationFrame {
@@ -90,9 +95,34 @@ struct PresentationQueueLimits {
 
 impl Default for PresentationQueueLimits {
     fn default() -> Self {
+        Self::for_extent(None)
+    }
+}
+
+impl PresentationQueueLimits {
+    /// Budget for the desktop the queued deltas describe.
+    ///
+    /// A single legitimate delta repaints an arbitrary part of the screen, up to all of
+    /// it, so a fixed byte budget rejects what any high-resolution session produces
+    /// routinely: at 2724x1530 one full-screen update is already 16 MB. Scaling with the
+    /// desktop keeps the same "a few screens behind, then resynchronize" behaviour at
+    /// every resolution instead of only at 1080p.
+    fn for_extent(extent: Option<(u16, u16)>) -> Self {
+        let Some((width, height)) = extent else {
+            return Self {
+                max_delta_rects: MIN_PENDING_DELTA_RECTS,
+                max_delta_bytes: MIN_PENDING_DELTA_BYTES,
+            };
+        };
+
+        let pixels = usize::from(width).saturating_mul(usize::from(height));
+        let screen_bytes = pixels.saturating_mul(4);
         Self {
-            max_delta_rects: MAX_PENDING_DELTA_RECTS,
-            max_delta_bytes: MAX_PENDING_DELTA_BYTES,
+            max_delta_rects: (pixels / PIXELS_PER_PENDING_DELTA_RECT)
+                .clamp(MIN_PENDING_DELTA_RECTS, MAX_PENDING_DELTA_RECTS),
+            max_delta_bytes: screen_bytes
+                .saturating_mul(PENDING_DELTA_SCREEN_BUDGET)
+                .clamp(MIN_PENDING_DELTA_BYTES, MAX_PENDING_DELTA_BYTES),
         }
     }
 }
@@ -113,7 +143,10 @@ pub(super) struct PresentationQueue {
     pending_delta_rects: usize,
     pending_delta_bytes: usize,
     awaiting_base_generation: Option<u64>,
-    limits: PresentationQueueLimits,
+    /// Desktop size the queued deltas describe, used to size their budget.
+    extent: Option<(u16, u16)>,
+    /// Limits pinned by a test, which must not scale with the extent.
+    fixed_limits: Option<PresentationQueueLimits>,
 }
 
 impl PresentationQueue {
@@ -143,9 +176,10 @@ impl PresentationQueue {
             PresentationCommand::Frame {
                 generation,
                 ticket,
-                mut frame,
+                frame,
             } => {
                 self.retain_generation_commands(generation);
+                self.extent = Some(frame.dimensions());
                 if frame.is_delta() {
                     let (width, height) = frame.dimensions();
                     if self.awaiting_base_generation == Some(generation) {
@@ -159,10 +193,10 @@ impl PresentationQueue {
                     let (delta_rects, delta_bytes) = frame
                         .delta_size()
                         .expect("delta frame must report its payload size");
-                    if self.pending_delta_rects.saturating_add(delta_rects)
-                        > self.limits.max_delta_rects
+                    let limits = self.limits();
+                    if self.pending_delta_rects.saturating_add(delta_rects) > limits.max_delta_rects
                         || self.pending_delta_bytes.saturating_add(delta_bytes)
-                            > self.limits.max_delta_bytes
+                            > limits.max_delta_bytes
                     {
                         let recovery_required = self.require_base(generation);
                         return PresentationQueuePushResult::DeltaDropped {
@@ -171,38 +205,6 @@ impl PresentationQueue {
                             height,
                             recovery_required,
                         };
-                    }
-                    if let Some(PresentationCommand::Frame {
-                        generation: previous_generation,
-                        ticket: previous_ticket,
-                        frame:
-                            PresentationFrame::BgraRects {
-                                width: previous_width,
-                                height: previous_height,
-                                rects: previous_rects,
-                                bgra: previous_bgra,
-                            },
-                    }) = self.pending.back_mut()
-                        && *previous_generation == generation
-                        && (*previous_width, *previous_height) == frame.dimensions()
-                    {
-                        let PresentationFrame::BgraRects { rects, bgra, .. } = &mut frame else {
-                            unreachable!("delta frame checked above");
-                        };
-                        if previous_rects.len().saturating_add(rects.len())
-                            <= MAX_MERGED_DELTA_RECTS
-                            && previous_bgra.len().saturating_add(bgra.len())
-                                <= MAX_MERGED_DELTA_BYTES
-                        {
-                            previous_rects.append(rects);
-                            previous_bgra.append(bgra);
-                            *previous_ticket = ticket;
-                            self.pending_delta_rects =
-                                self.pending_delta_rects.saturating_add(delta_rects);
-                            self.pending_delta_bytes =
-                                self.pending_delta_bytes.saturating_add(delta_bytes);
-                            return PresentationQueuePushResult::Queued;
-                        }
                     }
                     self.pending_delta_rects = self.pending_delta_rects.saturating_add(delta_rects);
                     self.pending_delta_bytes = self.pending_delta_bytes.saturating_add(delta_bytes);
@@ -240,17 +242,36 @@ impl PresentationQueue {
         self.awaiting_base_generation = None;
     }
 
-    /// Discard every pending frame for this generation and reject later deltas
+    /// Discard the pending delta chain for this generation and reject later deltas
     /// until a complete frame re-establishes the predecessor chain.
     ///
-    /// Returns `true` only for the first transition into this recovery epoch.
+    /// A complete frame that is already queued is kept: it is exactly the
+    /// synchronization point being requested, and discarding it as well left the session
+    /// with nothing to resume from, which restarted it instead.
+    ///
+    /// Returns `true` only when nothing can be resumed from, i.e. only on the first
+    /// transition into this recovery epoch.
     pub(super) fn require_base(&mut self, generation: u64) -> bool {
         self.retain_generation_commands(generation);
-        self.pending
-            .retain(|command| !matches!(command, PresentationCommand::Frame { .. }));
+        self.pending.retain(|command| match command {
+            PresentationCommand::Frame { frame, .. } => !frame.is_delta(),
+            _ => true,
+        });
         self.reset_delta_accounting();
-        let recovery_required = self.awaiting_base_generation != Some(generation);
-        self.awaiting_base_generation = Some(generation);
+
+        let has_pending_base = self.pending.iter().any(|command| {
+            matches!(
+                command,
+                PresentationCommand::Frame {
+                    generation: base_generation,
+                    frame,
+                    ..
+                } if *base_generation == generation && !frame.is_delta()
+            )
+        });
+        let recovery_required =
+            !has_pending_base && self.awaiting_base_generation != Some(generation);
+        self.awaiting_base_generation = (!has_pending_base).then_some(generation);
         recovery_required
     }
 
@@ -281,12 +302,17 @@ impl PresentationQueue {
     #[cfg(test)]
     fn with_delta_limits(max_delta_rects: usize, max_delta_bytes: usize) -> Self {
         Self {
-            limits: PresentationQueueLimits {
+            fixed_limits: Some(PresentationQueueLimits {
                 max_delta_rects,
                 max_delta_bytes,
-            },
+            }),
             ..Self::default()
         }
+    }
+
+    fn limits(&self) -> PresentationQueueLimits {
+        self.fixed_limits
+            .unwrap_or_else(|| PresentationQueueLimits::for_extent(self.extent))
     }
 
     fn retain_generation_commands(&mut self, generation: u64) {
@@ -359,22 +385,12 @@ impl PresentationPacer {
     }
 }
 
+#[derive(Default)]
 pub(super) struct PresentationState {
     connected: bool,
     generation: u64,
     framebuffer: Option<RgbaFramebuffer>,
     surface: Option<Arc<RemoteDesktopSurface>>,
-}
-
-impl Default for PresentationState {
-    fn default() -> Self {
-        Self {
-            connected: false,
-            generation: 0,
-            framebuffer: None,
-            surface: None,
-        }
-    }
 }
 
 pub(super) struct PreparedFrame {
@@ -506,6 +522,10 @@ impl PresentationState {
         }
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the hot-path boundary keeps ticket and frame payload fields explicit"
+    )]
     fn process_delta_frame(
         &mut self,
         generation: u64,
@@ -557,6 +577,10 @@ impl PresentationState {
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the hot-path boundary keeps ticket and frame payload fields explicit"
+    )]
     fn process_full_frame(
         &mut self,
         generation: u64,
@@ -658,9 +682,9 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        FRAME_PRESENTATION_INTERVAL, MAX_MERGED_DELTA_BYTES, MAX_MERGED_DELTA_RECTS, PreparedFrame,
-        PreparedFrameKind, PresentationCommand, PresentationFrame, PresentationPacer,
-        PresentationQueue, PresentationQueuePushResult, PresentationResult, PresentationState,
+        FRAME_PRESENTATION_INTERVAL, PreparedFrame, PreparedFrameKind, PresentationCommand,
+        PresentationFrame, PresentationPacer, PresentationQueue, PresentationQueuePushResult,
+        PresentationResult, PresentationState,
     };
     use remote_desktop::RemoteDesktopFrameRect;
     use std::time::{Duration, Instant};
@@ -724,14 +748,14 @@ mod tests {
     }
 
     #[test]
-    fn consecutive_deltas_merge_without_dropping_predecessor_payload() {
+    fn consecutive_helper_delta_chunks_remain_separate() {
         let mut queue = PresentationQueue::default();
         queue.push(PresentationCommand::Reset { generation: 7 });
         queue.push(PresentationCommand::Connected { generation: 7 });
         queue.push(delta(7, 1));
         queue.push(delta(7, 2));
 
-        assert_eq!(3, queue.len());
+        assert_eq!(4, queue.len());
         let _ = queue.pop_front();
         let _ = queue.pop_front();
         let Some(PresentationCommand::Frame {
@@ -740,12 +764,24 @@ mod tests {
             ..
         }) = queue.pop_front()
         else {
-            panic!("expected merged delta");
+            panic!("expected the first helper delta");
         };
-        assert_eq!(2, rects.len());
-        assert_eq!(8, bgra.len());
+        assert_eq!(1, rects.len());
+        assert_eq!(4, bgra.len());
         assert_eq!(1, bgra[0]);
-        assert_eq!(2, bgra[4]);
+        assert_eq!(1, ticket);
+
+        let Some(PresentationCommand::Frame {
+            ticket,
+            frame: PresentationFrame::BgraRects { rects, bgra, .. },
+            ..
+        }) = queue.pop_front()
+        else {
+            panic!("expected the second helper delta");
+        };
+        assert_eq!(1, rects.len());
+        assert_eq!(4, bgra.len());
+        assert_eq!(2, bgra[0]);
         assert_eq!(2, ticket);
     }
 
@@ -864,62 +900,11 @@ mod tests {
     }
 
     #[test]
-    fn merged_delta_stops_before_rect_limit_without_dropping_frames() {
+    fn presentation_queue_does_not_reassemble_helper_chunks() {
         let mut queue = PresentationQueue::default();
         queue.push(PresentationCommand::Reset { generation: 7 });
         queue.push(PresentationCommand::Connected { generation: 7 });
-
-        for value in 0..MAX_MERGED_DELTA_RECTS {
-            queue.push(delta(7, (value % 2) as u8));
-        }
-        queue.push(delta(7, 9));
-
-        assert_eq!(4, queue.len());
-        let _ = queue.pop_front();
-        let _ = queue.pop_front();
-
-        let Some(PresentationCommand::Frame {
-            frame: PresentationFrame::BgraRects { rects, bgra, .. },
-            ..
-        }) = queue.pop_front()
-        else {
-            panic!("expected the first bounded delta batch");
-        };
-        assert_eq!(MAX_MERGED_DELTA_RECTS, rects.len());
-        assert_eq!(MAX_MERGED_DELTA_RECTS * 4, bgra.len());
-
-        let Some(PresentationCommand::Frame {
-            frame: PresentationFrame::BgraRects { rects, bgra, .. },
-            ..
-        }) = queue.pop_front()
-        else {
-            panic!("expected the delta after the limit");
-        };
-        assert_eq!(1, rects.len());
-        assert_eq!(vec![9, 9, 9, 255], bgra);
-    }
-
-    #[test]
-    fn merged_delta_stops_before_payload_limit_without_truncating_payload() {
-        let mut queue = PresentationQueue::default();
-        queue.push(PresentationCommand::Reset { generation: 7 });
-        queue.push(PresentationCommand::Connected { generation: 7 });
-        queue.push(PresentationCommand::Frame {
-            generation: 7,
-            ticket: 1,
-            frame: PresentationFrame::BgraRects {
-                width: 2,
-                height: 1,
-                rects: vec![RemoteDesktopFrameRect {
-                    x: 0,
-                    y: 0,
-                    width: 1,
-                    height: 1,
-                    byte_len: MAX_MERGED_DELTA_BYTES,
-                }],
-                bgra: vec![1; MAX_MERGED_DELTA_BYTES],
-            },
-        });
+        queue.push(delta(7, 1));
         queue.push(delta(7, 2));
 
         assert_eq!(4, queue.len());
@@ -930,21 +915,17 @@ mod tests {
             ..
         }) = queue.pop_front()
         else {
-            panic!("expected the first bounded delta batch");
+            panic!("expected the first helper delta");
         };
-        assert_eq!(MAX_MERGED_DELTA_BYTES, bgra.len());
         assert_eq!(1, rects.len());
-        assert_eq!(1, bgra[0]);
-        assert_eq!(1, bgra[MAX_MERGED_DELTA_BYTES - 1]);
-
-        let Some(PresentationCommand::Frame {
-            frame: PresentationFrame::BgraRects { bgra, .. },
-            ..
-        }) = queue.pop_front()
-        else {
-            panic!("expected the delta after the payload limit");
-        };
-        assert_eq!(vec![2, 2, 2, 255], bgra);
+        assert_eq!(vec![1, 1, 1, 255], bgra);
+        assert!(matches!(
+            queue.pop_front(),
+            Some(PresentationCommand::Frame {
+                frame: PresentationFrame::BgraRects { .. },
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -1018,6 +999,47 @@ mod tests {
         ));
         assert!(matches!(
             queue.push(delta(7, 6)),
+            PresentationQueuePushResult::Queued
+        ));
+        assert_eq!(4, queue.len());
+    }
+
+    #[test]
+    fn delta_budget_overflow_keeps_a_queued_base_frame_and_resumes_from_it() {
+        let mut queue = PresentationQueue::with_delta_limits(usize::MAX, 4);
+        queue.push(PresentationCommand::Reset { generation: 7 });
+        queue.push(PresentationCommand::Connected { generation: 7 });
+        queue.push(PresentationCommand::Frame {
+            generation: 7,
+            ticket: 1,
+            frame: PresentationFrame::Bgra {
+                width: 2,
+                height: 1,
+                bgra: vec![0; 8],
+            },
+        });
+        queue.push(delta(7, 2));
+
+        assert!(matches!(
+            queue.push(delta(7, 3)),
+            PresentationQueuePushResult::DeltaDropped {
+                recovery_required: false,
+                ..
+            }
+        ));
+
+        // The complete frame already queued is exactly the synchronization point the
+        // overflow asks for: dropping it as well is what forced a new session, so it
+        // stays, and later deltas keep being accepted on top of it.
+        assert!(matches!(
+            queue.pending.back(),
+            Some(PresentationCommand::Frame {
+                frame: PresentationFrame::Bgra { .. },
+                ..
+            })
+        ));
+        assert!(matches!(
+            queue.push(delta(7, 4)),
             PresentationQueuePushResult::Queued
         ));
         assert_eq!(4, queue.len());
@@ -1362,5 +1384,262 @@ mod tests {
         );
         let resized_texture_id = resized.state.surface.as_ref().unwrap().texture().id;
         assert_ne!(second_texture_id, resized_texture_id);
+    }
+}
+
+use one_core::storage::RemoteDesktopBackendPreference;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RemoteDesktopPresentation {
+    Canvas,
+    NativeWindows,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RemoteDesktopPlatform {
+    Windows,
+    Other,
+}
+
+/// A pre-connect reason that makes the native backend predictably unavailable.
+///
+/// Only this classification may trigger the `Auto` preference's Canvas
+/// fallback. Runtime authentication, certificate, Gateway, server-policy, and
+/// network failures never enter this model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowsNativeRdpUnavailableReason {
+    FeatureDisabled,
+    UnsupportedPlatform,
+    ProbeReportedUnavailable,
+    ClassNotRegistered,
+    RequiredInterfaceMissing,
+    SharedFoldersUnsupported,
+}
+
+/// A stable, non-fallback classification for failures while probing the native
+/// boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowsNativeRdpProbeFailure {
+    InvalidArgument,
+    AbiMismatch,
+    AllocationFailed,
+    Internal,
+    WrongThread,
+    CallbackInFlight,
+    InvalidState,
+    NativeReturnedNullHandle,
+    NativeDidNotClearHandle,
+    InvalidNativeResponse,
+    UnexpectedNativeResult(i32),
+    NativeHresult { result: i32, hresult: i32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowsNativeRdpCapability {
+    Available,
+    Unavailable(WindowsNativeRdpUnavailableReason),
+    ProbeFailed(WindowsNativeRdpProbeFailure),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RemoteDesktopPresentationSelection {
+    pub(crate) presentation: RemoteDesktopPresentation,
+    pub(crate) fallback_reason: Option<WindowsNativeRdpUnavailableReason>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RemoteDesktopPresentationError {
+    NativeUnavailable(WindowsNativeRdpUnavailableReason),
+    NativeProbeFailed(WindowsNativeRdpProbeFailure),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RemoteDesktopPresentationCreation<T> {
+    Canvas {
+        fallback_reason: Option<WindowsNativeRdpUnavailableReason>,
+    },
+    Native(T),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RemoteDesktopPresentationCreateError<E> {
+    Selection(RemoteDesktopPresentationError),
+    NativeCreate(E),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RemoteDesktopPresentationInitialization {
+    Pending,
+    Canvas {
+        fallback_reason: Option<WindowsNativeRdpUnavailableReason>,
+    },
+    Native,
+    Failed {
+        attempted_presentation: RemoteDesktopPresentation,
+        canvas_retry_available: bool,
+    },
+}
+
+impl RemoteDesktopPresentationInitialization {
+    pub(crate) const fn presentation(self) -> Option<RemoteDesktopPresentation> {
+        match self {
+            Self::Pending => None,
+            Self::Canvas { .. } => Some(RemoteDesktopPresentation::Canvas),
+            Self::Native => Some(RemoteDesktopPresentation::NativeWindows),
+            Self::Failed {
+                attempted_presentation,
+                ..
+            } => Some(attempted_presentation),
+        }
+    }
+
+    pub(crate) const fn fallback_reason(self) -> Option<WindowsNativeRdpUnavailableReason> {
+        match self {
+            Self::Canvas { fallback_reason } => fallback_reason,
+            Self::Pending | Self::Native | Self::Failed { .. } => None,
+        }
+    }
+
+    pub(crate) const fn allows_canvas_runtime(self) -> bool {
+        matches!(self, Self::Canvas { .. })
+    }
+
+    pub(crate) const fn allows_explicit_canvas_retry(self) -> bool {
+        matches!(
+            self,
+            Self::Failed {
+                canvas_retry_available: true,
+                ..
+            }
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RemoteDesktopPresentationState {
+    Created,
+    NativeChildCreated,
+    Connecting,
+    Active,
+    Inactive,
+    Reconnecting,
+    Closing,
+    NativeChildDestroyed,
+    Released,
+}
+
+#[cfg(feature = "windows-native-rdp")]
+pub(crate) const fn classify_windows_native_create_error(
+    error: windows_rdp_host::WindowsRdpHostError,
+) -> Option<WindowsNativeRdpUnavailableReason> {
+    use windows_rdp_host::WindowsRdpHresultKind;
+
+    match error.hresult() {
+        Some(hresult) => match hresult.kind() {
+            WindowsRdpHresultKind::ClassNotRegistered => {
+                Some(WindowsNativeRdpUnavailableReason::ClassNotRegistered)
+            }
+            WindowsRdpHresultKind::NoInterface => {
+                Some(WindowsNativeRdpUnavailableReason::RequiredInterfaceMissing)
+            }
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+pub(crate) const fn select_remote_desktop_presentation(
+    platform: RemoteDesktopPlatform,
+    preference: RemoteDesktopBackendPreference,
+    native_capability: WindowsNativeRdpCapability,
+) -> Result<RemoteDesktopPresentationSelection, RemoteDesktopPresentationError> {
+    if matches!(platform, RemoteDesktopPlatform::Other) {
+        return Ok(canvas_selection(None));
+    }
+
+    classify_windows_presentation(preference, native_capability)
+}
+
+pub(crate) fn create_remote_desktop_presentation_with<T, E>(
+    platform: RemoteDesktopPlatform,
+    preference: RemoteDesktopBackendPreference,
+    probe_native: impl FnOnce() -> WindowsNativeRdpCapability,
+    create_native: impl FnOnce() -> Result<T, E>,
+    classify_create_error: impl FnOnce(&E) -> Option<WindowsNativeRdpUnavailableReason>,
+) -> Result<RemoteDesktopPresentationCreation<T>, RemoteDesktopPresentationCreateError<E>> {
+    if matches!(platform, RemoteDesktopPlatform::Other)
+        || matches!(preference, RemoteDesktopBackendPreference::Canvas)
+    {
+        return Ok(RemoteDesktopPresentationCreation::Canvas {
+            fallback_reason: None,
+        });
+    }
+
+    let selection = select_remote_desktop_presentation(platform, preference, probe_native())
+        .map_err(RemoteDesktopPresentationCreateError::Selection)?;
+    if matches!(selection.presentation, RemoteDesktopPresentation::Canvas) {
+        return Ok(RemoteDesktopPresentationCreation::Canvas {
+            fallback_reason: selection.fallback_reason,
+        });
+    }
+
+    match create_native() {
+        Ok(native) => Ok(RemoteDesktopPresentationCreation::Native(native)),
+        Err(error) => {
+            if matches!(preference, RemoteDesktopBackendPreference::Auto)
+                && let Some(reason) = classify_create_error(&error)
+            {
+                return Ok(RemoteDesktopPresentationCreation::Canvas {
+                    fallback_reason: Some(reason),
+                });
+            }
+            Err(RemoteDesktopPresentationCreateError::NativeCreate(error))
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) const fn current_remote_desktop_platform() -> RemoteDesktopPlatform {
+    RemoteDesktopPlatform::Windows
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) const fn current_remote_desktop_platform() -> RemoteDesktopPlatform {
+    RemoteDesktopPlatform::Other
+}
+
+const fn classify_windows_presentation(
+    preference: RemoteDesktopBackendPreference,
+    native_capability: WindowsNativeRdpCapability,
+) -> Result<RemoteDesktopPresentationSelection, RemoteDesktopPresentationError> {
+    match (preference, native_capability) {
+        (RemoteDesktopBackendPreference::Canvas, _) => Ok(canvas_selection(None)),
+        (
+            RemoteDesktopBackendPreference::Auto | RemoteDesktopBackendPreference::WindowsNative,
+            WindowsNativeRdpCapability::Available,
+        ) => Ok(RemoteDesktopPresentationSelection {
+            presentation: RemoteDesktopPresentation::NativeWindows,
+            fallback_reason: None,
+        }),
+        (RemoteDesktopBackendPreference::Auto, WindowsNativeRdpCapability::Unavailable(reason)) => {
+            Ok(canvas_selection(Some(reason)))
+        }
+        (
+            RemoteDesktopBackendPreference::WindowsNative,
+            WindowsNativeRdpCapability::Unavailable(reason),
+        ) => Err(RemoteDesktopPresentationError::NativeUnavailable(reason)),
+        (
+            RemoteDesktopBackendPreference::Auto | RemoteDesktopBackendPreference::WindowsNative,
+            WindowsNativeRdpCapability::ProbeFailed(failure),
+        ) => Err(RemoteDesktopPresentationError::NativeProbeFailed(failure)),
+    }
+}
+
+const fn canvas_selection(
+    fallback_reason: Option<WindowsNativeRdpUnavailableReason>,
+) -> RemoteDesktopPresentationSelection {
+    RemoteDesktopPresentationSelection {
+        presentation: RemoteDesktopPresentation::Canvas,
+        fallback_reason,
     }
 }

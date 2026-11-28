@@ -46,12 +46,13 @@ impl TerminalControlSessionHandle for FakeTerminalControl {
         _cancellation: tokio_util::sync::CancellationToken,
     ) -> TerminalControlFuture {
         self.requests.lock().unwrap().push(request.clone());
+        let action = request.action;
         Box::pin(async move {
             Ok(TerminalControlResult {
                 target: request.target,
-                action: request.action,
+                action,
                 sent: true,
-                readiness_before: TerminalControlReadiness::CommandRunning,
+                readiness_before: Some(TerminalControlReadiness::CommandRunning),
             })
         })
     }
@@ -132,4 +133,44 @@ fn terminal_control_interrupt_returns_structured_result() {
     let requests = terminal.requests.lock().unwrap();
     assert_eq!(1, requests.len());
     assert_eq!(TerminalControlAction::Interrupt, requests[0].action);
+}
+
+#[test]
+fn terminal_control_rejects_unknown_action() {
+    let (registry, _terminal) = registry_with_terminal();
+    let error = futures::executor::block_on(terminal_control_tool_registry(registry).call(
+        "terminal.control",
+        json!({
+            "target": "terminal-1",
+            "action": "reboot"
+        }),
+        ToolContext::for_adapter(ToolAdapter::Mcp),
+    ))
+    .expect_err("unknown action must fail");
+
+    assert!(
+        error
+            .to_string()
+            .contains("unsupported terminal control action")
+    );
+}
+
+#[test]
+fn terminal_control_rejects_removed_reintegrate_action() {
+    let (registry, _terminal) = registry_with_terminal();
+    let error = futures::executor::block_on(terminal_control_tool_registry(registry).call(
+        "terminal.control",
+        json!({
+            "target": "terminal-1",
+            "action": "reintegrate"
+        }),
+        ToolContext::for_adapter(ToolAdapter::Mcp),
+    ))
+    .expect_err("removed reintegrate action must fail");
+
+    assert!(
+        error
+            .to_string()
+            .contains("unsupported terminal control action")
+    );
 }

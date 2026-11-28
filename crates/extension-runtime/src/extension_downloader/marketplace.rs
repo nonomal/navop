@@ -6,6 +6,8 @@ use serde_json::Value;
 
 use crate::extension::ExtensionKind;
 use crate::extension::manifest::current_host_version;
+use crate::extension::manifest::versioning::host_version_satisfies;
+use crate::mirror::{cnb_release_download_url, extension_mirror, ordered_mirror_candidates};
 
 const EXTENSION_RELEASE_MANIFEST_FILE: &str = "extension-manifest.json";
 const DEFAULT_GITHUB_RELEASE_DOWNLOAD_BASE: &str =
@@ -48,12 +50,18 @@ pub struct MarketplaceEntry {
     pub description: String,
     #[serde(default)]
     pub file_extensions: Vec<String>,
+    /// 语言包支持的语言标识；旧目录条目缺省为空。
+    #[serde(default)]
+    pub languages: Vec<String>,
     #[serde(default)]
     pub engines: MarketplaceEngines,
     #[serde(default)]
     pub manifest: String,
     #[serde(default)]
     pub artifacts: HashMap<String, MarketplaceArtifact>,
+    /// 详情页截图 URL 列表，相对路径基于 manifest 所在目录解析。
+    #[serde(default)]
+    pub screenshots: Vec<String>,
     #[serde(skip)]
     resolved_download_urls: Vec<String>,
     #[serde(skip)]
@@ -88,29 +96,34 @@ impl MarketplaceEntry {
         self.source_manifest_url = Some(manifest_url.to_string());
         self.github_manifest_url = Some(github_manifest_url.to_string());
 
+        // 截图相对路径基于 manifest 所在目录解析，与资产同规则。
+        self.screenshots = self
+            .screenshots
+            .iter()
+            .map(|url| resolve_asset_url(manifest_url, url))
+            .collect();
+
         let Some(artifact) = self.artifact_for_keys(marketplace_target_keys()) else {
             return;
         };
 
         let github_url =
             self.github_download_url(&artifact.file, manifest_url, github_manifest_url);
-        let mut urls = Vec::new();
-        if is_github_release_download_url(manifest_url) {
-            push_unique(&mut urls, github_url);
+        let cnb_url = github_url.as_deref().and_then(cnb_release_download_url);
+        // manifest 本身来自 GitHub Release 时没有 R2 主路径，只剩镜像地址。
+        let primary_url = if is_github_release_download_url(manifest_url) {
+            None
         } else {
             let primary_path = if self.is_extension_manifest_url(manifest_url) {
                 format!("{}/{}", self.version, artifact.file)
             } else {
                 format!("{}/{}/{}", self.id, self.version, artifact.file)
             };
-            push_unique(
-                &mut urls,
-                Some(resolve_asset_url(manifest_url, &primary_path)),
-            );
-            push_unique(&mut urls, github_url);
-        }
+            Some(resolve_asset_url(manifest_url, &primary_path))
+        };
 
-        self.resolved_download_urls = urls;
+        self.resolved_download_urls =
+            ordered_mirror_candidates(extension_mirror(), [primary_url, github_url, cnb_url]);
         self.resolved_sha256 = artifact.sha256.clone();
     }
 
@@ -132,9 +145,11 @@ impl MarketplaceEntry {
             release_tag: String::new(),
             description: description.into(),
             file_extensions,
+            languages: Vec::new(),
             engines: MarketplaceEngines::default(),
             manifest: String::new(),
             artifacts: HashMap::new(),
+            screenshots: Vec::new(),
             resolved_download_urls: download_urls,
             resolved_sha256: sha256,
             source_manifest_url: None,
@@ -145,6 +160,12 @@ impl MarketplaceEntry {
 
     pub(crate) fn check_host_compatibility(&self) -> anyhow::Result<()> {
         self.check_host_compatibility_with(&current_host_version())
+    }
+
+    /// 测试专用：单条目执行 resolve_downloads，验证截图相对路径解析。
+    #[cfg(test)]
+    pub(crate) fn resolve_downloads_for_test(&mut self, manifest_url: &str, github_url: &str) {
+        self.resolve_downloads(manifest_url, github_url);
     }
 
     fn check_host_compatibility_with(&self, current: &Version) -> anyhow::Result<()> {
@@ -160,7 +181,7 @@ impl MarketplaceEntry {
                 error
             )
         })?;
-        if !requirement.matches(current) {
+        if !host_version_satisfies(&requirement, current) {
             anyhow::bail!(
                 "插件 {} 要求 Navop {}, 当前 Navop 版本 {}, 请先升级 Navop 或安装兼容版本",
                 self.name,
@@ -169,6 +190,11 @@ impl MarketplaceEntry {
             );
         }
         Ok(())
+    }
+
+    pub(crate) fn with_languages(mut self, languages: Vec<String>) -> Self {
+        self.languages = languages;
+        self
     }
 
     pub(crate) fn with_manifest_urls(mut self, manifest_urls: Vec<String>) -> Self {
@@ -230,9 +256,20 @@ impl MarketplaceEntry {
     }
 
     pub(crate) fn extension_manifest_urls(&self) -> Vec<String> {
+        // 与下载 URL 相同的三源统一排序：镜像偏好决定「先问谁」，
+        // 其余按内置顺序（R2 → CNB → GitHub）依次回退。
         let mut urls = self.resolved_manifest_urls.clone();
-        push_unique(&mut urls, self.extension_manifest_url());
-        push_unique(&mut urls, self.github_extension_manifest_url());
+        let github_url = self.github_extension_manifest_url();
+        let cnb_url = github_url.as_deref().and_then(cnb_release_download_url);
+        let ordered = ordered_mirror_candidates(
+            extension_mirror(),
+            [self.extension_manifest_url(), github_url, cnb_url],
+        );
+        for url in ordered {
+            if !urls.contains(&url) {
+                urls.push(url);
+            }
+        }
         urls
     }
 
@@ -313,13 +350,16 @@ where
 {
     Ok(Vec::<Value>::deserialize(deserializer)?
         .into_iter()
-        .filter_map(|value| match serde_json::from_value(value) {
-            Ok(entry) => Some(entry),
-            Err(err) => {
-                tracing::warn!("跳过不兼容的扩展市场条目: {err}");
-                None
-            }
-        })
+        .filter_map(
+            |value| match serde_json::from_value::<MarketplaceEntry>(value) {
+                Ok(entry) if entry.kind != ExtensionKind::Unsupported => Some(entry),
+                Ok(_) => None,
+                Err(err) => {
+                    tracing::warn!("跳过不兼容的扩展市场条目: {err}");
+                    None
+                }
+            },
+        )
         .collect())
 }
 
@@ -428,8 +468,10 @@ mod tests {
             release_tag: "duckdb-v1.0.0".to_string(),
             description: String::new(),
             file_extensions: Vec::new(),
+            languages: Vec::new(),
             engines: Default::default(),
             manifest: String::new(),
+            screenshots: Vec::new(),
             artifacts: HashMap::from([
                 (
                     "linux".to_string(),
@@ -474,8 +516,10 @@ mod tests {
             release_tag: "duckdb-v1.0.0".to_string(),
             description: String::new(),
             file_extensions: Vec::new(),
+            languages: Vec::new(),
             engines: Default::default(),
             manifest: String::new(),
+            screenshots: Vec::new(),
             artifacts: HashMap::from([
                 (
                     "universal".to_string(),
@@ -537,7 +581,14 @@ mod tests {
         entry
             .check_host_compatibility_with(&Version::parse("0.10.1").unwrap())
             .unwrap();
-        for incompatible in ["0.9.9", "0.10.1-alpha.1"] {
+        // 预发布宿主（beta / dev 构建）回退到 release 三元组再比一次，
+        // 否则 `0.23.0-beta.6` 会因为 SemVer 规则被 `>=0.10.0` 拒绝。
+        for compatible in ["0.10.1-alpha.1", "0.23.0-beta.6"] {
+            entry
+                .check_host_compatibility_with(&Version::parse(compatible).unwrap())
+                .unwrap();
+        }
+        for incompatible in ["0.9.9", "0.9.9-alpha.1"] {
             let error = entry
                 .check_host_compatibility_with(&Version::parse(incompatible).unwrap())
                 .unwrap_err();

@@ -7,18 +7,27 @@ use connection_form::team::{
     refresh_teams_tooltip, replace_team_options, resolve_team_assignment, selected_team_id,
     team_label, team_management_enabled,
 };
+use connection_form::{
+    SshAuthOption, SshConnectionSelectItem,
+    credential::{
+        CredentialCapabilities, CredentialPickerConfig, CredentialPickerEvent,
+        CredentialReferencePicker, create_credential_picker, resolve_connection_for_runtime,
+    },
+    normalize_ssh_auth_type as normalized_ssh_auth_type,
+};
 use db::plugin_manifest::FormVisibilityRule;
 use db::{
-    DEFAULT_SCHEMA_PARAM, GlobalDbState, SCHEMA_FILTER_EXCLUDE_PARAM, SCHEMA_FILTER_INCLUDE_PARAM,
-    SCHEMA_FILTER_MODE_PARAM, oracle,
+    DEFAULT_SCHEMA_PARAM, GlobalDbState, ORACLE_ROLE_PARAM, SCHEMA_FILTER_EXCLUDE_PARAM,
+    SCHEMA_FILTER_INCLUDE_PARAM, SCHEMA_FILTER_MODE_PARAM, oracle,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
     App, AsyncApp, Axis, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
-    ParentElement, PathPromptOptions, Render, SharedString, Styled, Window, div, prelude::*, px,
+    ParentElement, PathPromptOptions, Render, SharedString, Styled, Subscription, Window, div,
+    prelude::*, px,
 };
 use gpui_component::{
-    ActiveTheme, Disableable, Icon, IconName, IndexPath, Sizable, Size,
+    ActiveTheme, Disableable, Icon, IndexPath, Sizable, Size,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     clipboard::Clipboard,
@@ -32,6 +41,7 @@ use gpui_component::{
     tab::{Tab, TabBar},
     v_flex,
 };
+use one_assets::IconName;
 use one_core::cloud_sync::TeamOption;
 use one_core::gpui_tokio::Tokio;
 use one_core::storage::traits::Repository;
@@ -40,9 +50,49 @@ use one_core::storage::{
     ProxyConfig, ProxyType, StoredConnection, Workspace, get_config_dir,
 };
 use rust_i18n::t;
+use tool_runtime::AiAccessLevel;
 use tracing::info;
 
 use super::connection_proxy::{self, ProxyValidationError};
+
+const ORACLE_GO_DRIVER_ID: &str = "oracle-go";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum OracleDriverMode {
+    #[default]
+    Native,
+    Go,
+}
+
+fn database_type_for_oracle_driver_mode(
+    current: &DatabaseType,
+    mode: OracleDriverMode,
+) -> DatabaseType {
+    match (current, mode) {
+        (DatabaseType::Oracle, OracleDriverMode::Go) => DatabaseType::external(ORACLE_GO_DRIVER_ID),
+        (DatabaseType::Oracle, OracleDriverMode::Native) => DatabaseType::Oracle,
+        (DatabaseType::External { driver_id }, OracleDriverMode::Native)
+            if driver_id == ORACLE_GO_DRIVER_ID =>
+        {
+            DatabaseType::Oracle
+        }
+        (DatabaseType::External { driver_id }, OracleDriverMode::Go)
+            if driver_id == ORACLE_GO_DRIVER_ID =>
+        {
+            current.clone()
+        }
+        _ => current.clone(),
+    }
+}
+
+fn oracle_driver_mode_for_database_type(database_type: &DatabaseType) -> OracleDriverMode {
+    match database_type {
+        DatabaseType::External { driver_id } if driver_id == ORACLE_GO_DRIVER_ID => {
+            OracleDriverMode::Go
+        }
+        _ => OracleDriverMode::Native,
+    }
+}
 
 /// Form select item for dropdown fields
 #[derive(Clone, Debug)]
@@ -96,45 +146,6 @@ impl WorkspaceSelectItem {
 }
 
 impl SelectItem for WorkspaceSelectItem {
-    type Value = Option<i64>;
-
-    fn title(&self) -> SharedString {
-        self.name.clone().into()
-    }
-
-    fn value(&self) -> &Self::Value {
-        &self.id
-    }
-}
-
-/// SSH connection select item for tunnel reuse.
-#[derive(Clone, Debug)]
-pub struct SshConnectionSelectItem {
-    pub id: Option<i64>,
-    pub name: String,
-}
-
-impl SshConnectionSelectItem {
-    pub fn none() -> Self {
-        Self {
-            id: None,
-            name: t!("ConnectionForm.ssh_connection_manual").to_string(),
-        }
-    }
-
-    pub fn from_connection(connection: &StoredConnection) -> Self {
-        let id = connection.id;
-        let host = connection.to_ssh_params().ok().map(|params| params.host);
-        let name = match host.as_deref().filter(|host| !host.trim().is_empty()) {
-            Some(host) => format!("{} ({})", connection.name, host),
-            None => connection.name.clone(),
-        };
-
-        Self { id, name }
-    }
-}
-
-impl SelectItem for SshConnectionSelectItem {
     type Value = Option<i64>;
 
     fn title(&self) -> SharedString {
@@ -357,24 +368,12 @@ impl DbFormConfig {
             )
             .optional()
             .default("password")
-            .options(vec![
-                (
-                    "password".to_string(),
-                    t!("ConnectionForm.ssh_auth_password").to_string(),
-                ),
-                (
-                    "private_key".to_string(),
-                    t!("ConnectionForm.ssh_auth_private_key").to_string(),
-                ),
-                (
-                    "private_key_content".to_string(),
-                    t!("ConnectionForm.ssh_auth_private_key_content").to_string(),
-                ),
-                (
-                    "agent".to_string(),
-                    t!("ConnectionForm.ssh_auth_agent").to_string(),
-                ),
-            ]),
+            .options(
+                SshAuthOption::ALL
+                    .iter()
+                    .map(|option| (option.value().to_string(), option.label()))
+                    .collect(),
+            ),
             FormField::new(
                 "ssh_password",
                 t!("ConnectionForm.ssh_password"),
@@ -886,6 +885,27 @@ impl DbFormConfig {
                     FormField::new("sid", "SID", FormFieldType::Text)
                         .optional()
                         .placeholder(t!("ConnectionForm.sid_placeholder").to_string()),
+                    FormField::new(
+                        ORACLE_ROLE_PARAM,
+                        t!("ConnectionForm.oracle_role"),
+                        FormFieldType::Select,
+                    )
+                    .optional()
+                    .default("default")
+                    .options(vec![
+                        (
+                            "default".to_string(),
+                            t!("ConnectionForm.oracle_role_default").to_string(),
+                        ),
+                        (
+                            "sysdba".to_string(),
+                            t!("ConnectionForm.oracle_role_sysdba").to_string(),
+                        ),
+                        (
+                            "sysoper".to_string(),
+                            t!("ConnectionForm.oracle_role_sysoper").to_string(),
+                        ),
+                    ]),
                 ]),
                 TabGroup::new("advanced", t!("ConnectionForm.advanced")).fields(
                     Self::with_schema_preference_fields(vec![
@@ -985,6 +1005,92 @@ impl DbFormConfig {
                     ]),
                 ]),
                 Self::clickhouse_ssl_tab_group(),
+                Self::ssh_tab_group(),
+                TabGroup::new("notes", t!("ConnectionForm.notes")).fields(vec![
+                    FormField::new(
+                        "remark",
+                        t!("ConnectionForm.remark"),
+                        FormFieldType::TextArea,
+                    )
+                    .rows(14)
+                    .optional()
+                    .placeholder(t!("ConnectionForm.enter_remark"))
+                    .default(""),
+                ]),
+            ],
+        }
+    }
+
+    /// TDengine 连接表单配置(WebSocket 经 taosAdapter,默认端口 6041,默认用户 root)
+    pub fn tdengine() -> Self {
+        Self {
+            db_type: DatabaseType::TDengine,
+            title: format!("{} (TDengine)", t!("Common.new")),
+            hidden_params: HashMap::new(),
+            tab_groups: vec![
+                TabGroup::new("general", t!("ConnectionForm.general")).fields(vec![
+                    FormField::new(
+                        "name",
+                        t!("ConnectionForm.connection_name"),
+                        FormFieldType::Text,
+                    )
+                    .placeholder(
+                        t!(
+                            "ConnectionForm.connection_name_placeholder",
+                            kind = "TDengine"
+                        )
+                        .to_string(),
+                    )
+                    .default("Local TDengine"),
+                    FormField::new("host", t!("ConnectionForm.host"), FormFieldType::Text)
+                        .placeholder("localhost")
+                        .default("localhost"),
+                    FormField::new("port", t!("ConnectionForm.port"), FormFieldType::Number)
+                        .placeholder("6041 (taosAdapter port)")
+                        .default("6041"),
+                    FormField::new(
+                        "username",
+                        t!("ConnectionForm.username"),
+                        FormFieldType::Text,
+                    )
+                    .placeholder("root")
+                    .default("root"),
+                    FormField::new(
+                        "password",
+                        t!("ConnectionForm.password"),
+                        FormFieldType::Password,
+                    )
+                    .placeholder("taosdata"),
+                    FormField::new(
+                        "database",
+                        t!("ConnectionForm.database"),
+                        FormFieldType::Text,
+                    )
+                    .optional()
+                    .placeholder(t!("ConnectionForm.database_optional").to_string()),
+                ]),
+                TabGroup::new("advanced", t!("ConnectionForm.advanced")).fields(vec![
+                    FormField::new(
+                        "connect_timeout",
+                        t!("ConnectionForm.connect_timeout"),
+                        FormFieldType::Number,
+                    )
+                    .optional()
+                    .placeholder("30")
+                    .default("30"),
+                ]),
+                TabGroup::new("ssl", t!("ConnectionForm.ssl")).fields(vec![
+                    FormField::new("schema", t!("ConnectionForm.schema"), FormFieldType::Select)
+                        .optional()
+                        .default("ws")
+                        .options(vec![
+                            ("ws".to_string(), t!("ConnectionForm.schema_ws").to_string()),
+                            (
+                                "wss".to_string(),
+                                t!("ConnectionForm.schema_wss").to_string(),
+                            ),
+                        ]),
+                ]),
                 Self::ssh_tab_group(),
                 TabGroup::new("notes", t!("ConnectionForm.notes")).fields(vec![
                     FormField::new(
@@ -1102,25 +1208,16 @@ impl DbFormConfig {
     }
 }
 
-fn normalized_ssh_auth_type(auth_type: &str) -> &str {
-    match auth_type.trim().to_ascii_lowercase().as_str() {
-        "private_key" => "private_key",
-        "private_key_content" | "private_key_material" => "private_key_content",
-        "agent" => "agent",
-        _ => "password",
-    }
-}
-
 fn ssh_auth_requires_password(auth_type: &str) -> bool {
-    normalized_ssh_auth_type(auth_type) == "password"
+    normalized_ssh_auth_type(auth_type) == SshAuthOption::Password.value()
 }
 
 fn ssh_auth_requires_private_key(auth_type: &str) -> bool {
-    normalized_ssh_auth_type(auth_type) == "private_key"
+    normalized_ssh_auth_type(auth_type) == SshAuthOption::PrivateKey.value()
 }
 
 fn ssh_auth_requires_private_key_content(auth_type: &str) -> bool {
-    normalized_ssh_auth_type(auth_type) == "private_key_content"
+    normalized_ssh_auth_type(auth_type) == SshAuthOption::PrivateKeyContent.value()
 }
 
 const REQUIRED_HOST_SSH_FIELD_NAMES: &[&str] = &[
@@ -1234,6 +1331,27 @@ fn missing_ssh_tunnel_required_field(
     None
 }
 
+fn credential_capabilities_for_fields(
+    config: &DbFormConfig,
+    username_field: &str,
+    password_field: &str,
+) -> CredentialCapabilities {
+    let has_field = |name: &str| {
+        config
+            .tab_groups
+            .iter()
+            .flat_map(|tab| tab.fields.iter())
+            .any(|field| field.name == name)
+    };
+
+    match (has_field(username_field), has_field(password_field)) {
+        (true, true) => CredentialCapabilities::login(),
+        (true, false) => CredentialCapabilities::username_only(),
+        (false, true) => CredentialCapabilities::password_only(),
+        (false, false) => CredentialCapabilities::default(),
+    }
+}
+
 /// Event emitted when a connection is saved successfully
 #[derive(Clone, Debug)]
 pub enum DbConnectionFormEvent {
@@ -1250,6 +1368,8 @@ pub struct DbConnectionForm {
     field_values: Vec<(String, Entity<String>)>,
     field_inputs: Vec<Option<Entity<InputState>>>,
     field_selects: std::collections::HashMap<String, Entity<SelectState<Vec<FormSelectItem>>>>,
+    credential_picker: Entity<CredentialReferencePicker>,
+    proxy_credential_picker: Entity<CredentialReferencePicker>,
     is_testing: Entity<bool>,
     test_result: Entity<Option<Result<bool, String>>>,
     workspace_select: Entity<SelectState<Vec<WorkspaceSelectItem>>>,
@@ -1261,9 +1381,16 @@ pub struct DbConnectionForm {
     editing_connection: Option<StoredConnection>,
     /// Whether cloud sync is enabled.
     sync_enabled: Entity<bool>,
+    /// 连接级 AI 访问策略（issue #437）：允许 / 只读 / 禁止。
+    ///
+    /// 策略保存在 `StoredConnection::ai_access_level` 上，随连接一起保存与同步；
+    /// 表单保存连接成功后，再用连接 id 写入。写「允许」时后端会删除该记录。
+    ai_access_level: Entity<AiAccessLevel>,
     /// Oracle client detection status: Ok(version) / Err(error).
     oracle_client_status: Entity<Option<Result<String, String>>>,
     oracle_client_checking: Entity<bool>,
+    oracle_driver_mode: OracleDriverMode,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl DbConnectionForm {
@@ -1271,6 +1398,7 @@ impl DbConnectionForm {
         let config = connection_proxy::with_proxy_tab(config);
         let focus_handle = cx.focus_handle();
         let current_db_type = cx.new(|_| config.db_type.clone());
+        let oracle_driver_mode = oracle_driver_mode_for_database_type(&config.db_type);
 
         // Initialize field values, inputs, and selects
         let mut field_values = Vec::new();
@@ -1333,16 +1461,6 @@ impl DbConnectionForm {
                             input_state = input_state.masked(true);
                         }
 
-                        if field.field_type == FormFieldType::TextArea {
-                            if field.name == "remark" {
-                                input_state = input_state.auto_grow(3, 10);
-                            } else if field.rows == 14 {
-                                input_state = input_state.rows(14);
-                            } else {
-                                input_state = input_state.auto_grow(5, 14);
-                            }
-                        }
-
                         input_state.set_value(field.default_value.clone(), window, cx);
                         input_state
                     });
@@ -1399,9 +1517,35 @@ impl DbConnectionForm {
 
         // Enable cloud sync by default.
         let sync_enabled = cx.new(|_| true);
+        // 新建连接默认允许 AI 访问。
+        let ai_access_level = cx.new(|_| AiAccessLevel::Allowed);
         let oracle_client_status = cx.new(|_| None);
         let oracle_client_checking = cx.new(|_| false);
-
+        let credential_picker = create_credential_picker(
+            CredentialPickerConfig::new(
+                "database-credential",
+                credential_capabilities_for_fields(&config, "username", "password"),
+            ),
+            window,
+            cx,
+        );
+        let proxy_credential_picker = create_credential_picker(
+            CredentialPickerConfig::new(
+                "database-proxy-credential",
+                credential_capabilities_for_fields(&config, "proxy_username", "proxy_password"),
+            ),
+            window,
+            cx,
+        );
+        let subscriptions = vec![
+            cx.subscribe(&credential_picker, |_, _, _: &CredentialPickerEvent, cx| {
+                cx.notify()
+            }),
+            cx.subscribe(
+                &proxy_credential_picker,
+                |_, _, _: &CredentialPickerEvent, cx| cx.notify(),
+            ),
+        ];
         let form = Self {
             config,
             current_db_type,
@@ -1410,6 +1554,8 @@ impl DbConnectionForm {
             field_values,
             field_inputs,
             field_selects,
+            credential_picker,
+            proxy_credential_picker,
             is_testing,
             test_result,
             workspace_select,
@@ -1420,16 +1566,23 @@ impl DbConnectionForm {
             pending_file_path,
             editing_connection: None,
             sync_enabled,
+            ai_access_level,
             oracle_client_status,
             oracle_client_checking,
+            oracle_driver_mode,
+            _subscriptions: subscriptions,
         };
 
         form.refresh_oracle_client_status(cx);
         form
     }
 
+    fn effective_database_type(&self, cx: &App) -> DatabaseType {
+        database_type_for_oracle_driver_mode(self.current_db_type.read(cx), self.oracle_driver_mode)
+    }
+
     fn refresh_oracle_client_status(&self, cx: &mut Context<Self>) {
-        if *self.current_db_type.read(cx) != DatabaseType::Oracle {
+        if self.effective_database_type(cx) != DatabaseType::Oracle {
             self.oracle_client_checking.update(cx, |checking, cx| {
                 *checking = false;
                 cx.notify();
@@ -1466,7 +1619,7 @@ impl DbConnectionForm {
     }
 
     fn oracle_client_guide_text(&self, cx: &App) -> Option<String> {
-        if *self.current_db_type.read(cx) != DatabaseType::Oracle {
+        if self.effective_database_type(cx) != DatabaseType::Oracle {
             return None;
         }
 
@@ -1486,7 +1639,7 @@ impl DbConnectionForm {
     }
 
     fn oracle_client_download_url(&self, cx: &App) -> Option<&'static str> {
-        if *self.current_db_type.read(cx) != DatabaseType::Oracle {
+        if self.effective_database_type(cx) != DatabaseType::Oracle {
             return None;
         }
 
@@ -1509,6 +1662,19 @@ impl DbConnectionForm {
 
         self.workspace_select.update(cx, |select, cx| {
             select.set_items(items, window, cx);
+        });
+        cx.notify();
+    }
+
+    /// 预选目标分组（新建连接向导从某个分组右键进入时使用），用户仍可在下拉里改。
+    pub fn select_workspace(
+        &mut self,
+        workspace_id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace_select.update(cx, |select, cx| {
+            select.set_selected_value(&Some(workspace_id), window, cx);
         });
         cx.notify();
     }
@@ -1569,7 +1735,30 @@ impl DbConnectionForm {
             cx.notify();
         });
 
+        // 回填连接级 AI 访问策略（保存在 `StoredConnection::ai_access_level` 上）。
+        let ai_access_level = connection_form::ai_access::stored_level(connection.id, cx);
+        self.ai_access_level.update(cx, |level, cx| {
+            *level = ai_access_level;
+            cx.notify();
+        });
+
         if let Ok(params) = connection.to_db_connection() {
+            self.oracle_driver_mode = oracle_driver_mode_for_database_type(&params.database_type);
+            self.refresh_oracle_client_status(cx);
+
+            self.credential_picker.update(cx, |picker, cx| {
+                picker.set_reference(params.credential_reference.clone(), window, cx)
+            });
+            self.proxy_credential_picker.update(cx, |picker, cx| {
+                picker.set_reference(
+                    params
+                        .proxy
+                        .as_ref()
+                        .and_then(|proxy| proxy.credential_reference.clone()),
+                    window,
+                    cx,
+                )
+            });
             self.selected_ssh_connection_id = params
                 .extra_params
                 .get("ssh_connection_id")
@@ -1638,6 +1827,17 @@ impl DbConnectionForm {
         }
 
         self.sync_ssh_connection_selection(window, cx);
+    }
+
+    /// Prefills a new connection without switching the form into update mode.
+    pub fn load_initial_connection(
+        &mut self,
+        connection: &StoredConnection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.load_connection(connection, window, cx);
+        self.editing_connection = None;
     }
 
     fn current_ssh_connection_id(&self, cx: &App) -> Option<i64> {
@@ -1729,7 +1929,7 @@ impl DbConnectionForm {
             }
         }
 
-        let db_type = self.current_db_type.read(cx).clone();
+        let db_type = self.effective_database_type(cx);
 
         let port_str = self.get_field_value("port", cx);
 
@@ -1752,6 +1952,7 @@ impl DbConnectionForm {
             workspace_id,
             proxy: self.proxy_config(cx).ok().flatten(),
             extra_params,
+            credential_reference: self.credential_picker.read(cx).selected_reference(),
         }
     }
 
@@ -1811,6 +2012,7 @@ impl DbConnectionForm {
             &self
                 .get_field_value("proxy_password", cx)
                 .unwrap_or_default(),
+            self.proxy_credential_picker.read(cx).selected_reference(),
         )
     }
 
@@ -1862,7 +2064,7 @@ impl DbConnectionForm {
     }
 
     fn validate_oracle_client(&self, cx: &App) -> Result<(), String> {
-        if *self.current_db_type.read(cx) != DatabaseType::Oracle {
+        if self.effective_database_type(cx) != DatabaseType::Oracle {
             return Ok(());
         }
 
@@ -1921,19 +2123,20 @@ impl DbConnectionForm {
             return;
         }
 
-        let connection = match self.build_connection_with_referenced_ssh(cx) {
-            Ok(mut connection) => {
-                if let Some(ssh_connection) = self.resolve_referenced_ssh_connection(cx) {
-                    if let Err(error) = connection.apply_referenced_ssh_tunnel(ssh_connection) {
-                        self.test_result.update(cx, |result, cx| {
-                            *result = Some(Err(error.to_string()));
-                            cx.notify();
-                        });
-                        return;
-                    }
-                }
+        let connection = match self
+            .build_connection_with_referenced_ssh(cx)
+            .and_then(|connection| {
+                resolve_connection_for_runtime(
+                    StoredConnection::new_database(connection.name.clone(), connection, None),
+                    cx,
+                )
+            })
+            .and_then(|connection| {
                 connection
-            }
+                    .to_db_connection()
+                    .map_err(|error| error.to_string())
+            }) {
+            Ok(connection) => connection,
             Err(error) => {
                 self.test_result.update(cx, |result, cx| {
                     *result = Some(Err(error));
@@ -1942,7 +2145,7 @@ impl DbConnectionForm {
                 return;
             }
         };
-        let db_type = self.current_db_type.read(cx).clone();
+        let db_type = self.effective_database_type(cx);
 
         self.is_testing.update(cx, |testing, cx| {
             *testing = true;
@@ -2096,44 +2299,61 @@ impl DbConnectionForm {
         };
 
         let storage = cx.global::<GlobalStorageState>().storage.clone();
+        let ai_access_level = *self.ai_access_level.read(cx);
 
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             let repo_op = storage.get::<ConnectionRepository>();
             if let Some(repo) = repo_op {
                 let mut stored = stored;
-                if is_update {
-                    let re = repo.update(&stored);
-                    match re {
-                        Ok(..) => {
-                            let _ = this.update(cx, |form, cx| {
-                                form.editing_connection = None;
-                                cx.emit(DbConnectionFormEvent::Saved(Box::new(stored)));
-                            });
-                        }
-                        Err(e) => {
-                            let error_msg = format!("{}: {}", t!("ConnectionForm.save_failed"), e);
-                            let _ = this.update(cx, |form, cx| {
-                                form.set_save_error(error_msg.clone(), cx);
-                                cx.emit(DbConnectionFormEvent::SaveError(error_msg));
-                            });
-                        }
-                    }
+                // 策略是连接自己的字段，改动一次就随连接一起写入。
+                stored.ai_access_level = ai_access_level;
+                let saved_id = if is_update {
+                    repo.update(&stored).map(|_| stored.id)
                 } else {
-                    let re = repo.insert(&mut stored);
-                    match re {
-                        Ok(id) => {
-                            let _ = this.update(cx, |form, cx| {
-                                form.editing_connection = None;
-                                stored.id = Some(id);
-                                cx.emit(DbConnectionFormEvent::Saved(Box::new(stored)));
-                            });
+                    repo.insert(&mut stored).map(Some)
+                };
+
+                match saved_id {
+                    Err(e) => {
+                        let error_msg = format!("{}: {}", t!("ConnectionForm.save_failed"), e);
+                        let _ = this.update(cx, |form, cx| {
+                            form.set_save_error(error_msg.clone(), cx);
+                            cx.emit(DbConnectionFormEvent::SaveError(error_msg));
+                        });
+                    }
+                    Ok(id) => {
+                        if let Some(id) = id {
+                            stored.id = Some(id);
                         }
-                        Err(e) => {
-                            let error_msg = format!("{}: {}", t!("ConnectionForm.save_failed"), e);
-                            let _ = this.update(cx, |form, cx| {
-                                form.set_save_error(error_msg.clone(), cx);
-                                cx.emit(DbConnectionFormEvent::SaveError(error_msg));
-                            });
+                        let _ = this.update(cx, |form, cx| {
+                            // 保存已经落地：记住刚保存的连接，下一轮保存就是更新而不是新建 ——
+                            // 窗口因为隐藏失败留在屏幕上时（关闭漏斗返回 `Retained`）用户可能
+                            // 再点一次「保存」，没有这一步会插出第二条连接。
+                            form.editing_connection = Some(stored.clone());
+                            cx.notify();
+                        });
+                        // 策略写失败时连接其实已经保存，但用户必须看到失败：沿用这个表单
+                        // 既有的错误行 + `SaveError` 事件，让窗口留在屏幕上重试。
+                        let policy_result = match stored.id {
+                            Some(id) => repo
+                                .set_ai_access_level(id, ai_access_level)
+                                .map_err(|e| e.to_string()),
+                            None => Err("connection id missing after save".to_string()),
+                        };
+                        match policy_result {
+                            Ok(()) => {
+                                let _ = this.update(cx, |_form, cx| {
+                                    cx.emit(DbConnectionFormEvent::Saved(Box::new(stored)));
+                                });
+                            }
+                            Err(e) => {
+                                let error_msg =
+                                    connection_form::ai_access::ai_access_save_failed(&e);
+                                let _ = this.update(cx, |form, cx| {
+                                    form.set_save_error(error_msg.clone(), cx);
+                                    cx.emit(DbConnectionFormEvent::SaveError(error_msg));
+                                });
+                            }
                         }
                     }
                 }
@@ -2204,6 +2424,18 @@ impl DbConnectionForm {
         self.get_field_value(field_name, cx)
             .map(|value| value == "true" || value == "1")
             .unwrap_or(false)
+    }
+
+    fn render_credential_picker_field(&self, proxy: bool) -> gpui_component::form::Field {
+        let picker = if proxy {
+            self.proxy_credential_picker.clone()
+        } else {
+            self.credential_picker.clone()
+        };
+        field()
+            .label("钥匙串")
+            .items_center()
+            .child(div().w_full().child(picker))
     }
 
     fn set_bool_field_value(
@@ -2293,7 +2525,6 @@ impl DbConnectionForm {
             .required(field_info.required)
             .when(!is_textarea, |field| field.items_center())
             .when(is_textarea, |field| field.items_start())
-            .label_justify_end()
             .child(
                 h_flex()
                     .w_full()
@@ -2354,10 +2585,33 @@ impl DbConnectionForm {
         let visible_fields = current_tab_fields
             .iter()
             .enumerate()
-            .filter(|(_, field)| self.is_field_visible(field, cx))
+            .filter(|(_, field)| {
+                self.is_field_visible(field, cx)
+                    && match field.name.as_str() {
+                        "username" | "password" => self
+                            .credential_picker
+                            .read(cx)
+                            .selected_reference()
+                            .is_none(),
+                        "proxy_username" | "proxy_password" => self
+                            .proxy_credential_picker
+                            .read(cx)
+                            .selected_reference()
+                            .is_none(),
+                        _ => true,
+                    }
+            })
             .collect::<Vec<_>>();
 
-        if visible_fields.is_empty() {
+        let has_main_credentials = current_tab_fields
+            .iter()
+            .any(|field| matches!(field.name.as_str(), "username" | "password"));
+        let has_proxy_credentials = self.field_bool_value("proxy_enabled", cx)
+            && current_tab_fields
+                .iter()
+                .any(|field| matches!(field.name.as_str(), "proxy_username" | "proxy_password"));
+
+        if visible_fields.is_empty() && !has_main_credentials && !has_proxy_credentials {
             return div()
                 .flex()
                 .items_center()
@@ -2370,14 +2624,42 @@ impl DbConnectionForm {
 
         let is_general_tab = self.active_tab == 0;
         let db_type = self.config.db_type.clone();
+        let is_builtin_oracle = db_type == DatabaseType::Oracle;
+        let is_native_oracle = self.effective_database_type(cx) == DatabaseType::Oracle;
+        // 钥匙串下拉与账号密码字段成组渲染:锚定在原始声明序中首个
+        // username/password 之前。引用被选中导致凭据隐藏时,锚点按"仍排在
+        // 该凭据之前的可见字段数"计算,下拉留在原位置,不会跳到表单顶部。
+        let main_credential_anchor = current_tab_fields
+            .iter()
+            .position(|field| matches!(field.name.as_str(), "username" | "password"))
+            .map(|orig| {
+                visible_fields
+                    .iter()
+                    .take_while(|(index, _)| *index < orig)
+                    .count()
+            })
+            .unwrap_or(0);
+        let proxy_credential_anchor = current_tab_fields
+            .iter()
+            .position(|field| matches!(field.name.as_str(), "proxy_username" | "proxy_password"))
+            .map(|orig| {
+                visible_fields
+                    .iter()
+                    .take_while(|(index, _)| *index < orig)
+                    .count()
+            })
+            .unwrap_or(0);
 
         v_form()
             .layout(Axis::Horizontal)
             .with_size(Size::Medium)
             .columns(1)
             .label_width(px(100.))
-            .children(visible_fields.into_iter().map(|(i, field_info)| {
-                let input_idx = field_input_offset + i;
+            .children({
+                let mut rendered: Vec<gpui_component::form::Field> = visible_fields
+                    .into_iter()
+                    .map(|(i, field_info)| {
+                        let input_idx = field_input_offset + i;
                 let is_sqlite_path = matches!(db_type, DatabaseType::SQLite | DatabaseType::DuckDB)
                     && field_info.name == "host";
                 let is_textarea = field_info.field_type == FormFieldType::TextArea;
@@ -2392,7 +2674,6 @@ impl DbConnectionForm {
                     .required(field_info.required)
                     .when(!is_textarea, |f| f.items_center())
                     .when(is_textarea, |f| f.items_start())
-                    .label_justify_end()
                     .child(
                         h_flex()
                             .w_full()
@@ -2454,7 +2735,17 @@ impl DbConnectionForm {
                                 )
                             }),
                     )
-            }))
+            }).collect();
+            // 钥匙串下拉按锚定位置插入(见上方注释);anchor 默认 0 保证
+            // 无凭据字段时也稳定成组。
+            if has_main_credentials {
+                rendered.insert(main_credential_anchor.min(rendered.len()), self.render_credential_picker_field(false));
+            }
+            if has_proxy_credentials {
+                rendered.insert(proxy_credential_anchor.min(rendered.len()), self.render_credential_picker_field(true));
+            }
+            rendered
+            })
             .when(is_general_tab, |form| {
                 let sync_enabled = self.sync_enabled.clone();
                 let is_sync_checked = *self.sync_enabled.read(cx);
@@ -2467,7 +2758,6 @@ impl DbConnectionForm {
                     field()
                         .label(t!("ConnectionForm.workspace").to_string())
                         .items_center()
-                        .label_justify_end()
                         .child(Select::new(&self.workspace_select).w_full()),
                 )
                 .when(
@@ -2477,7 +2767,6 @@ impl DbConnectionForm {
                         field()
                             .label(team_label())
                             .items_center()
-                            .label_justify_end()
                             .child(
                                 h_flex()
                                     .gap_2()
@@ -2500,7 +2789,6 @@ impl DbConnectionForm {
                         field()
                             .label(t!("ConnectionForm.cloud_sync").to_string())
                             .items_center()
-                            .label_justify_end()
                             .child(
                                 h_flex()
                                     .gap_2()
@@ -2520,10 +2808,136 @@ impl DbConnectionForm {
                                             .text_color(cx.theme().muted_foreground)
                                             .child(t!("ConnectionForm.cloud_sync_desc").to_string()),
                                     ),
+                        ),
+                    )
+                })
+                // 连接级 AI 访问策略（issue #437）：布局与选项由通用组件统一渲染，
+                // 这里只把表单持有的实体交给它。
+                .child(
+                    field()
+                        .label(connection_form::ai_access::ai_access_label())
+                        .items_center()
+                        .child(connection_form::ai_access::ai_access_selector(
+                            &self.ai_access_level,
+                            cx,
+                        )),
+                )
+                .when(is_builtin_oracle, |form| {
+                    let is_native = self.oracle_driver_mode == OracleDriverMode::Native;
+                    let is_go = self.oracle_driver_mode == OracleDriverMode::Go;
+
+                    form.child(
+                        field()
+                            .label(t!("ConnectionForm.oracle_driver_mode").to_string())
+                            .items_center()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_3()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .flex_shrink_0()
+                                            .child(
+                                                Radio::new("oracle-driver-mode-native")
+                                                    .label(
+                                                        t!(
+                                                            "ConnectionForm.oracle_driver_native"
+                                                        )
+                                                        .to_string(),
+                                                    )
+                                                    .checked(is_native)
+                                                    .on_click(cx.listener(
+                                                        |this, _, _window, cx| {
+                                                            this.oracle_driver_mode =
+                                                                OracleDriverMode::Native;
+                                                            this.refresh_oracle_client_status(cx);
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Popover::new("oracle-driver-native-help")
+                                                    .trigger(
+                                                        Button::new("oracle-driver-native-help-btn")
+                                                            .icon(IconName::Info)
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .tooltip(
+                                                                t!(
+                                                                    "ConnectionForm.oracle_driver_native_desc"
+                                                                )
+                                                                .to_string(),
+                                                            ),
+                                                    )
+                                                    .content(|_, _, _| {
+                                                        div()
+                                                            .text_sm()
+                                                            .max_w(px(320.))
+                                                            .child(
+                                                                t!(
+                                                                    "ConnectionForm.oracle_driver_native_desc"
+                                                                )
+                                                                .to_string(),
+                                                            )
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .flex_shrink_0()
+                                            .child(
+                                                Radio::new("oracle-driver-mode-go")
+                                                    .label(
+                                                        t!("ConnectionForm.oracle_driver_go")
+                                                            .to_string(),
+                                                    )
+                                                    .checked(is_go)
+                                                    .on_click(cx.listener(
+                                                        |this, _, _window, cx| {
+                                                            this.oracle_driver_mode =
+                                                                OracleDriverMode::Go;
+                                                            this.refresh_oracle_client_status(cx);
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Popover::new("oracle-driver-go-help")
+                                                    .trigger(
+                                                        Button::new("oracle-driver-go-help-btn")
+                                                            .icon(IconName::Info)
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .tooltip(
+                                                                t!(
+                                                                    "ConnectionForm.oracle_driver_go_desc"
+                                                                )
+                                                                .to_string(),
+                                                            ),
+                                                    )
+                                                    .content(|_, _, _| {
+                                                        div()
+                                                            .text_sm()
+                                                            .max_w(px(320.))
+                                                            .child(
+                                                                t!(
+                                                                    "ConnectionForm.oracle_driver_go_desc"
+                                                                )
+                                                                .to_string(),
+                                                            )
+                                                    }),
+                                            ),
+                                    ),
                             ),
                     )
                 })
-                .when(db_type == DatabaseType::Oracle, |form| {
+                .when(is_builtin_oracle && is_native_oracle, |form| {
                     let has_error = matches!(&oracle_client_status, Some(Err(_)));
                     let oracle_client_guide = oracle_client_guide.clone();
 
@@ -2531,7 +2945,6 @@ impl DbConnectionForm {
                         field()
                             .label(t!("ConnectionForm.oracle_client_status").to_string())
                             .items_center()
-                            .label_justify_end()
                             .child(
                                 h_flex()
                                     .w_full()
@@ -2543,7 +2956,7 @@ impl DbConnectionForm {
                                             .overflow_hidden()
                                             .text_ellipsis()
                                             .whitespace_nowrap()
-                                            .flex_shrink()
+                                            .flex_shrink_1()
                                             .min_w_0()
                                             .when(is_checking, |div| {
                                                 div.text_color(cx.theme().muted_foreground).child(
@@ -2553,7 +2966,7 @@ impl DbConnectionForm {
                                             })
                                             .when(!is_checking, |div| match &oracle_client_status {
                                                 Some(Ok(version)) => div
-                                                    .text_color(cx.theme().success_foreground)
+                                                    .text_color(cx.theme().success)
                                                     .child(
                                                         t!(
                                                             "ConnectionForm.oracle_client_available",
@@ -2562,7 +2975,7 @@ impl DbConnectionForm {
                                                         .to_string(),
                                                     ),
                                                 Some(Err(error)) => div
-                                                    .text_color(cx.theme().danger_foreground)
+                                                    .text_color(cx.theme().danger)
                                                     .child(
                                                         t!(
                                                             "ConnectionForm.oracle_client_unavailable",
@@ -2714,7 +3127,6 @@ impl DbConnectionForm {
                 field()
                     .label(self.field_label("ssh_tunnel_enabled"))
                     .items_center()
-                    .label_justify_end()
                     .child(
                         Checkbox::new("db-ssh-tunnel-enabled")
                             .checked(ssh_enabled)
@@ -2734,7 +3146,6 @@ impl DbConnectionForm {
                     field()
                         .label(t!("ConnectionForm.ssh_connection_id").to_string())
                         .items_center()
-                        .label_justify_end()
                         .child(
                             Select::new(&self.ssh_connection_select)
                                 .placeholder(t!("ConnectionForm.ssh_connection_manual"))
@@ -2751,85 +3162,36 @@ impl DbConnectionForm {
                         field()
                             .label(self.field_label("ssh_auth_type"))
                             .items_center()
-                            .label_justify_end()
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .flex_wrap()
-                                    .gap_4()
-                                    .child(
-                                        Radio::new("db-ssh-auth-password")
-                                            .label(
-                                                t!("ConnectionForm.ssh_auth_password").to_string(),
-                                            )
-                                            .checked(ssh_auth_type == "password")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.set_field_value(
-                                                    "ssh_auth_type",
-                                                    "password",
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                    .child(
-                                        Radio::new("db-ssh-auth-private-key")
-                                            .label(
-                                                t!("ConnectionForm.ssh_auth_private_key")
-                                                    .to_string(),
-                                            )
-                                            .checked(ssh_auth_type == "private_key")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.set_field_value(
-                                                    "ssh_auth_type",
-                                                    "private_key",
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                    .child(
-                                        Radio::new("db-ssh-auth-private-key-content")
-                                            .label(
-                                                t!("ConnectionForm.ssh_auth_private_key_content")
-                                                    .to_string(),
-                                            )
-                                            .checked(ssh_auth_type == "private_key_content")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.set_field_value(
-                                                    "ssh_auth_type",
-                                                    "private_key_content",
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                    .child(
-                                        Radio::new("db-ssh-auth-agent")
-                                            .label(t!("ConnectionForm.ssh_auth_agent").to_string())
-                                            .checked(ssh_auth_type == "agent")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.set_field_value(
-                                                    "ssh_auth_type",
-                                                    "agent",
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    ),
-                            ),
+                            .child(h_flex().w_full().flex_wrap().gap_4().children(
+                                SshAuthOption::ALL.iter().copied().map(|option| {
+                                    Radio::new(format!("db-ssh-auth-{}", option.value()))
+                                        .label(option.label())
+                                        .checked(ssh_auth_type == option.value())
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.set_field_value(
+                                                "ssh_auth_type",
+                                                option.value(),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                }),
+                            )),
                     )
-                    .when(ssh_auth_type == "password", |form| {
+                    .when(ssh_auth_type == SshAuthOption::Password.value(), |form| {
                         form.child(self.render_field_by_name("ssh_password", cx))
                     })
-                    .when(ssh_auth_type == "private_key", |form| {
+                    .when(ssh_auth_type == SshAuthOption::PrivateKey.value(), |form| {
                         form.child(self.render_field_by_name("ssh_private_key_path", cx))
                             .child(self.render_field_by_name("ssh_private_key_passphrase", cx))
                     })
-                    .when(ssh_auth_type == "private_key_content", |form| {
-                        form.child(self.render_field_by_name("ssh_private_key_content", cx))
-                            .child(self.render_field_by_name("ssh_private_key_passphrase", cx))
-                    })
+                    .when(
+                        ssh_auth_type == SshAuthOption::PrivateKeyContent.value(),
+                        |form| {
+                            form.child(self.render_field_by_name("ssh_private_key_content", cx))
+                                .child(self.render_field_by_name("ssh_private_key_passphrase", cx))
+                        },
+                    )
                 })
                 .child(self.render_field_by_name("ssh_target_host", cx))
                 .child(self.render_field_by_name("ssh_target_port", cx))
@@ -2854,7 +3216,6 @@ impl DbConnectionForm {
                 field()
                     .label(t!("ConnectionForm.require_ssl").to_string())
                     .items_center()
-                    .label_justify_end()
                     .child(
                         Checkbox::new("db-ssl-enabled")
                             .checked(ssl_enabled)
@@ -3009,11 +3370,16 @@ mod tests {
     fn stored_ssh_connection(id: i64, name: &str, host: &str) -> StoredConnection {
         let mut connection = StoredConnection::new_ssh(
             name.to_string(),
-            SshParams {
+            SshParams { otp: None,
+                remote_file: None,
+                sftp_default_directory: None,
+                disabled_jump_server: None,
+                sftp_account: None,
                 host: host.to_string(),
                 port: 22,
                 username: "root".to_string(),
                 auth_method: SshAuthMethod::Agent,
+                credential_reference: None,
                 prompt_username: None,
                 prompt_password: None,
                 keyboard_interactive: None,
@@ -3027,10 +3393,15 @@ mod tests {
                 disable_shell_integration: None,
                 x11_forwarding: None,
                 allow_legacy_algorithms: None,
+                forward_agent: None,
+                agent_forward_key: None,
                 jump_server: None,
                 proxy: None,
                 os_id: None,
                 icon: None,
+                icon_file_path: None,
+                account_expect: Default::default(),
+                proxy_command: None,
             },
             None,
         );
@@ -3050,6 +3421,57 @@ mod tests {
     }
 
     #[gpui::test]
+    fn initial_connection_prefills_without_entering_edit_mode(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(AppSettings::default());
+            gpui_component::init(cx);
+        });
+        let params = DbConnectionConfig {
+            database_type: DatabaseType::MySQL,
+            name: "Imported DB".to_string(),
+            host: "db.example.test".to_string(),
+            port: 3306,
+            username: "imported".to_string(),
+            password: String::new(),
+            credential_reference: None,
+            database: None,
+            service_name: None,
+            sid: None,
+            workspace_id: None,
+            proxy: None,
+            extra_params: HashMap::new(),
+            id: String::new(),
+        };
+        let connection = StoredConnection::from_db_connection(params);
+        assert_eq!(None, connection.id);
+
+        let window = cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                cx.new(|cx| {
+                    let mut form = DbConnectionForm::new(DbFormConfig::mysql(), window, cx);
+                    form.load_initial_connection(&connection, window, cx);
+                    form
+                })
+            })
+            .expect("form window should open")
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let form = window.root(&mut cx).expect("form should be mounted");
+
+        assert!(form.read_with(&cx, |form, _| form.editing_connection.is_none()));
+        assert_eq!(
+            Some("db.example.test".to_string()),
+            form.read_with(&cx, |form, cx| form.get_field_value("host", cx))
+        );
+        let (stored, is_update) = form
+            .read_with(&cx, |form, cx| form.build_stored_connection(cx))
+            .expect("prefilled connection should be valid");
+        assert!(!is_update);
+        assert_eq!(None, stored.id);
+    }
+
+    #[gpui::test]
     fn editing_connection_restores_referenced_ssh_selection(cx: &mut TestAppContext) {
         cx.update(gpui_component::init);
         let ssh = stored_ssh_connection(42, "Prod SSH", "10.0.0.5");
@@ -3060,6 +3482,7 @@ mod tests {
             port: 3306,
             username: "app".to_string(),
             password: String::new(),
+            credential_reference: None,
             database: None,
             service_name: None,
             sid: None,
@@ -3189,6 +3612,65 @@ mod tests {
     }
 
     #[test]
+    fn oracle_form_offers_connect_role_select() {
+        let config = DbFormConfig::oracle();
+        let field = config
+            .tab_groups
+            .iter()
+            .flat_map(|group| group.fields.iter())
+            .find(|field| field.name == ORACLE_ROLE_PARAM)
+            .expect("Oracle form should contain the role field");
+
+        assert_eq!(field.field_type, FormFieldType::Select);
+        let values: Vec<&str> = field
+            .options
+            .iter()
+            .map(|(value, _)| value.as_str())
+            .collect();
+        assert_eq!(values, vec!["default", "sysdba", "sysoper"]);
+        assert_eq!(field.default_value, "default");
+    }
+
+    #[test]
+    fn oracle_driver_mode_maps_to_expected_database_type() {
+        assert_eq!(
+            DatabaseType::Oracle,
+            database_type_for_oracle_driver_mode(&DatabaseType::Oracle, OracleDriverMode::Native)
+        );
+        assert_eq!(
+            DatabaseType::external(ORACLE_GO_DRIVER_ID),
+            database_type_for_oracle_driver_mode(&DatabaseType::Oracle, OracleDriverMode::Go)
+        );
+        assert_eq!(
+            DatabaseType::MySQL,
+            database_type_for_oracle_driver_mode(&DatabaseType::MySQL, OracleDriverMode::Go)
+        );
+        assert_eq!(
+            DatabaseType::Oracle,
+            database_type_for_oracle_driver_mode(
+                &DatabaseType::external(ORACLE_GO_DRIVER_ID),
+                OracleDriverMode::Native
+            )
+        );
+    }
+
+    #[test]
+    fn oracle_driver_mode_restores_from_database_type() {
+        assert_eq!(
+            OracleDriverMode::Native,
+            oracle_driver_mode_for_database_type(&DatabaseType::Oracle)
+        );
+        assert_eq!(
+            OracleDriverMode::Go,
+            oracle_driver_mode_for_database_type(&DatabaseType::external(ORACLE_GO_DRIVER_ID))
+        );
+        assert_eq!(
+            OracleDriverMode::Native,
+            oracle_driver_mode_for_database_type(&DatabaseType::MySQL)
+        );
+    }
+
+    #[test]
     fn external_driver_host_ssh_fields_use_custom_ssh_tab() {
         let ssh_tab = DbFormConfig::mysql()
             .tab_groups
@@ -3297,6 +3779,11 @@ mod tests {
     }
 
     #[test]
+    fn pageant_auth_type_is_preserved() {
+        assert_eq!("pageant", normalized_ssh_auth_type(" Pageant "));
+    }
+
+    #[test]
     fn custom_ssl_enabled_matches_database_semantics() {
         assert!(is_custom_ssl_enabled(
             HostSslTabKind::MySql,
@@ -3374,6 +3861,22 @@ mod tests {
                 "jump.example.com",
                 "root",
                 "agent",
+                "",
+                "",
+                ""
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn ssh_pageant_auth_does_not_require_password() {
+        assert_eq!(
+            missing_ssh_tunnel_required_field(
+                true,
+                "jump.example.com",
+                "root",
+                "pageant",
                 "",
                 "",
                 ""

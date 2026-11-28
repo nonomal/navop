@@ -3,8 +3,12 @@ use std::time::Instant;
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 
+use super::csv::render_delimited_query_result;
 use super::import_execution::{ImportStatement, execute_import_statements};
-use super::{CsvFormatHandler, format_import_table_reference};
+use super::{
+    CsvFormatHandler, format_import_table_reference, format_import_text_value, load_import_columns,
+    sync_typed_batch_from_legacy,
+};
 use crate::DatabasePlugin;
 use crate::connection::DbConnection;
 use crate::executor::SqlResult;
@@ -16,32 +20,6 @@ use crate::import_export::{
 pub struct TxtFormatHandler;
 
 impl TxtFormatHandler {
-    fn escape_txt_field(
-        field: &str,
-        delimiter: char,
-        qualifier: Option<char>,
-        null_string: &str,
-    ) -> Result<String> {
-        let needs_quote = field.is_empty()
-            || field == null_string
-            || field.contains(delimiter)
-            || field.contains('\n')
-            || field.contains('\r')
-            || qualifier.map(|q| field.contains(q)).unwrap_or(false);
-
-        if needs_quote {
-            let q = qualifier.ok_or_else(|| {
-                anyhow!(
-                    "TXT text qualifier is required to safely export empty, NULL-marker, delimited, or multiline text"
-                )
-            })?;
-            let escaped = field.replace(q, &format!("{}{}", q, q));
-            Ok(format!("{}{}{}", q, escaped, q))
-        } else {
-            Ok(field.to_string())
-        }
-    }
-
     fn import_config(config: &ImportConfig) -> CsvImportConfig {
         config
             .csv_config
@@ -112,6 +90,7 @@ impl FormatHandler for TxtFormatHandler {
         if columns.iter().any(|column| column.trim().is_empty()) {
             return Err(anyhow!("TXT header contains empty column names"));
         }
+        let table_columns = load_import_columns(plugin, connection, config, table).await?;
 
         let mut statements = Vec::new();
         if config.truncate_before_import {
@@ -139,11 +118,16 @@ impl FormatHandler for TxtFormatHandler {
             }
             insert_sql.push_str(") VALUES (");
 
-            for (i, val) in values.iter().enumerate() {
+            for (i, (column, val)) in columns.iter().zip(values).enumerate() {
                 if i > 0 {
                     insert_sql.push_str(", ");
                 }
-                CsvFormatHandler::append_sql_value(&mut insert_sql, val);
+                insert_sql.push_str(&format_import_text_value(
+                    plugin,
+                    val,
+                    column,
+                    &table_columns,
+                ));
             }
             insert_sql.push(')');
             statements.push(ImportStatement::row(
@@ -229,7 +213,8 @@ impl FormatHandler for TxtFormatHandler {
                 table: table.clone(),
             });
 
-            let table_ref = plugin.format_table_reference(&config.database, None, table);
+            let table_ref =
+                plugin.format_table_reference(&config.database, config.schema.as_deref(), table);
             let columns_str = if let Some(cols) = &config.columns {
                 cols.iter()
                     .map(|c| plugin.quote_identifier(c))
@@ -239,57 +224,60 @@ impl FormatHandler for TxtFormatHandler {
                 "*".to_string()
             };
 
-            let mut select_sql = format!("SELECT {} FROM {}", columns_str, table_ref);
+            let mut base_sql = format!("SELECT {} FROM {}", columns_str, table_ref);
             if let Some(where_clause) = &config.where_clause {
-                select_sql.push_str(" WHERE ");
-                select_sql.push_str(where_clause);
+                base_sql.push_str(" WHERE ");
+                base_sql.push_str(where_clause);
             }
-            if let Some(limit) = config.limit {
-                let pagination = plugin.format_pagination(limit, 0, "");
-                select_sql.push_str(&pagination);
-            }
+            let paginated_query = match config.limit {
+                Some(limit) => Some(
+                    plugin
+                        .paginated_query_for_connection(
+                            connection,
+                            &config.database,
+                            &base_sql,
+                            limit,
+                            0,
+                            "",
+                        )
+                        .await?,
+                ),
+                None => None,
+            };
+            let select_sql = paginated_query
+                .as_ref()
+                .map(|query| query.sql.as_str())
+                .unwrap_or(base_sql.as_str());
 
             let result = connection
-                .query(&select_sql)
+                .query(select_sql)
                 .await
                 .map_err(|e| anyhow!("Query failed: {}", e))?;
 
-            if let SqlResult::Query(query_result) = result {
-                let mut table_output = String::new();
-
-                if include_header {
-                    for (i, col) in query_result.columns.iter().enumerate() {
-                        if i > 0 {
-                            table_output.push(delimiter);
-                        }
-                        table_output.push_str(&Self::escape_txt_field(
-                            col,
-                            delimiter,
-                            qualifier,
-                            &null_string,
-                        )?);
-                    }
-                    table_output.push_str(&record_terminator);
+            if let SqlResult::Query(mut query_result) = result {
+                if let Some(paginated_query) = &paginated_query {
+                    paginated_query.strip_hidden_result_columns(&mut query_result)?;
                 }
-
+                crate::query_result_normalization::normalize_table_query_result(
+                    plugin,
+                    connection,
+                    &config.database,
+                    config.schema.as_deref(),
+                    table,
+                    &mut query_result,
+                )
+                .await?;
+                sync_typed_batch_from_legacy(&mut query_result)?;
                 let rows_count = query_result.rows.len() as u64;
-                for row in &query_result.rows {
-                    for (i, val) in row.iter().enumerate() {
-                        if i > 0 {
-                            table_output.push(delimiter);
-                        }
-                        match val {
-                            Some(v) => table_output.push_str(&Self::escape_txt_field(
-                                v,
-                                delimiter,
-                                qualifier,
-                                &null_string,
-                            )?),
-                            None => table_output.push_str(&null_string),
-                        }
-                    }
-                    table_output.push_str(&record_terminator);
-                }
+                let table_output = render_delimited_query_result(
+                    "TXT",
+                    &query_result,
+                    delimiter,
+                    qualifier,
+                    include_header,
+                    &record_terminator,
+                    &null_string,
+                )?;
 
                 total_rows += rows_count;
                 send_progress(ExportProgressEvent::DataExported {
@@ -325,22 +313,73 @@ impl FormatHandler for TxtFormatHandler {
 
 #[cfg(test)]
 mod tests {
-    use super::TxtFormatHandler;
+    use super::render_delimited_query_result;
+    use crate::executor::{BinaryCell, QueryColumnMeta, QueryResult};
+    use crate::import_export::formats::csv::escape_delimited_field;
 
     #[test]
-    fn escape_txt_quotes_empty_and_literal_null_marker() {
+    fn escape_delimited_txt_quotes_empty_and_literal_null_marker() {
         assert_eq!(
-            TxtFormatHandler::escape_txt_field("", '\t', Some('"'), "\\N").unwrap(),
+            escape_delimited_field("TXT", "", '\t', Some('"'), "\\N").unwrap(),
             "\"\""
         );
         assert_eq!(
-            TxtFormatHandler::escape_txt_field("\\N", '\t', Some('"'), "\\N").unwrap(),
+            escape_delimited_field("TXT", "\\N", '\t', Some('"'), "\\N").unwrap(),
             "\"\\N\""
         );
         assert_eq!(
-            TxtFormatHandler::escape_txt_field("NULL", '\t', Some('"'), "\\N").unwrap(),
+            escape_delimited_field("TXT", "NULL", '\t', Some('"'), "\\N").unwrap(),
             "NULL"
         );
-        assert!(TxtFormatHandler::escape_txt_field("", '\t', None, "\\N").is_err());
+        assert!(escape_delimited_field("TXT", "", '\t', None, "\\N").is_err());
+    }
+
+    #[test]
+    fn txt_render_preserves_null_and_empty_text() {
+        let result = QueryResult {
+            sql: String::new(),
+            columns: vec!["nullable".to_string(), "empty".to_string()],
+            column_meta: vec![
+                QueryColumnMeta::new("nullable", "TEXT"),
+                QueryColumnMeta::new("empty", "TEXT"),
+            ],
+            rows: vec![vec![None, Some(String::new())]],
+            binary_cells: vec![],
+            elapsed_ms: 0,
+            ..Default::default()
+        };
+
+        let output =
+            render_delimited_query_result("TXT", &result, '\t', Some('"'), true, "\n", "\\N")
+                .expect("text-only TXT should render");
+
+        assert_eq!(output, "nullable\tempty\n\\N\t\"\"\n");
+    }
+
+    #[test]
+    fn txt_render_rejects_binary_sidecar_even_with_display_text() {
+        let result = QueryResult {
+            sql: String::new(),
+            columns: vec!["payload".to_string()],
+            column_meta: vec![QueryColumnMeta::new("payload", "BLOB")],
+            rows: vec![vec![Some("true".to_string())]],
+            binary_cells: vec![BinaryCell {
+                row_index: 0,
+                column_index: 0,
+                bytes: b"true".to_vec(),
+            }],
+            elapsed_ms: 0,
+            ..Default::default()
+        };
+
+        let error =
+            render_delimited_query_result("TXT", &result, '\t', Some('"'), true, "\n", "\\N")
+                .expect_err("TXT has no binary wire encoding");
+
+        assert!(
+            error
+                .to_string()
+                .contains("TXT export does not support binary cell at row 1, column 1")
+        );
     }
 }

@@ -1,5 +1,5 @@
 use crate::database_table_columns::{
-    render_table_column_resize_handle, resize_table_column, table_columns_width,
+    render_table_column_resize_handles, resize_table_column, table_columns_width,
     ui_columns_from_object_columns,
 };
 use crate::database_users_list::users_list;
@@ -14,9 +14,10 @@ use gpui::{
     Window, div, prelude::FluentBuilder, px,
 };
 use gpui_component::{
-    ActiveTheme, Icon, IconName, Sizable, Size, WindowExt, dialog::DialogButtonProps,
+    ActiveTheme, Icon, Sizable, Size, WindowExt, dialog::DialogButtonProps,
     notification::Notification, scroll::ScrollableElement as _, table::Column, v_flex,
 };
+use one_assets::IconName;
 use one_core::{
     storage::DbConnectionConfig,
     tab_container::{TabContent, TabContentEvent},
@@ -171,8 +172,11 @@ impl DatabaseUsersTab {
                 .overlay(false)
                 .width(px(700.0))
                 .child(editor.clone())
+                .confirm()
                 .button_props(
-                    DialogButtonProps::default().ok_text(t!("DatabaseUsers.execute").to_string()),
+                    DialogButtonProps::default()
+                        .ok_text(t!("DatabaseUsers.execute").to_string())
+                        .show_cancel(true),
                 )
                 .on_ok(move |_, _window, cx| {
                     let sql = editor_ok.read(cx).get_sql(cx);
@@ -188,7 +192,6 @@ impl DatabaseUsersTab {
                     execute_user_operation(sql, config.clone(), tab.clone(), editor_ok.clone(), cx);
                     false
                 })
-                .footer(|ok, cancel, window, cx| vec![cancel(window, cx), ok(window, cx)])
         });
     }
 
@@ -213,23 +216,28 @@ impl DatabaseUsersTab {
                             .text_ellipsis()
                             .whitespace_nowrap()
                             .child(column.name.clone())
-                            .child(render_table_column_resize_handle(
-                                "database-user-column-resize",
-                                "database-user-column-resize",
-                                col_ix,
-                                column,
-                                cx,
-                                |this: &Self, col_ix| {
-                                    this.columns.get(col_ix).map(|column| column.width)
-                                },
-                                |this: &mut Self, col_ix, width| {
-                                    resize_table_column(&mut this.columns, col_ix, width);
-                                },
-                            )),
+                            .children(self.render_column_resize_handles(col_ix, cx)),
                     )
                 },
             )
             .into_any_element()
+    }
+
+    fn render_column_resize_handles(
+        &self,
+        col_ix: usize,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        render_table_column_resize_handles(
+            "database-user-column-resize",
+            &self.columns,
+            col_ix,
+            cx,
+            |this: &Self, col_ix| this.columns.get(col_ix).map(|column| column.width),
+            |this: &mut Self, col_ix, width| {
+                resize_table_column(&mut this.columns, col_ix, width);
+            },
+        )
     }
 
     pub(super) fn render_row(&self, row_ix: usize, cx: &App) -> AnyElement {

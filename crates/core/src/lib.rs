@@ -2,22 +2,29 @@ use gpui::App;
 
 rust_i18n::i18n!("locales", fallback = "zh-CN");
 
-pub mod agent;
 pub mod app_dirs;
 pub mod app_paths;
+pub mod background_task_panel;
+pub mod background_tasks;
 pub mod cloud_sync;
 pub mod command_registry;
 pub mod config;
 pub mod connection_notifier;
 pub mod contributions;
 pub mod crypto;
+pub mod dock;
+pub mod extension_marketplace;
 pub mod gpui_tokio;
 pub mod key_storage;
 pub mod keybindings;
 pub mod layout;
 pub mod license;
 pub mod llm;
+pub mod master_key_meta;
+pub mod notification_throttle;
+pub mod popup_lifecycle;
 pub mod popup_window;
+pub mod session_lock;
 pub mod sidebar_contribution;
 pub mod storage;
 pub mod tab_actions;
@@ -49,18 +56,15 @@ mod tab_container_layout_contract_tests;
 #[cfg(test)]
 mod tab_content_contract_tests;
 
-pub use crate::agent::{
-    Agent, AgentContext, AgentDescriptor, AgentDispatcher, AgentEvent, AgentRegistry, AgentResult,
-    SessionAffinity,
-};
-pub fn init(cx: &mut App) {
+pub fn init(cx: &mut App) -> anyhow::Result<()> {
+    background_tasks::init(cx);
     gpui_tokio::init(cx);
     themes::init(cx);
-    storage::init(cx);
+    storage::init(cx)?;
     llm::init(cx);
-    agent::init(cx);
     connection_notifier::init(cx);
     window_close::init(cx);
     popup_window::init(cx);
     tab_container::init(cx);
+    Ok(())
 }

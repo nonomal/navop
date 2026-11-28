@@ -16,6 +16,14 @@ mod entry;
 const DRIVER_MANIFEST_FILE: &str = "driver.json";
 static IPC_DRIVER_LOG_KEYS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static IPC_HOST_VERSION: OnceLock<RwLock<Option<Version>>> = OnceLock::new();
+/// 应用级单一驱动注册表实例。首次 `load_default` 建立，扩展管理面在
+/// 数据库驱动安装/卸载/重载后通过 [`IpcDriverRegistry::refresh_global_registry`]
+/// 失效重建，避免每调用点重复扫描 `extensions/database_drivers/`。
+static GLOBAL_DRIVER_REGISTRY: OnceLock<RwLock<Option<IpcDriverRegistry>>> = OnceLock::new();
+
+fn global_registry_slot() -> &'static RwLock<Option<IpcDriverRegistry>> {
+    GLOBAL_DRIVER_REGISTRY.get_or_init(|| RwLock::new(None))
+}
 
 fn default_driver_api() -> String {
     "database".to_string()
@@ -380,7 +388,7 @@ impl IpcDriverManifest {
                 self.id, required, error
             ))
         })?;
-        if !requirement.matches(host_version) {
+        if !host_version_satisfies(&requirement, host_version) {
             return Err(DbError::connection(format!(
                 "数据库驱动 '{}' 要求 Navop {}, 当前 Navop 版本 {}, 请升级 Navop 或安装兼容版本",
                 self.name, required, host_version
@@ -388,6 +396,32 @@ impl IpcDriverManifest {
         }
         Ok(())
     }
+}
+
+/// 宿主版本是否满足驱动声明的版本范围。
+///
+/// SemVer 规定带预发布标识的版本不满足不含预发布标识的范围（
+/// `0.23.0-beta.5` 不被 `>=0.10.0` 匹配），但测试通道同样需要加载已发布的
+/// 驱动：宿主是预发布版本时退回到 release 三元组再比较一次。
+///
+/// 范围自身带预发布标识时不做回退，保持 SemVer 的严格语义，避免把
+/// `>=0.23.0-beta.6` 这类范围放宽成 `>=0.23.0`。
+fn host_version_satisfies(requirement: &VersionReq, host_version: &Version) -> bool {
+    if requirement.matches(host_version) {
+        return true;
+    }
+    if host_version.pre.is_empty() || requirement_has_prerelease(requirement) {
+        return false;
+    }
+    let release_only = Version::new(host_version.major, host_version.minor, host_version.patch);
+    requirement.matches(&release_only)
+}
+
+fn requirement_has_prerelease(requirement: &VersionReq) -> bool {
+    requirement
+        .comparators
+        .iter()
+        .any(|comparator| !comparator.pre.is_empty())
 }
 
 pub fn set_host_version(version: &str) -> Result<(), semver::Error> {
@@ -454,7 +488,31 @@ pub struct IpcDriverSkippedEntry {
 
 impl IpcDriverRegistry {
     pub fn load_default() -> Self {
-        Self::load_from_dirs(&discovery::default_driver_dirs()).unwrap_or_else(|_| Self::empty())
+        if let Some(cached) = global_registry_slot()
+            .read()
+            .ok()
+            .and_then(|slot| slot.clone())
+        {
+            return cached;
+        }
+        let built = Self::load_from_dirs(&discovery::default_driver_dirs())
+            .unwrap_or_else(|_| Self::empty());
+        if let Ok(mut slot) = global_registry_slot().write() {
+            if slot.is_none() {
+                *slot = Some(built.clone());
+            }
+        }
+        built
+    }
+
+    /// 失效并重建全局驱动注册表。扩展管理面在数据库驱动安装/卸载/重载后调用，
+    /// 使后续 `load_default` 读到最新驱动而不依赖进程重启。
+    pub fn refresh_global_registry() {
+        let rebuilt = Self::load_from_dirs(&discovery::default_driver_dirs())
+            .unwrap_or_else(|_| Self::empty());
+        if let Ok(mut slot) = global_registry_slot().write() {
+            *slot = Some(rebuilt);
+        }
     }
 
     pub fn from_drivers(mut drivers: Vec<IpcDriverManifest>) -> Self {

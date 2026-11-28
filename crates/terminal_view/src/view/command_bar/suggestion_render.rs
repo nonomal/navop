@@ -4,9 +4,8 @@ use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px,
 };
-use gpui_component::{
-    ActiveTheme, Icon, IconName, Sizable, h_flex, scroll::ScrollableElement, v_flex,
-};
+use gpui_component::{ActiveTheme, Icon, Sizable, h_flex, scroll::ScrollableElement, v_flex};
+use one_assets::IconName;
 use rust_i18n::t;
 
 const COMMAND_POPOVER_WIDTH: f32 = 720.0;
@@ -38,7 +37,7 @@ impl TerminalCommandBar {
             .bg(self.colors.background)
             .text_color(self.colors.foreground)
             .shadow_lg()
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(
                 content
                     .max_h(px(COMMAND_POPOVER_MAX_HEIGHT))

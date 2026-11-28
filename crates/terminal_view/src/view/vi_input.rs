@@ -56,7 +56,7 @@ impl TerminalView {
             }
             PendingTerminalAction::ViYank => {
                 if term.mode().contains(TermMode::VI) {
-                    let text = term.selection_to_string();
+                    let text = selection_text_from_term(&term);
                     term.selection = None;
                     TerminalActionOutcome::Yank(text)
                 } else {
@@ -119,6 +119,13 @@ impl TerminalView {
                     TerminalActionOutcome::Notify
                 } else if accepts_live_input {
                     TerminalActionOutcome::SendEscape
+                } else {
+                    TerminalActionOutcome::Noop
+                }
+            }
+            PendingTerminalAction::ClearSelectionAfterCopy => {
+                if term.selection.take().is_some() {
+                    TerminalActionOutcome::Notify
                 } else {
                     TerminalActionOutcome::Noop
                 }

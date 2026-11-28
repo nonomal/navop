@@ -1,6 +1,6 @@
 use std::fs;
 
-use super::{ManifestError, RemoteFileEditorLaunchMode, load_from_dir};
+use super::{ManifestError, RemoteFileEditorLaunchMode, ShellHostModule, load_from_dir};
 
 fn write_manifest(dir: &std::path::Path, body: &str) {
     fs::write(dir.join("extension.json"), body).unwrap();
@@ -114,6 +114,8 @@ fn manifest_parses_connection_importers() {
         Some("选择 Navicat 导出的 connection.ncx 文件"),
         importer.manual_file_pick.prompt.as_deref()
     );
+    assert!(!importer.manual_file_pick.supports_directories);
+    assert!(importer.manual_file_pick.directory_prompt.is_none());
     assert_eq!(1, importer.candidate_files.len());
     assert_eq!("navicat-macos-cc-conn", importer.candidate_files[0].id);
     assert_eq!("macos", importer.candidate_files[0].platform);
@@ -123,6 +125,11 @@ fn manifest_parses_connection_importers() {
     );
 }
 
+/// 静态树子项:`kind: "static"` + `items`,展开即得、零请求。
+///
+/// 同一个 `children` 结构体承载两套字段,靠 `kind` 判形。这里把两件事钉在一起:
+/// 静态形态能解析出来,且静态项各自持有自己的 `open`(集合级 `open` 只属于
+/// 远程形态)。写错形态由注册期拒绝,不在解析期静默兜底。
 #[test]
 fn manifest_loads_remote_file_editor_contributions() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -308,4 +315,520 @@ fn manifest_parses_document_exporters() {
     assert_eq!("documents", exporter.id);
     assert_eq!("export-document", exporter.function);
     assert_eq!(vec!["html", "pdf", "docx"], exporter.formats);
+}
+
+#[test]
+fn manifest_parses_typed_shell_app() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    write_shell_entry(tmp.path(), "ui/explorer.js");
+    write_shell_manifest(
+        tmp.path(),
+        serde_json::json!({
+            "title": "Resources",
+            "entry": "ui/explorer.js",
+            "backends": { "main": "provider" },
+            "modules": ["resource"]
+        }),
+    );
+
+    let manifest = load_from_dir(tmp.path()).unwrap();
+    let app = manifest.contributes.shell_app.expect("shellApp");
+
+    assert_eq!(app.title.as_deref(), Some("Resources"));
+    assert_eq!("ui/explorer.js", app.entry);
+    assert_eq!(
+        Some("provider"),
+        app.backends.get("main").map(String::as_str)
+    );
+}
+
+#[test]
+fn manifest_rejects_shell_app_entry_escape() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    write_shell_manifest(
+        tmp.path(),
+        serde_json::json!({
+            "title": "Resources",
+            "entry": "../escape.js",
+            "backends": { "main": "provider" },
+            "modules": ["resource"]
+        }),
+    );
+
+    match load_from_dir(tmp.path()).unwrap_err() {
+        ManifestError::InvalidField { field, reason } => {
+            assert_eq!("/contributes/shellApp/entry", field);
+            assert!(reason.contains("escape"), "{reason}");
+        }
+        other => panic!("expected invalid shell entry, got {other:?}"),
+    }
+}
+
+#[test]
+fn shell_app_accepts_the_nsh_engine_gate() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    write_manifest(
+        tmp.path(),
+        r#"{
+            "schema_version": 1,
+            "id": "com.example.nsh",
+            "name": "Nsh",
+            "version": "0.1.0",
+            "engines": { "onetcli": ">=0.1.0", "nsh": "0.3.0" },
+            "api": { "shell": "1.0" },
+            "permissions": ["shell:exec", "spawn:./bin/provider"],
+            "runtime": {
+                "ipc": [{ "id": "provider", "entry": { "command": "./bin/provider" } }]
+            },
+            "contributes": {
+                "shellApp": {
+                    "title": "Overview",
+                    "entry": "ui/overview.js",
+                    "backends": { "main": "provider" },
+                    "modules": ["resource"]
+                }
+            }
+        }"#,
+    );
+    std::fs::create_dir_all(tmp.path().join("ui")).unwrap();
+    std::fs::write(tmp.path().join("ui/overview.js"), "export default {}").unwrap();
+
+    let manifest =
+        load_from_dir(tmp.path()).expect("声明 engines.nsh 的 shellApp 应能通过清单校验");
+    assert_eq!(manifest.engines.nsh, "0.3.0");
+}
+
+#[test]
+fn shell_app_requires_an_engine_gate() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    write_manifest(
+        tmp.path(),
+        r#"{
+            "schema_version": 1,
+            "id": "com.example.noengine",
+            "name": "No engine",
+            "version": "0.1.0",
+            "engines": { "onetcli": ">=0.1.0" },
+            "permissions": ["shell:exec", "spawn:./bin/provider"],
+            "runtime": {
+                "ipc": [{ "id": "provider", "entry": { "command": "./bin/provider" } }]
+            },
+            "contributes": {
+                "shellApp": {
+                    "title": "Overview",
+                    "entry": "ui/overview.js",
+                    "backends": { "main": "provider" },
+                    "modules": ["resource"]
+                }
+            }
+        }"#,
+    );
+    std::fs::create_dir_all(tmp.path().join("ui")).unwrap();
+    std::fs::write(tmp.path().join("ui/overview.js"), "export default {}").unwrap();
+
+    match load_from_dir(tmp.path()).unwrap_err() {
+        ManifestError::InvalidField { field, reason } => {
+            assert_eq!("/engines/nsh", field);
+            assert!(reason.contains("engines.nsh"), "{reason}");
+        }
+        other => panic!("expected engine gate error, got {other:?}"),
+    }
+}
+
+#[test]
+fn manifest_rejects_missing_shell_app_entry() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    write_shell_manifest(
+        tmp.path(),
+        serde_json::json!({
+            "title": "Resources",
+            "entry": "ui/missing.js",
+            "backends": { "main": "provider" },
+            "modules": ["resource"]
+        }),
+    );
+
+    let error = load_from_dir(tmp.path()).unwrap_err();
+
+    assert!(error.to_string().contains("does not exist"), "{error}");
+}
+
+#[test]
+fn manifest_rejects_unknown_shell_app_field() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    write_shell_entry(tmp.path(), "ui/explorer.js");
+    write_shell_manifest(
+        tmp.path(),
+        serde_json::json!({
+            "title": "Resources",
+            "entry": "ui/explorer.js",
+            "backends": { "main": "provider" },
+            "modules": ["resource"],
+            "unexpected": true
+        }),
+    );
+
+    match load_from_dir(tmp.path()).unwrap_err() {
+        ManifestError::Parse { message, .. } => {
+            assert!(message.contains("unknown field"), "{message}")
+        }
+        other => panic!("expected shell app parse failure, got {other:?}"),
+    }
+}
+
+#[test]
+fn manifest_rejects_removed_legacy_host_modules() {
+    // `ui` 在 ABI v2 早期被删过一轮；现在它作为 navop.ui 能力面重新
+    // 合法。此测试保留给真正被删除且不会再回来的模块拼写。
+    let tmp = tempfile::TempDir::new().unwrap();
+    write_shell_entry(tmp.path(), "ui/explorer.js");
+    write_shell_manifest(
+        tmp.path(),
+        serde_json::json!({
+            "title": "Resources",
+            "entry": "ui/explorer.js",
+            "modules": ["not-a-module"]
+        }),
+    );
+
+    let error = load_from_dir(tmp.path()).unwrap_err();
+    assert!(
+        error.to_string().contains("unknown variant `not-a-module`"),
+        "{error}"
+    );
+}
+
+#[test]
+fn manifest_accepts_registered_shell_lifecycle_modules() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    write_shell_entry(tmp.path(), "ui/explorer.js");
+    write_shell_manifest(
+        tmp.path(),
+        serde_json::json!({
+            "title": "Resources",
+            "entry": "ui/explorer.js",
+            "backends": { "main": "provider" },
+            "modules": ["job", "event", "blob", "runtime", "log"]
+        }),
+    );
+
+    let manifest = load_from_dir(tmp.path()).expect("registered shell modules");
+    assert_eq!(
+        5,
+        manifest
+            .contributes
+            .shell_app
+            .expect("shellApp")
+            .modules
+            .len()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn manifest_rejects_shell_entry_symlink_escape() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let outside = tempfile::TempDir::new().unwrap();
+    std::fs::write(outside.path().join("outside.js"), "export default {}").unwrap();
+    std::fs::create_dir_all(tmp.path().join("ui")).unwrap();
+    symlink(
+        outside.path().join("outside.js"),
+        tmp.path().join("ui/explorer.js"),
+    )
+    .unwrap();
+    write_shell_manifest(
+        tmp.path(),
+        serde_json::json!({
+            "title": "Resources",
+            "entry": "ui/explorer.js",
+            "backends": { "main": "provider" },
+            "modules": ["resource"]
+        }),
+    );
+
+    let error = load_from_dir(tmp.path()).unwrap_err();
+
+    assert!(error.to_string().contains("符号链接"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn manifest_rejects_auto_restart_without_restart_budget() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    write_ipc_manifest(
+        tmp.path(),
+        serde_json::json!({
+            "id": "main",
+            "entry": { "command": "bin/provider" },
+            "auto_restart": true,
+            "max_restart_attempts": 0
+        }),
+    );
+
+    match load_from_dir(tmp.path()).unwrap_err() {
+        ManifestError::InvalidField { field, reason } => {
+            assert_eq!("/runtime/ipc/main/max_restart_attempts", field);
+            assert!(reason.contains("1"), "{reason}");
+        }
+        other => panic!("expected invalid restart policy, got {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn manifest_rejects_unsupported_ipc_transport() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    write_ipc_manifest(
+        tmp.path(),
+        serde_json::json!({
+            "id": "main",
+            "entry": { "command": "bin/provider" },
+            "transport": { "kind": "stdio" }
+        }),
+    );
+
+    match load_from_dir(tmp.path()).unwrap_err() {
+        ManifestError::InvalidField { field, reason } => {
+            assert_eq!("/runtime/ipc/main/transport/kind", field);
+            assert!(reason.contains("local_socket"), "{reason}");
+        }
+        other => panic!("expected invalid IPC transport, got {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn manifest_rejects_ipc_working_directory_escape() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    write_ipc_manifest(
+        tmp.path(),
+        serde_json::json!({
+            "id": "main",
+            "entry": {
+                "command": "bin/provider",
+                "working_dir": "../outside"
+            }
+        }),
+    );
+
+    match load_from_dir(tmp.path()).unwrap_err() {
+        ManifestError::InvalidField { field, reason } => {
+            assert_eq!("/runtime/ipc/main/entry/working_dir", field);
+            assert!(reason.contains("逃逸"), "{reason}");
+        }
+        other => panic!("expected invalid IPC working directory, got {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn manifest_rejects_absolute_ipc_working_directory() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    write_ipc_manifest(
+        tmp.path(),
+        serde_json::json!({
+            "id": "main",
+            "entry": {
+                "command": "bin/provider",
+                "working_dir": "/tmp/runtime"
+            }
+        }),
+    );
+
+    match load_from_dir(tmp.path()).unwrap_err() {
+        ManifestError::InvalidField { field, reason } => {
+            assert_eq!("/runtime/ipc/main/entry/working_dir", field);
+            assert!(reason.contains("绝对路径"), "{reason}");
+        }
+        other => panic!("expected invalid IPC working directory, got {other:?}"),
+    }
+}
+
+#[test]
+fn manifest_requires_spawn_permission_for_resolved_ipc_command() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let manifest = serde_json::json!({
+        "schema_version": 1,
+        "id": "com.example.resources",
+        "name": "Resources",
+        "version": "0.1.0",
+        "engines": { "onetcli": ">=0.1.0" },
+        "permissions": ["spawn:./bin/provider"],
+        "runtime": {
+            "ipc": [{
+                "id": "main",
+                "entry": {
+                    "command": "./bin/provider",
+                    "working_dir": "runtime"
+                }
+            }]
+        }
+    });
+    write_manifest(
+        tmp.path(),
+        &serde_json::to_string_pretty(&manifest).unwrap(),
+    );
+
+    match load_from_dir(tmp.path()).unwrap_err() {
+        ManifestError::InvalidField { field, reason } => {
+            assert_eq!("/runtime/ipc/main/entry/command", field);
+            assert!(reason.contains("spawn:./runtime/bin/provider"), "{reason}");
+        }
+        other => panic!("expected missing spawn permission, got {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn manifest_rejects_ipc_command_that_relies_on_path_lookup() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    write_ipc_manifest(
+        tmp.path(),
+        serde_json::json!({
+            "id": "main",
+            "entry": { "command": "provider" }
+        }),
+    );
+
+    match load_from_dir(tmp.path()).unwrap_err() {
+        ManifestError::InvalidField { field, reason } => {
+            assert_eq!("/runtime/ipc/main/entry/command", field);
+            assert!(reason.contains("PATH"), "{reason}");
+        }
+        other => panic!("expected PATH lookup rejection, got {other:?}"),
+    }
+}
+
+fn write_shell_manifest(dir: &std::path::Path, view: serde_json::Value) {
+    let manifest = serde_json::json!({
+        "schema_version": 1,
+        "id": "com.example.resources",
+        "name": "Resources",
+        "version": "0.1.0",
+        "engines": { "onetcli": ">=0.1.0", "nsh": "0.3.0" },
+        "api": { "shell": "1.0" },
+        "permissions": ["shell:exec", "spawn:./bin/provider"],
+        "runtime": {
+            "ipc": [{
+                "id": "provider",
+                "entry": { "command": "./bin/provider" }
+            }]
+        },
+        "contributes": { "shellApp": view }
+    });
+    write_manifest(dir, &serde_json::to_string_pretty(&manifest).unwrap());
+}
+
+fn write_shell_entry(dir: &std::path::Path, entry: &str) {
+    let path = dir.join(entry);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, "export default class View {}").unwrap();
+}
+
+#[cfg(unix)]
+fn write_ipc_manifest(dir: &std::path::Path, runtime: serde_json::Value) {
+    let manifest = serde_json::json!({
+        "schema_version": 1,
+        "id": "com.example.resources",
+        "name": "Resources",
+        "version": "0.1.0",
+        "engines": { "onetcli": ">=0.1.0" },
+        "permissions": ["spawn:./bin/provider"],
+        "runtime": { "ipc": [runtime] }
+    });
+    write_manifest(dir, &serde_json::to_string_pretty(&manifest).unwrap());
+}
+
+#[test]
+fn reference_resource_plugin_manifests_are_parser_valid() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let examples = [
+        ("nacos", "com.navop.nacos"),
+        ("elasticsearch", "com.navop.elasticsearch"),
+        ("rocketmq", "com.navop.rocketmq"),
+        ("kafka", "com.navop.kafka"),
+        ("docker", "com.navop.docker"),
+        ("kubernetes", "com.navop.kubernetes"),
+        ("api-test", "com.navop.api-test"),
+    ];
+
+    for (name, expected_id) in examples {
+        let directory = repo_root
+            .join("docs/extension-resource-plugins/examples")
+            .join(name);
+        let manifest = load_from_dir(&directory)
+            .unwrap_or_else(|error| panic!("{}: {error}", directory.display()));
+
+        assert_eq!(expected_id, manifest.id);
+        assert_eq!(1, manifest.runtime.ipc.len());
+        assert_eq!("main", manifest.runtime.ipc[0].id);
+        assert!(!manifest.contributes.connections.is_empty());
+    }
+}
+
+#[test]
+fn manifest_accepts_shell_app_category_and_keywords() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    write_shell_manifest(
+        tmp.path(),
+        serde_json::json!({
+            "title": "Hosts Editor",
+            "entry": "ui/tool.js",
+            "category": "system",
+            "keywords": ["hosts", "dns"],
+            "modules": ["log"]
+        }),
+    );
+    write_shell_entry(tmp.path(), "ui/tool.js");
+    let manifest = load_from_dir(tmp.path()).unwrap();
+    let app = manifest.contributes.shell_app.expect("shellApp");
+    assert_eq!(app.category.as_deref(), Some("system"));
+    assert_eq!(
+        app.keywords.as_deref(),
+        Some(
+            ["hosts", "dns"]
+                .iter()
+                .map(|keyword| keyword.to_string())
+                .collect::<Vec<_>>()
+                .as_slice()
+        )
+    );
+}
+
+#[test]
+fn manifest_accepts_shell_app_backends_and_backend_modules() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    write_shell_manifest(
+        tmp.path(),
+        serde_json::json!({
+            "title": "Docker Cleaner",
+            "entry": "ui/tool.js",
+            "category": "network",
+            "backends": { "main": "provider" },
+            "modules": ["resource", "job", "log"]
+        }),
+    );
+    write_shell_entry(tmp.path(), "ui/tool.js");
+    let manifest = load_from_dir(tmp.path()).unwrap();
+    let app = manifest.contributes.shell_app.expect("shellApp");
+    assert_eq!(app.backends.len(), 1);
+    assert!(app.modules.contains(&ShellHostModule::Resource));
+}
+
+#[test]
+fn manifest_rejects_invalid_category() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    write_shell_manifest(
+        tmp.path(),
+        serde_json::json!({
+            "title": "Bad Tool",
+            "entry": "ui/tool.js",
+            "category": "Network Tools!"
+        }),
+    );
+    write_shell_entry(tmp.path(), "ui/tool.js");
+    let error = load_from_dir(tmp.path()).unwrap_err();
+    assert!(error.to_string().contains("toolbox category"), "{error}");
 }

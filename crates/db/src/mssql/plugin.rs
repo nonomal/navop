@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
 
 use crate::types::ObjectViewColumn as Column;
@@ -8,6 +8,7 @@ use regex::Regex;
 use rust_i18n::t;
 use tracing::info;
 
+use crate::SqlFormatOptions;
 use crate::connection::{DbConnection, DbError};
 use crate::executor::SqlResult;
 use crate::import_export::{
@@ -16,11 +17,13 @@ use crate::import_export::{
 };
 use crate::manifest_helpers::{
     DatabaseActionDescriptorExt, action, action_with_scope, field, option,
-    schema_preference_fields, ssh_auth_rules, ssh_enabled_rules, ssh_field, ssh_number_field,
-    ssh_password_field, tab, yes_no_options,
+    schema_preference_fields, ssh_auth_options, ssh_auth_rules, ssh_enabled_rules, ssh_field,
+    ssh_number_field, ssh_password_field, tab, yes_no_options,
 };
 use crate::mssql::connection::MssqlDbConnection;
-use crate::plugin::{DatabasePlugin, DatabaseUserOperationRequest, SqlCompletionInfo};
+use crate::plugin::{
+    DatabasePlugin, DatabaseUserOperationRequest, PaginatedQuery, SqlCompletionInfo,
+};
 use crate::plugin_manifest::{
     DatabaseActionId, DatabaseActionManifest, DatabaseActionPlacement, DatabaseActionToolbarScope,
     DatabaseCapabilities, DatabaseFormFieldType, DatabaseFormKind, DatabaseFormManifest,
@@ -28,6 +31,87 @@ use crate::plugin_manifest::{
 };
 use crate::schema_preferences::{SchemaFilterProfile, filter_schemas};
 use crate::types::*;
+
+/// MSSQL 元数据里的布尔值渲染形式不统一：typed 解码后的 `bit` 是 `true`/`false`，
+/// 而 SQL 里 `CASE ... THEN 1 ELSE 0 END` 这类表达式是 `1`/`0`。
+/// 二者都要能识别为真，否则索引唯一性这类标志会被误判为假。
+fn mssql_text_is_true(text: &str) -> bool {
+    text == "1" || text.eq_ignore_ascii_case("true")
+}
+
+/// SQL Server 从兼容级别 110（SQL Server 2012）开始支持 `OFFSET … FETCH NEXT`。
+///
+/// 从旧版本还原的库即使挂在 2012+ 实例上，兼容级别仍可能停在 100；此时任何
+/// OFFSET/FETCH 分页都会报 “'OFFSET' 附近有语法错误”和“FETCH 语句中选项 NEXT
+/// 的用法无效”，表预览因此整页空白（issue #471）。
+const MSSQL_OFFSET_FETCH_MIN_COMPATIBILITY_LEVEL: i64 = 110;
+
+/// 回退分页在结果集里追加的行号列，展示前由 [`PaginatedQuery`] 去掉。
+const MSSQL_PAGINATION_ROW_NUMBER_COLUMN: &str = "__navop_pagination_rownum__";
+
+fn mssql_offset_fetch_supported(compatibility_level: i64) -> bool {
+    compatibility_level >= MSSQL_OFFSET_FETCH_MIN_COMPATIBILITY_LEVEL
+}
+
+fn mssql_compatibility_level_sql(database: &str) -> String {
+    let database = database.trim().replace('\'', "''");
+    if database.is_empty() {
+        "SELECT compatibility_level FROM sys.databases WHERE database_id = DB_ID()".to_string()
+    } else {
+        format!("SELECT compatibility_level FROM sys.databases WHERE name = N'{database}'")
+    }
+}
+
+/// 探测连接的目标数据库能否使用 OFFSET/FETCH。
+///
+/// 探测本身失败（权限、非 SQL Server 驱动等）时返回 `true`，保持修复前的行为，
+/// 避免把与兼容级别无关的方言差异误判成旧库。
+pub(crate) async fn mssql_supports_offset_fetch(
+    connection: &dyn DbConnection,
+    database: &str,
+) -> Result<bool> {
+    let sql = mssql_compatibility_level_sql(database);
+    let query_result = match connection.query(&sql).await {
+        Ok(SqlResult::Query(query_result)) => query_result,
+        _ => return Ok(true),
+    };
+    let Some(compatibility_level) = crate::metadata_read::metadata_integer(&query_result, 0, 0)?
+    else {
+        return Ok(true);
+    };
+    Ok(mssql_offset_fetch_supported(compatibility_level))
+}
+
+/// 取 `ORDER BY` 子句里的排序表达式；没有排序时用 SQL Server 的任意顺序写法。
+fn mssql_pagination_order_by(order_clause: &str) -> &str {
+    let order_clause = order_clause.trim();
+    order_clause
+        .strip_prefix("ORDER BY")
+        .or_else(|| order_clause.strip_prefix("order by"))
+        .map(str::trim)
+        .filter(|body| !body.is_empty())
+        .unwrap_or("(SELECT NULL)")
+}
+
+/// 兼容级别 < 110 时的分页：用 `ROW_NUMBER()` 包装派生表，兼容 SQL Server 2005+。
+///
+/// 派生表里不允许出现 `ORDER BY`，所以 `base_sql` 必须不含排序子句，排序表达式
+/// 由 `order_clause` 单独传入并放进 `ROW_NUMBER() OVER (...)`。
+pub(crate) fn mssql_legacy_paginated_query(
+    base_sql: &str,
+    limit: usize,
+    offset: usize,
+    order_clause: &str,
+) -> PaginatedQuery {
+    let order_by = mssql_pagination_order_by(order_clause);
+    let rownum = MSSQL_PAGINATION_ROW_NUMBER_COLUMN;
+    let first_row = offset.saturating_add(1);
+    let last_row = offset.saturating_add(limit);
+    PaginatedQuery::new(format!(
+        "SELECT * FROM (SELECT *, ROW_NUMBER() OVER (ORDER BY {order_by}) AS [{rownum}] FROM ({base_sql}) AS [navop_pagination_source]) AS [navop_pagination_page] WHERE [{rownum}] BETWEEN {first_row} AND {last_row} ORDER BY [{rownum}]"
+    ))
+    .with_hidden_result_column(rownum)
+}
 
 /// MSSQL data types (name, description)
 pub const MSSQL_DATA_TYPES: &[(&str, &str)] = &[
@@ -156,6 +240,68 @@ fn mssql_drop_column_comment_sql(table_name: &str, column_name: &str) -> String 
         mssql_nstring_literal(table_name),
         mssql_nstring_literal(column_name)
     )
+}
+
+fn mssql_export_row_value(row: &[Option<String>], index: usize) -> Option<&str> {
+    row.get(index).and_then(|value| value.as_deref())
+}
+
+fn mssql_export_required_row_value(
+    row: &[Option<String>],
+    index: usize,
+    field: &str,
+) -> Result<String> {
+    mssql_export_row_value(row, index)
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("SQL Server export returned NULL {field}"))
+}
+
+fn mssql_export_bool(row: &[Option<String>], index: usize) -> bool {
+    matches!(
+        mssql_export_row_value(row, index)
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("1" | "true" | "t" | "yes")
+    )
+}
+
+fn mssql_export_normalize_ddl(sql: &str) -> Option<String> {
+    let sql = sql.trim().trim_end_matches(';').trim_end();
+    (!sql.is_empty()).then(|| sql.to_string())
+}
+
+fn mssql_export_referential_action(action: &str) -> Option<&'static str> {
+    match action.trim().to_ascii_uppercase().as_str() {
+        "" => None,
+        "NO_ACTION" | "NO ACTION" => Some("NO ACTION"),
+        "CASCADE" => Some("CASCADE"),
+        "SET_NULL" | "SET NULL" => Some("SET NULL"),
+        "SET_DEFAULT" | "SET DEFAULT" => Some("SET DEFAULT"),
+        _ => None,
+    }
+}
+
+async fn mssql_export_query_rows(
+    connection: &dyn DbConnection,
+    query: &str,
+) -> Result<Vec<Vec<Option<String>>>> {
+    match connection
+        .query(query)
+        .await
+        .map_err(|error| anyhow::anyhow!("SQL Server export query failed: {error}"))?
+    {
+        // 保留 legacy：SHOW CREATE/导出会把这些行整体交给列/键/索引解析器，
+        // 迁移到 metadata_read 需重构解析器边界，暂不改动。
+        SqlResult::Query(result) => Ok(result.rows),
+        SqlResult::Exec(_) => Err(anyhow::anyhow!(
+            "SQL Server export metadata query returned an execution result"
+        )),
+        SqlResult::Error(error) => Err(anyhow::anyhow!(
+            "SQL Server export metadata query failed: {}",
+            error.message
+        )),
+    }
 }
 
 fn mssql_comment_operation(original: &str, new: &str) -> Option<&'static str> {
@@ -361,11 +507,7 @@ fn mssql_connection_form() -> DatabaseFormManifest {
                     )
                     .optional()
                     .with_default("password")
-                    .with_options(vec![
-                        option("password", "ConnectionForm.ssh_auth_password"),
-                        option("private_key", "ConnectionForm.ssh_auth_private_key"),
-                        option("agent", "ConnectionForm.ssh_auth_agent"),
-                    ])
+                    .with_options(ssh_auth_options())
                     .with_visibility(ssh_enabled_rules()),
                     ssh_password_field(
                         "ssh_password",
@@ -932,11 +1074,14 @@ impl DatabasePlugin for MsSqlPlugin {
         ).await.map_err(|e| anyhow::anyhow!("Failed to list databases: {}", e))?;
 
         if let SqlResult::Query(query_result) = result {
-            let databases: Vec<String> = query_result
-                .rows
-                .iter()
-                .filter_map(|row| row.first().and_then(|v| v.clone()))
-                .collect();
+            let mut databases = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                if let Some(name) =
+                    crate::metadata_read::metadata_text(&query_result, row_index, 0, "utf8mb4")?
+                {
+                    databases.push(name);
+                }
+            }
             info!("[MSSQL Plugin] Found {} databases", databases.len());
             Ok(databases)
         } else {
@@ -963,27 +1108,23 @@ impl DatabasePlugin for MsSqlPlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list databases: {}", e))?;
 
         let rows: Vec<Vec<String>> = if let SqlResult::Query(query_result) = result {
-            query_result
-                .rows
-                .iter()
-                .map(|row| {
-                    vec![
-                        row.get(0).and_then(|v| v.clone()).unwrap_or_default(),
-                        row.get(1)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                        row.get(2)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                        row.get(3)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                        row.get(4)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                    ]
-                })
-                .collect()
+            let mut rows = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                rows.push(vec![
+                    crate::metadata_read::metadata_text(&query_result, row_index, 0, "utf8mb4")?
+                        .unwrap_or_default(),
+                    crate::metadata_read::metadata_text(&query_result, row_index, 1, "utf8mb4")?
+                        .unwrap_or_else(|| "-".to_string()),
+                    crate::metadata_read::metadata_text(&query_result, row_index, 2, "utf8mb4")?
+                        .unwrap_or_else(|| "-".to_string()),
+                    crate::metadata_read::metadata_integer(&query_result, row_index, 3)?
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                    crate::metadata_read::metadata_text(&query_result, row_index, 4, "utf8mb4")?
+                        .unwrap_or_else(|| "-".to_string()),
+                ]);
+            }
+            rows
         } else {
             vec![]
         };
@@ -1029,21 +1170,33 @@ impl DatabasePlugin for MsSqlPlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list databases: {}", e))?;
 
         if let SqlResult::Query(query_result) = result {
-            Ok(query_result
-                .rows
-                .iter()
-                .map(|row| DatabaseInfo {
-                    name: row.get(0).and_then(|v| v.clone()).unwrap_or_default(),
+            let mut databases = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                databases.push(DatabaseInfo {
+                    name: crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        0,
+                        "utf8mb4",
+                    )?
+                    .unwrap_or_default(),
                     charset: None,
-                    collation: row.get(3).and_then(|v| v.clone()),
+                    collation: crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        3,
+                        "utf8mb4",
+                    )?,
                     size: None,
-                    table_count: row
-                        .get(4)
-                        .and_then(|v| v.clone())
-                        .and_then(|s| s.parse().ok()),
+                    table_count: crate::metadata_read::metadata_integer(
+                        &query_result,
+                        row_index,
+                        4,
+                    )?,
                     comment: None,
-                })
-                .collect())
+                });
+            }
+            Ok(databases)
         } else {
             Ok(vec![])
         }
@@ -1053,9 +1206,8 @@ impl DatabasePlugin for MsSqlPlugin {
         Box::new(sqlparser::dialect::MsSqlDialect {})
     }
 
-    fn format_sql(&self, sql: &str) -> String {
-        let formatted = crate::format_sql(sql);
-        fix_mssql_brackets(&formatted)
+    fn format_sql_with_options(&self, sql: &str, options: SqlFormatOptions) -> String {
+        fix_mssql_brackets(&crate::format_sql_with_options(sql, options))
     }
 
     async fn list_schemas(
@@ -1078,11 +1230,14 @@ impl DatabasePlugin for MsSqlPlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list schemas: {}", e))?;
 
         if let SqlResult::Query(query_result) = result {
-            let schemas = query_result
-                .rows
-                .iter()
-                .filter_map(|row| row.first().and_then(|v| v.clone()))
-                .collect();
+            let mut schemas = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                if let Some(schema) =
+                    crate::metadata_read::metadata_text(&query_result, row_index, 0, "utf8mb4")?
+                {
+                    schemas.push(schema);
+                }
+            }
             Ok(filter_schemas(
                 connection.config(),
                 SchemaFilterProfile::MsSql,
@@ -1133,19 +1288,18 @@ impl DatabasePlugin for MsSqlPlugin {
                     .text_right(),
             ];
 
-            let rows: Vec<Vec<String>> = query_result
-                .rows
-                .iter()
-                .map(|row| {
-                    vec![
-                        row.first().and_then(|v| v.clone()).unwrap_or_default(),
-                        row.get(1).and_then(|v| v.clone()).unwrap_or_default(),
-                        row.get(2)
-                            .and_then(|v| v.clone())
-                            .unwrap_or_else(|| "0".to_string()),
-                    ]
-                })
-                .collect();
+            let mut rows: Vec<Vec<String>> = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                rows.push(vec![
+                    crate::metadata_read::metadata_text(&query_result, row_index, 0, "utf8mb4")?
+                        .unwrap_or_default(),
+                    crate::metadata_read::metadata_text(&query_result, row_index, 1, "utf8mb4")?
+                        .unwrap_or_default(),
+                    crate::metadata_read::metadata_integer(&query_result, row_index, 2)?
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "0".to_string()),
+                ]);
+            }
 
             Ok(ObjectView {
                 db_node_type: DbNodeType::Schema,
@@ -1194,20 +1348,41 @@ impl DatabasePlugin for MsSqlPlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list tables: {}", e))?;
 
         if let SqlResult::Query(query_result) = result {
-            Ok(query_result
-                .rows
-                .iter()
-                .map(|row| TableInfo {
-                    name: row.get(0).and_then(|v| v.clone()).unwrap_or_default(),
-                    schema: row.get(1).and_then(|v| v.clone()),
-                    comment: row.get(2).and_then(|v| v.clone()),
+            let mut tables = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                tables.push(TableInfo {
+                    name: crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        0,
+                        "utf8mb4",
+                    )?
+                    .unwrap_or_default(),
+                    object_type: crate::TableObjectType::Table,
+                    schema: crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        1,
+                        "utf8mb4",
+                    )?,
+                    comment: crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        2,
+                        "utf8mb4",
+                    )?,
                     engine: None,
-                    row_count: None,
-                    create_time: row.get(3).and_then(|v| v.clone()),
+                    create_time: crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        3,
+                        "utf8mb4",
+                    )?,
                     charset: None,
                     collation: None,
-                })
-                .collect())
+                });
+            }
+            Ok(tables)
         } else {
             Ok(vec![])
         }
@@ -1249,24 +1424,20 @@ impl DatabasePlugin for MsSqlPlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list tables: {}", e))?;
 
         let rows: Vec<Vec<String>> = if let SqlResult::Query(query_result) = result {
-            query_result
-                .rows
-                .iter()
-                .map(|row| {
-                    vec![
-                        row.get(0).and_then(|v| v.clone()).unwrap_or_default(),
-                        row.get(1)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                        row.get(2)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                        row.get(3)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                    ]
-                })
-                .collect()
+            let mut rows = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                rows.push(vec![
+                    crate::metadata_read::metadata_text(&query_result, row_index, 0, "utf8mb4")?
+                        .unwrap_or_default(),
+                    crate::metadata_read::metadata_text(&query_result, row_index, 1, "utf8mb4")?
+                        .unwrap_or_else(|| "-".to_string()),
+                    crate::metadata_read::metadata_text(&query_result, row_index, 2, "utf8mb4")?
+                        .unwrap_or_else(|| "-".to_string()),
+                    crate::metadata_read::metadata_text(&query_result, row_index, 3, "utf8mb4")?
+                        .unwrap_or_else(|| "-".to_string()),
+                ]);
+            }
+            rows
         } else {
             vec![]
         };
@@ -1337,35 +1508,512 @@ impl DatabasePlugin for MsSqlPlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list columns: {}", e))?;
 
         if let SqlResult::Query(query_result) = result {
-            Ok(query_result
-                .rows
-                .iter()
-                .map(|row| {
-                    let is_nullable = row
-                        .get(2)
-                        .and_then(|v| v.clone())
-                        .map(|v| v == "1" || v.to_lowercase() == "true")
-                        .unwrap_or(true);
-                    let is_primary_key = row
-                        .get(6)
-                        .and_then(|v| v.clone())
-                        .map(|v| v == "1")
-                        .unwrap_or(false);
-                    ColumnInfo {
-                        name: row.get(0).and_then(|v| v.clone()).unwrap_or_default(),
-                        data_type: row.get(1).and_then(|v| v.clone()).unwrap_or_default(),
-                        is_nullable,
-                        is_primary_key,
-                        default_value: row.get(3).and_then(|v| v.clone()),
-                        comment: row.get(5).and_then(|v| v.clone()),
-                        charset: None,
-                        collation: None,
-                    }
-                })
-                .collect())
+            let mut columns = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                let cell = |column_index| {
+                    crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        column_index,
+                        "utf8mb4",
+                    )
+                };
+                let is_nullable = cell(2)?.map(|v| mssql_text_is_true(&v)).unwrap_or(true);
+                let is_primary_key = cell(6)?.map(|v| v == "1").unwrap_or(false);
+                // `c.is_identity` 在 SQL 里一直有查，但以前没读：设计器拿不到 IDENTITY，
+                // 重建列时会丢自增。
+                let is_auto_increment = cell(4)?.map(|v| mssql_text_is_true(&v)).unwrap_or(false);
+                columns.push(ColumnInfo {
+                    name: cell(0)?.unwrap_or_default(),
+                    data_type: cell(1)?.unwrap_or_default(),
+                    is_nullable,
+                    is_primary_key,
+                    default_value: cell(3)?,
+                    comment: cell(5)?,
+                    charset: None,
+                    collation: None,
+                    is_auto_increment,
+                });
+            }
+            Ok(columns)
         } else {
             Ok(vec![])
         }
+    }
+
+    async fn export_table_create_sql(
+        &self,
+        connection: &dyn DbConnection,
+        database: &str,
+        schema: Option<&str>,
+        table: &str,
+    ) -> Result<String> {
+        let schema = schema
+            .map(str::trim)
+            .filter(|schema| !schema.is_empty())
+            .unwrap_or("dbo");
+        let database_identifier = database.replace(']', "]]");
+        let schema_literal = schema.replace('\'', "''");
+        let table_literal = table.replace('\'', "''");
+        let table_reference = self.format_export_table_reference(database, Some(schema), table);
+
+        let columns_sql = format!(
+            r#"
+            SELECT
+                c.column_id,
+                c.name AS column_name,
+                CASE
+                    WHEN c.is_computed = 1 THEN NULL
+                    WHEN ty.is_user_defined = 1 OR ty.is_assembly_type = 1
+                        THEN QUOTENAME(tys.name) + '.' + QUOTENAME(ty.name)
+                    WHEN ty.name IN ('varchar', 'char', 'varbinary', 'binary')
+                        THEN ty.name + '(' + CASE
+                            WHEN c.max_length = -1 THEN 'MAX'
+                            ELSE CONVERT(varchar(10), c.max_length)
+                        END + ')'
+                    WHEN ty.name IN ('nvarchar', 'nchar')
+                        THEN ty.name + '(' + CASE
+                            WHEN c.max_length = -1 THEN 'MAX'
+                            ELSE CONVERT(varchar(10), c.max_length / 2)
+                        END + ')'
+                    WHEN ty.name IN ('decimal', 'numeric')
+                        THEN ty.name + '(' + CONVERT(varchar(10), c.precision) + ',' +
+                            CONVERT(varchar(10), c.scale) + ')'
+                    WHEN ty.name IN ('datetime2', 'datetimeoffset', 'time')
+                        THEN ty.name + '(' + CONVERT(varchar(10), c.scale) + ')'
+                    WHEN ty.name = 'float'
+                        THEN ty.name + '(' + CONVERT(varchar(10), c.precision) + ')'
+                    ELSE ty.name
+                END AS type_sql,
+                c.is_nullable,
+                c.is_identity,
+                CONVERT(nvarchar(128), ic.seed_value) AS identity_seed,
+                CONVERT(nvarchar(128), ic.increment_value) AS identity_increment,
+                c.is_computed,
+                cc.definition AS computed_definition,
+                cc.is_persisted,
+                dc.name AS default_name,
+                dc.definition AS default_definition,
+                CAST(ep.value AS nvarchar(max)) AS column_comment
+            FROM [{database_identifier}].sys.columns c
+            INNER JOIN [{database_identifier}].sys.tables t
+                ON t.object_id = c.object_id
+            INNER JOIN [{database_identifier}].sys.schemas s
+                ON s.schema_id = t.schema_id
+            INNER JOIN [{database_identifier}].sys.types ty
+                ON ty.user_type_id = c.user_type_id
+            LEFT JOIN [{database_identifier}].sys.schemas tys
+                ON tys.schema_id = ty.schema_id
+            LEFT JOIN [{database_identifier}].sys.identity_columns ic
+                ON ic.object_id = c.object_id
+                AND ic.column_id = c.column_id
+            LEFT JOIN [{database_identifier}].sys.computed_columns cc
+                ON cc.object_id = c.object_id
+                AND cc.column_id = c.column_id
+            LEFT JOIN [{database_identifier}].sys.default_constraints dc
+                ON dc.parent_object_id = c.object_id
+                AND dc.parent_column_id = c.column_id
+            LEFT JOIN [{database_identifier}].sys.extended_properties ep
+                ON ep.class = 1
+                AND ep.major_id = c.object_id
+                AND ep.minor_id = c.column_id
+                AND ep.name = N'MS_Description'
+            WHERE s.name = N'{schema_literal}'
+                AND t.name = N'{table_literal}'
+            ORDER BY c.column_id
+            "#
+        );
+        let column_rows = mssql_export_query_rows(connection, &columns_sql).await?;
+        if column_rows.is_empty() {
+            return Ok(String::new());
+        }
+
+        let keys_sql = format!(
+            r#"
+            SELECT
+                kc.name AS constraint_name,
+                CASE kc.type WHEN 'PK' THEN 'PK' WHEN 'UQ' THEN 'UQ' END AS constraint_kind,
+                i.type_desc AS index_type,
+                ic.key_ordinal,
+                c.name AS column_name,
+                ic.is_descending_key
+            FROM [{database_identifier}].sys.key_constraints kc
+            INNER JOIN [{database_identifier}].sys.tables t
+                ON t.object_id = kc.parent_object_id
+            INNER JOIN [{database_identifier}].sys.schemas s
+                ON s.schema_id = t.schema_id
+            INNER JOIN [{database_identifier}].sys.indexes i
+                ON i.object_id = kc.parent_object_id
+                AND i.index_id = kc.unique_index_id
+            INNER JOIN [{database_identifier}].sys.index_columns ic
+                ON ic.object_id = i.object_id
+                AND ic.index_id = i.index_id
+                AND ic.key_ordinal > 0
+            INNER JOIN [{database_identifier}].sys.columns c
+                ON c.object_id = ic.object_id
+                AND c.column_id = ic.column_id
+            WHERE s.name = N'{schema_literal}'
+                AND t.name = N'{table_literal}'
+            ORDER BY
+                CASE kc.type WHEN 'PK' THEN 0 ELSE 1 END,
+                kc.name,
+                ic.key_ordinal
+            "#
+        );
+        let key_rows = mssql_export_query_rows(connection, &keys_sql).await?;
+
+        let foreign_keys_sql = format!(
+            r#"
+            SELECT
+                fk.name AS constraint_name,
+                fkc.constraint_column_id,
+                pc.name AS column_name,
+                rs.name AS referenced_schema,
+                rt.name AS referenced_table,
+                rc.name AS referenced_column,
+                fk.delete_referential_action_desc AS on_delete,
+                fk.update_referential_action_desc AS on_update
+            FROM [{database_identifier}].sys.foreign_keys fk
+            INNER JOIN [{database_identifier}].sys.tables pt
+                ON pt.object_id = fk.parent_object_id
+            INNER JOIN [{database_identifier}].sys.schemas ps
+                ON ps.schema_id = pt.schema_id
+            INNER JOIN [{database_identifier}].sys.foreign_key_columns fkc
+                ON fkc.constraint_object_id = fk.object_id
+            INNER JOIN [{database_identifier}].sys.columns pc
+                ON pc.object_id = fkc.parent_object_id
+                AND pc.column_id = fkc.parent_column_id
+            INNER JOIN [{database_identifier}].sys.tables rt
+                ON rt.object_id = fk.referenced_object_id
+            INNER JOIN [{database_identifier}].sys.schemas rs
+                ON rs.schema_id = rt.schema_id
+            INNER JOIN [{database_identifier}].sys.columns rc
+                ON rc.object_id = fkc.referenced_object_id
+                AND rc.column_id = fkc.referenced_column_id
+            WHERE ps.name = N'{schema_literal}'
+                AND pt.name = N'{table_literal}'
+            ORDER BY fk.name, fkc.constraint_column_id
+            "#
+        );
+        let foreign_key_rows = mssql_export_query_rows(connection, &foreign_keys_sql).await?;
+
+        let checks_sql = format!(
+            r#"
+            SELECT
+                cc.name AS constraint_name,
+                cc.definition
+            FROM [{database_identifier}].sys.check_constraints cc
+            INNER JOIN [{database_identifier}].sys.tables t
+                ON t.object_id = cc.parent_object_id
+            INNER JOIN [{database_identifier}].sys.schemas s
+                ON s.schema_id = t.schema_id
+            WHERE s.name = N'{schema_literal}'
+                AND t.name = N'{table_literal}'
+            ORDER BY cc.name
+            "#
+        );
+        let check_rows = mssql_export_query_rows(connection, &checks_sql).await?;
+
+        let table_comment_sql = format!(
+            r#"
+            SELECT CAST(ep.value AS nvarchar(max)) AS table_comment
+            FROM [{database_identifier}].sys.tables t
+            INNER JOIN [{database_identifier}].sys.schemas s
+                ON s.schema_id = t.schema_id
+            LEFT JOIN [{database_identifier}].sys.extended_properties ep
+                ON ep.class = 1
+                AND ep.major_id = t.object_id
+                AND ep.minor_id = 0
+                AND ep.name = N'MS_Description'
+            WHERE s.name = N'{schema_literal}'
+                AND t.name = N'{table_literal}'
+            "#
+        );
+        let table_comment_rows = mssql_export_query_rows(connection, &table_comment_sql).await?;
+
+        let indexes_sql = format!(
+            r#"
+            SELECT
+                i.name AS index_name,
+                i.is_unique,
+                i.type_desc AS index_type,
+                i.filter_definition,
+                ic.key_ordinal,
+                c.name AS column_name,
+                ic.is_descending_key,
+                ic.is_included_column
+            FROM [{database_identifier}].sys.indexes i
+            INNER JOIN [{database_identifier}].sys.tables t
+                ON t.object_id = i.object_id
+            INNER JOIN [{database_identifier}].sys.schemas s
+                ON s.schema_id = t.schema_id
+            INNER JOIN [{database_identifier}].sys.index_columns ic
+                ON ic.object_id = i.object_id
+                AND ic.index_id = i.index_id
+            INNER JOIN [{database_identifier}].sys.columns c
+                ON c.object_id = ic.object_id
+                AND c.column_id = ic.column_id
+            WHERE s.name = N'{schema_literal}'
+                AND t.name = N'{table_literal}'
+                AND i.type IN (1, 2)
+                AND i.is_primary_key = 0
+                AND i.is_unique_constraint = 0
+                AND i.is_hypothetical = 0
+                AND i.name IS NOT NULL
+            ORDER BY
+                i.name,
+                CASE WHEN ic.key_ordinal > 0 THEN 0 ELSE 1 END,
+                CASE
+                    WHEN ic.key_ordinal > 0 THEN ic.key_ordinal
+                    ELSE ic.index_column_id
+                END
+            "#
+        );
+        let index_rows = mssql_export_query_rows(connection, &indexes_sql).await?;
+
+        let mut definitions = Vec::new();
+        let mut column_comments = Vec::new();
+        for row in &column_rows {
+            let name = mssql_export_required_row_value(row, 1, "column name")?;
+            let mut definition = format!("    {}", self.quote_identifier(&name));
+            if mssql_export_bool(row, 7) {
+                let expression =
+                    mssql_export_required_row_value(row, 8, "computed column definition")?;
+                definition.push_str(" AS ");
+                definition.push_str(&expression);
+                if mssql_export_bool(row, 9) {
+                    definition.push_str(" PERSISTED");
+                }
+            } else {
+                let type_sql = mssql_export_required_row_value(row, 2, "column type")?;
+                definition.push(' ');
+                definition.push_str(&type_sql);
+
+                if mssql_export_bool(row, 4) {
+                    let seed = mssql_export_row_value(row, 5).unwrap_or("1");
+                    let increment = mssql_export_row_value(row, 6).unwrap_or("1");
+                    definition.push_str(&format!(" IDENTITY({seed},{increment})"));
+                }
+
+                definition.push_str(if mssql_export_bool(row, 3) {
+                    " NULL"
+                } else {
+                    " NOT NULL"
+                });
+
+                if let Some(default_definition) = mssql_export_row_value(row, 11) {
+                    if let Some(default_name) = mssql_export_row_value(row, 10) {
+                        definition.push_str(&format!(
+                            " CONSTRAINT {}",
+                            self.quote_identifier(default_name)
+                        ));
+                    }
+                    definition.push_str(" DEFAULT ");
+                    definition.push_str(default_definition);
+                }
+            }
+            definitions.push(definition);
+
+            if let Some(comment) =
+                mssql_export_row_value(row, 12).filter(|comment| !comment.is_empty())
+            {
+                column_comments.push((name, comment.to_string()));
+            }
+        }
+
+        struct ExportKey {
+            kind: String,
+            index_type: String,
+            columns: Vec<String>,
+        }
+        let mut keys: BTreeMap<String, ExportKey> = BTreeMap::new();
+        for row in &key_rows {
+            let name = mssql_export_required_row_value(row, 0, "key constraint name")?;
+            let kind = mssql_export_required_row_value(row, 1, "key constraint kind")?;
+            let index_type = mssql_export_required_row_value(row, 2, "key index type")?;
+            let column = mssql_export_required_row_value(row, 4, "key column name")?;
+            let direction = if mssql_export_bool(row, 5) {
+                "DESC"
+            } else {
+                "ASC"
+            };
+            keys.entry(name)
+                .or_insert_with(|| ExportKey {
+                    kind,
+                    index_type,
+                    columns: Vec::new(),
+                })
+                .columns
+                .push(format!("{} {direction}", self.quote_identifier(&column)));
+        }
+        for (name, key) in keys {
+            let keyword = if key.kind.eq_ignore_ascii_case("PK") {
+                "PRIMARY KEY"
+            } else {
+                "UNIQUE"
+            };
+            definitions.push(format!(
+                "    CONSTRAINT {} {keyword} {} ({})",
+                self.quote_identifier(&name),
+                key.index_type,
+                key.columns.join(", ")
+            ));
+        }
+
+        for row in &check_rows {
+            let name = mssql_export_required_row_value(row, 0, "check constraint name")?;
+            let expression =
+                mssql_export_required_row_value(row, 1, "check constraint definition")?;
+            definitions.push(format!(
+                "    CONSTRAINT {} CHECK {}",
+                self.quote_identifier(&name),
+                expression
+            ));
+        }
+
+        struct ExportForeignKey {
+            referenced_schema: String,
+            referenced_table: String,
+            columns: Vec<String>,
+            referenced_columns: Vec<String>,
+            on_delete: String,
+            on_update: String,
+        }
+        let mut foreign_keys: BTreeMap<String, ExportForeignKey> = BTreeMap::new();
+        for row in &foreign_key_rows {
+            let name = mssql_export_required_row_value(row, 0, "foreign key name")?;
+            let column = mssql_export_required_row_value(row, 2, "foreign key column")?;
+            let referenced_schema = mssql_export_required_row_value(row, 3, "referenced schema")?;
+            let referenced_table = mssql_export_required_row_value(row, 4, "referenced table")?;
+            let referenced_column = mssql_export_required_row_value(row, 5, "referenced column")?;
+            let on_delete = mssql_export_row_value(row, 6)
+                .unwrap_or("NO_ACTION")
+                .to_string();
+            let on_update = mssql_export_row_value(row, 7)
+                .unwrap_or("NO_ACTION")
+                .to_string();
+            let foreign_key = foreign_keys
+                .entry(name)
+                .or_insert_with(|| ExportForeignKey {
+                    referenced_schema,
+                    referenced_table,
+                    columns: Vec::new(),
+                    referenced_columns: Vec::new(),
+                    on_delete,
+                    on_update,
+                });
+            foreign_key.columns.push(self.quote_identifier(&column));
+            foreign_key
+                .referenced_columns
+                .push(self.quote_identifier(&referenced_column));
+        }
+        for (name, foreign_key) in foreign_keys {
+            let mut definition = format!(
+                "    CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {}.{} ({})",
+                self.quote_identifier(&name),
+                foreign_key.columns.join(", "),
+                self.quote_identifier(&foreign_key.referenced_schema),
+                self.quote_identifier(&foreign_key.referenced_table),
+                foreign_key.referenced_columns.join(", ")
+            );
+            if let Some(action) = mssql_export_referential_action(&foreign_key.on_delete) {
+                definition.push_str(&format!(" ON DELETE {action}"));
+            }
+            if let Some(action) = mssql_export_referential_action(&foreign_key.on_update) {
+                definition.push_str(&format!(" ON UPDATE {action}"));
+            }
+            definitions.push(definition);
+        }
+
+        let mut statements = vec![format!(
+            "CREATE TABLE {table_reference} (\n{}\n)",
+            definitions.join(",\n")
+        )];
+
+        if let Some(comment) = table_comment_rows
+            .first()
+            .and_then(|row| mssql_export_row_value(row, 0))
+            .filter(|comment| !comment.is_empty())
+        {
+            statements.push(format!(
+                "EXEC sys.sp_addextendedproperty @name=N'MS_Description', @value={}, @level0type=N'SCHEMA', @level0name={}, @level1type=N'TABLE', @level1name={}",
+                mssql_nstring_literal(comment),
+                mssql_nstring_literal(schema),
+                mssql_nstring_literal(table)
+            ));
+        }
+        for (column, comment) in column_comments {
+            statements.push(format!(
+                "EXEC sys.sp_addextendedproperty @name=N'MS_Description', @value={}, @level0type=N'SCHEMA', @level0name={}, @level1type=N'TABLE', @level1name={}, @level2type=N'COLUMN', @level2name={}",
+                mssql_nstring_literal(&comment),
+                mssql_nstring_literal(schema),
+                mssql_nstring_literal(table),
+                mssql_nstring_literal(&column)
+            ));
+        }
+
+        struct ExportIndex {
+            is_unique: bool,
+            index_type: String,
+            filter: Option<String>,
+            key_columns: Vec<String>,
+            include_columns: Vec<String>,
+        }
+        let mut indexes: BTreeMap<String, ExportIndex> = BTreeMap::new();
+        for row in &index_rows {
+            let name = mssql_export_required_row_value(row, 0, "index name")?;
+            let column = mssql_export_required_row_value(row, 5, "index column")?;
+            let index = indexes.entry(name).or_insert_with(|| ExportIndex {
+                is_unique: mssql_export_bool(row, 1),
+                index_type: mssql_export_row_value(row, 2)
+                    .unwrap_or("NONCLUSTERED")
+                    .to_string(),
+                filter: mssql_export_row_value(row, 3).map(str::to_string),
+                key_columns: Vec::new(),
+                include_columns: Vec::new(),
+            });
+            if mssql_export_bool(row, 7) {
+                index.include_columns.push(self.quote_identifier(&column));
+            } else if mssql_export_row_value(row, 4)
+                .and_then(|ordinal| ordinal.parse::<usize>().ok())
+                .is_some_and(|ordinal| ordinal > 0)
+            {
+                let direction = if mssql_export_bool(row, 6) {
+                    "DESC"
+                } else {
+                    "ASC"
+                };
+                index
+                    .key_columns
+                    .push(format!("{} {direction}", self.quote_identifier(&column)));
+            }
+        }
+        for (name, index) in indexes {
+            if index.key_columns.is_empty() {
+                continue;
+            }
+            let unique = if index.is_unique { "UNIQUE " } else { "" };
+            let mut statement = format!(
+                "CREATE {unique}{} INDEX {} ON {table_reference} ({})",
+                index.index_type,
+                self.quote_identifier(&name),
+                index.key_columns.join(", ")
+            );
+            if !index.include_columns.is_empty() {
+                statement.push_str(&format!(" INCLUDE ({})", index.include_columns.join(", ")));
+            }
+            if let Some(filter) = index.filter.filter(|filter| !filter.trim().is_empty()) {
+                statement.push_str(" WHERE ");
+                statement.push_str(&filter);
+            }
+            statements.push(statement);
+        }
+
+        Ok(statements
+            .into_iter()
+            .filter_map(|statement| mssql_export_normalize_ddl(&statement))
+            .collect::<Vec<_>>()
+            .join(";\n"))
     }
 
     async fn list_columns_view(
@@ -1444,15 +2092,20 @@ impl DatabasePlugin for MsSqlPlugin {
         if let SqlResult::Query(query_result) = result {
             let mut indexes: HashMap<String, IndexInfo> = HashMap::new();
 
-            for row in &query_result.rows {
-                let index_name = row.get(0).and_then(|v| v.clone()).unwrap_or_default();
-                let column_name = row.get(1).and_then(|v| v.clone()).unwrap_or_default();
-                let index_type = row.get(2).and_then(|v| v.clone()).unwrap_or_default();
-                let is_unique = row
-                    .get(3)
-                    .and_then(|v| v.clone())
-                    .unwrap_or("0".to_string())
-                    == "1";
+            for row_index in 0..query_result.rows.len() {
+                let index_name =
+                    crate::metadata_read::metadata_text(&query_result, row_index, 0, "utf8mb4")?
+                        .unwrap_or_default();
+                let column_name =
+                    crate::metadata_read::metadata_text(&query_result, row_index, 1, "utf8mb4")?
+                        .unwrap_or_default();
+                let index_type =
+                    crate::metadata_read::metadata_text(&query_result, row_index, 2, "utf8mb4")?
+                        .unwrap_or_default();
+                let is_unique =
+                    crate::metadata_read::metadata_text(&query_result, row_index, 3, "utf8mb4")?
+                        .as_deref()
+                        .is_some_and(mssql_text_is_true);
 
                 indexes
                     .entry(index_name.clone())
@@ -1546,16 +2199,32 @@ impl DatabasePlugin for MsSqlPlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list views: {}", e))?;
 
         if let SqlResult::Query(query_result) = result {
-            Ok(query_result
-                .rows
-                .iter()
-                .map(|row| ViewInfo {
-                    name: row.get(0).and_then(|v| v.clone()).unwrap_or_default(),
-                    schema: row.get(1).and_then(|v| v.clone()),
+            let mut views = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                views.push(ViewInfo {
+                    name: crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        0,
+                        "utf8mb4",
+                    )?
+                    .unwrap_or_default(),
+                    schema: crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        1,
+                        "utf8mb4",
+                    )?,
                     definition: None,
-                    comment: row.get(2).and_then(|v| v.clone()),
-                })
-                .collect())
+                    comment: crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        2,
+                        "utf8mb4",
+                    )?,
+                });
+            }
+            Ok(views)
         } else {
             Ok(vec![])
         }
@@ -1590,24 +2259,20 @@ impl DatabasePlugin for MsSqlPlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list views: {}", e))?;
 
         let rows: Vec<Vec<String>> = if let SqlResult::Query(query_result) = result {
-            query_result
-                .rows
-                .iter()
-                .map(|row| {
-                    vec![
-                        row.get(0).and_then(|v| v.clone()).unwrap_or_default(),
-                        row.get(1)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                        row.get(2)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                        row.get(3)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                    ]
-                })
-                .collect()
+            let mut rows = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                rows.push(vec![
+                    crate::metadata_read::metadata_text(&query_result, row_index, 0, "utf8mb4")?
+                        .unwrap_or_default(),
+                    crate::metadata_read::metadata_text(&query_result, row_index, 1, "utf8mb4")?
+                        .unwrap_or_else(|| "-".to_string()),
+                    crate::metadata_read::metadata_text(&query_result, row_index, 2, "utf8mb4")?
+                        .unwrap_or_else(|| "-".to_string()),
+                    crate::metadata_read::metadata_text(&query_result, row_index, 3, "utf8mb4")?
+                        .unwrap_or_else(|| "-".to_string()),
+                ]);
+            }
+            rows
         } else {
             vec![]
         };
@@ -1664,20 +2329,36 @@ impl DatabasePlugin for MsSqlPlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list functions: {}", e))?;
 
         if let SqlResult::Query(query_result) = result {
-            Ok(query_result
-                .rows
-                .iter()
-                .map(|row| FunctionInfo {
-                    name: row.get(0).and_then(|v| v.clone()).unwrap_or_default(),
+            let mut functions = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                functions.push(FunctionInfo {
+                    name: crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        0,
+                        "utf8mb4",
+                    )?
+                    .unwrap_or_default(),
                     schema: None,
-                    return_type: row.get(2).and_then(|v| v.clone()),
+                    return_type: crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        2,
+                        "utf8mb4",
+                    )?,
                     parameters: vec![],
                     identity_arguments: None,
                     object_id: None,
                     definition: None,
-                    comment: row.get(3).and_then(|v| v.clone()),
-                })
-                .collect())
+                    comment: crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        3,
+                        "utf8mb4",
+                    )?,
+                });
+            }
+            Ok(functions)
         } else {
             Ok(vec![])
         }
@@ -1716,24 +2397,20 @@ impl DatabasePlugin for MsSqlPlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list functions: {}", e))?;
 
         let rows: Vec<Vec<String>> = if let SqlResult::Query(query_result) = result {
-            query_result
-                .rows
-                .iter()
-                .map(|row| {
-                    vec![
-                        row.get(0).and_then(|v| v.clone()).unwrap_or_default(),
-                        row.get(1)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                        row.get(2)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                        row.get(3)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                    ]
-                })
-                .collect()
+            let mut rows = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                rows.push(vec![
+                    crate::metadata_read::metadata_text(&query_result, row_index, 0, "utf8mb4")?
+                        .unwrap_or_default(),
+                    crate::metadata_read::metadata_text(&query_result, row_index, 1, "utf8mb4")?
+                        .unwrap_or_else(|| "-".to_string()),
+                    crate::metadata_read::metadata_text(&query_result, row_index, 2, "utf8mb4")?
+                        .unwrap_or_else(|| "-".to_string()),
+                    crate::metadata_read::metadata_text(&query_result, row_index, 3, "utf8mb4")?
+                        .unwrap_or_else(|| "-".to_string()),
+                ]);
+            }
+            rows
         } else {
             vec![]
         };
@@ -1781,20 +2458,31 @@ impl DatabasePlugin for MsSqlPlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list procedures: {}", e))?;
 
         if let SqlResult::Query(query_result) = result {
-            Ok(query_result
-                .rows
-                .iter()
-                .map(|row| FunctionInfo {
-                    name: row.get(0).and_then(|v| v.clone()).unwrap_or_default(),
+            let mut procedures = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                procedures.push(FunctionInfo {
+                    name: crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        0,
+                        "utf8mb4",
+                    )?
+                    .unwrap_or_default(),
                     schema: None,
                     return_type: None,
                     parameters: vec![],
                     identity_arguments: None,
                     object_id: None,
                     definition: None,
-                    comment: row.get(2).and_then(|v| v.clone()),
-                })
-                .collect())
+                    comment: crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        2,
+                        "utf8mb4",
+                    )?,
+                });
+            }
+            Ok(procedures)
         } else {
             Ok(vec![])
         }
@@ -1827,24 +2515,20 @@ impl DatabasePlugin for MsSqlPlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list procedures: {}", e))?;
 
         let rows: Vec<Vec<String>> = if let SqlResult::Query(query_result) = result {
-            query_result
-                .rows
-                .iter()
-                .map(|row| {
-                    vec![
-                        row.get(0).and_then(|v| v.clone()).unwrap_or_default(),
-                        row.get(1)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                        row.get(2)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                        row.get(3)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                    ]
-                })
-                .collect()
+            let mut rows = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                rows.push(vec![
+                    crate::metadata_read::metadata_text(&query_result, row_index, 0, "utf8mb4")?
+                        .unwrap_or_default(),
+                    crate::metadata_read::metadata_text(&query_result, row_index, 1, "utf8mb4")?
+                        .unwrap_or_else(|| "-".to_string()),
+                    crate::metadata_read::metadata_text(&query_result, row_index, 2, "utf8mb4")?
+                        .unwrap_or_else(|| "-".to_string()),
+                    crate::metadata_read::metadata_text(&query_result, row_index, 3, "utf8mb4")?
+                        .unwrap_or_else(|| "-".to_string()),
+                ]);
+            }
+            rows
         } else {
             vec![]
         };
@@ -1888,17 +2572,29 @@ impl DatabasePlugin for MsSqlPlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list triggers: {}", e))?;
 
         if let SqlResult::Query(query_result) = result {
-            Ok(query_result
-                .rows
-                .iter()
-                .map(|row| TriggerInfo {
-                    name: row.get(0).and_then(|v| v.clone()).unwrap_or_default(),
-                    table_name: row.get(1).and_then(|v| v.clone()).unwrap_or_default(),
+            let mut triggers = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                triggers.push(TriggerInfo {
+                    name: crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        0,
+                        "utf8mb4",
+                    )?
+                    .unwrap_or_default(),
+                    table_name: crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        1,
+                        "utf8mb4",
+                    )?
+                    .unwrap_or_default(),
                     event: "UNKNOWN".to_string(),
                     timing: "UNKNOWN".to_string(),
                     definition: None,
-                })
-                .collect())
+                });
+            }
+            Ok(triggers)
         } else {
             Ok(vec![])
         }
@@ -1928,22 +2624,19 @@ impl DatabasePlugin for MsSqlPlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list triggers: {}", e))?;
 
         let rows: Vec<Vec<String>> = if let SqlResult::Query(query_result) = result {
-            query_result
-                .rows
-                .iter()
-                .map(|row| {
-                    vec![
-                        row.get(0).and_then(|v| v.clone()).unwrap_or_default(),
-                        row.get(1)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                        row.get(2)
-                            .and_then(|v| v.clone())
-                            .map(|v| if v == "0" { "Enabled" } else { "Disabled" }.to_string())
-                            .unwrap_or("Unknown".to_string()),
-                    ]
-                })
-                .collect()
+            let mut rows = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                rows.push(vec![
+                    crate::metadata_read::metadata_text(&query_result, row_index, 0, "utf8mb4")?
+                        .unwrap_or_default(),
+                    crate::metadata_read::metadata_text(&query_result, row_index, 1, "utf8mb4")?
+                        .unwrap_or_else(|| "-".to_string()),
+                    crate::metadata_read::metadata_text(&query_result, row_index, 2, "utf8mb4")?
+                        .map(|v| if v == "0" { "Enabled" } else { "Disabled" }.to_string())
+                        .unwrap_or_else(|| "Unknown".to_string()),
+                ]);
+            }
+            rows
         } else {
             vec![]
         };
@@ -1988,23 +2681,27 @@ impl DatabasePlugin for MsSqlPlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list sequences: {}", e))?;
 
         if let SqlResult::Query(query_result) = result {
-            Ok(query_result
-                .rows
-                .iter()
-                .map(|row| SequenceInfo {
-                    name: row.get(0).and_then(|v| v.clone()).unwrap_or_default(),
-                    start_value: row
-                        .get(2)
-                        .and_then(|v| v.clone())
-                        .and_then(|s| s.parse().ok()),
-                    increment: row
-                        .get(3)
-                        .and_then(|v| v.clone())
-                        .and_then(|s| s.parse().ok()),
+            let mut sequences = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                sequences.push(SequenceInfo {
+                    name: crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        0,
+                        "utf8mb4",
+                    )?
+                    .unwrap_or_default(),
+                    start_value: crate::metadata_read::metadata_integer(
+                        &query_result,
+                        row_index,
+                        2,
+                    )?,
+                    increment: crate::metadata_read::metadata_integer(&query_result, row_index, 3)?,
                     min_value: None,
                     max_value: None,
-                })
-                .collect())
+                });
+            }
+            Ok(sequences)
         } else {
             Ok(vec![])
         }
@@ -2035,27 +2732,25 @@ impl DatabasePlugin for MsSqlPlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list sequences: {}", e))?;
 
         let rows: Vec<Vec<String>> = if let SqlResult::Query(query_result) = result {
-            query_result
-                .rows
-                .iter()
-                .map(|row| {
-                    vec![
-                        row.get(0).and_then(|v| v.clone()).unwrap_or_default(),
-                        row.get(1)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                        row.get(2)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                        row.get(3)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                        row.get(4)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                    ]
-                })
-                .collect()
+            let mut rows = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                rows.push(vec![
+                    crate::metadata_read::metadata_text(&query_result, row_index, 0, "utf8mb4")?
+                        .unwrap_or_default(),
+                    crate::metadata_read::metadata_text(&query_result, row_index, 1, "utf8mb4")?
+                        .unwrap_or_else(|| "-".to_string()),
+                    crate::metadata_read::metadata_integer(&query_result, row_index, 2)?
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                    crate::metadata_read::metadata_integer(&query_result, row_index, 3)?
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                    crate::metadata_read::metadata_integer(&query_result, row_index, 4)?
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                ]);
+            }
+            rows
         } else {
             vec![]
         };
@@ -2436,6 +3131,29 @@ ORDER BY name;"#
         } else {
             format!(" OFFSET {} ROWS FETCH NEXT {} ROWS ONLY", offset, limit)
         }
+    }
+
+    async fn supports_offset_fetch_pagination(
+        &self,
+        connection: &dyn DbConnection,
+        database: &str,
+    ) -> Result<bool> {
+        mssql_supports_offset_fetch(connection, database).await
+    }
+
+    fn build_legacy_paginated_query(
+        &self,
+        base_sql: &str,
+        limit: usize,
+        offset: usize,
+        order_clause: &str,
+    ) -> Option<PaginatedQuery> {
+        Some(mssql_legacy_paginated_query(
+            base_sql,
+            limit,
+            offset,
+            order_clause,
+        ))
     }
 
     fn format_table_reference(&self, database: &str, schema: Option<&str>, table: &str) -> String {
@@ -2825,12 +3543,293 @@ ORDER BY name;"#
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::executor::{ExecOptions, QueryResult, SqlSource};
     use crate::plugin::DatabasePlugin;
     use crate::plugin_manifest::{DatabaseActionId, DatabaseFormKind};
     use crate::types::{
         ColumnDefinition, ForeignKeyDefinition, IndexDefinition, TableDesign, TableOptions,
     };
     use std::collections::HashMap;
+    use std::sync::Mutex;
+    use tokio::sync::mpsc;
+
+    struct ExportDdlConnection {
+        config: DbConnectionConfig,
+        queries: Mutex<Vec<String>>,
+    }
+
+    impl ExportDdlConnection {
+        fn new() -> Self {
+            Self {
+                config: DbConnectionConfig {
+                    id: "mssql-export-ddl".to_string(),
+                    name: "SQL Server export DDL".to_string(),
+                    database_type: DatabaseType::MSSQL,
+                    host: "localhost".to_string(),
+                    port: 1433,
+                    username: "sa".to_string(),
+                    password: String::new(),
+                    credential_reference: None,
+                    database: Some("salesdb".to_string()),
+                    service_name: None,
+                    sid: None,
+                    workspace_id: None,
+                    proxy: None,
+                    extra_params: Default::default(),
+                },
+                queries: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn queries(&self) -> Vec<String> {
+            self.queries.lock().expect("queries mutex poisoned").clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DbConnection for ExportDdlConnection {
+        fn config(&self) -> &DbConnectionConfig {
+            &self.config
+        }
+
+        fn set_config_database(&mut self, database: Option<String>) {
+            self.config.database = database;
+        }
+
+        async fn connect(&mut self) -> Result<(), DbError> {
+            Ok(())
+        }
+
+        async fn disconnect(&mut self) -> Result<(), DbError> {
+            Ok(())
+        }
+
+        async fn execute(
+            &self,
+            _plugin: &dyn DatabasePlugin,
+            _script: &str,
+            _options: ExecOptions,
+        ) -> Result<Vec<SqlResult>, DbError> {
+            Err(DbError::query("execute should not be used by export tests"))
+        }
+
+        async fn query(&self, query: &str) -> Result<SqlResult, DbError> {
+            self.queries
+                .lock()
+                .expect("queries mutex poisoned")
+                .push(query.to_string());
+
+            let rows = if query.contains("sys.computed_columns") {
+                vec![
+                    vec![
+                        Some("1".to_string()),
+                        Some("tenant_id".to_string()),
+                        Some("bigint".to_string()),
+                        Some("0".to_string()),
+                        Some("1".to_string()),
+                        Some("100".to_string()),
+                        Some("5".to_string()),
+                        Some("0".to_string()),
+                        None,
+                        Some("0".to_string()),
+                        None,
+                        None,
+                        Some("Tenant identifier".to_string()),
+                    ],
+                    vec![
+                        Some("2".to_string()),
+                        Some("order_id".to_string()),
+                        Some("int".to_string()),
+                        Some("0".to_string()),
+                        Some("0".to_string()),
+                        None,
+                        None,
+                        Some("0".to_string()),
+                        None,
+                        Some("0".to_string()),
+                        Some("DF_orders_order_id".to_string()),
+                        Some("((0))".to_string()),
+                        None,
+                    ],
+                    vec![
+                        Some("3".to_string()),
+                        Some("total".to_string()),
+                        None,
+                        Some("1".to_string()),
+                        Some("0".to_string()),
+                        None,
+                        None,
+                        Some("1".to_string()),
+                        Some("([quantity]*[unit_price])".to_string()),
+                        Some("1".to_string()),
+                        None,
+                        None,
+                        None,
+                    ],
+                    vec![
+                        Some("4".to_string()),
+                        Some("note".to_string()),
+                        Some("nvarchar(200)".to_string()),
+                        Some("1".to_string()),
+                        Some("0".to_string()),
+                        None,
+                        None,
+                        Some("0".to_string()),
+                        None,
+                        Some("0".to_string()),
+                        None,
+                        None,
+                        Some("Customer's note".to_string()),
+                    ],
+                    vec![
+                        Some("5".to_string()),
+                        Some("status".to_string()),
+                        Some("int".to_string()),
+                        Some("0".to_string()),
+                        Some("0".to_string()),
+                        None,
+                        None,
+                        Some("0".to_string()),
+                        None,
+                        Some("0".to_string()),
+                        None,
+                        None,
+                        None,
+                    ],
+                ]
+            } else if query.contains("sys.key_constraints") {
+                vec![
+                    vec![
+                        Some("PK_orders".to_string()),
+                        Some("PK".to_string()),
+                        Some("NONCLUSTERED".to_string()),
+                        Some("1".to_string()),
+                        Some("tenant_id".to_string()),
+                        Some("0".to_string()),
+                    ],
+                    vec![
+                        Some("PK_orders".to_string()),
+                        Some("PK".to_string()),
+                        Some("NONCLUSTERED".to_string()),
+                        Some("2".to_string()),
+                        Some("order_id".to_string()),
+                        Some("1".to_string()),
+                    ],
+                    vec![
+                        Some("UQ_orders_note".to_string()),
+                        Some("UQ".to_string()),
+                        Some("NONCLUSTERED".to_string()),
+                        Some("1".to_string()),
+                        Some("tenant_id".to_string()),
+                        Some("0".to_string()),
+                    ],
+                    vec![
+                        Some("UQ_orders_note".to_string()),
+                        Some("UQ".to_string()),
+                        Some("NONCLUSTERED".to_string()),
+                        Some("2".to_string()),
+                        Some("note".to_string()),
+                        Some("0".to_string()),
+                    ],
+                ]
+            } else if query.contains("sys.foreign_keys") {
+                vec![
+                    vec![
+                        Some("FK_orders_customer".to_string()),
+                        Some("1".to_string()),
+                        Some("tenant_id".to_string()),
+                        Some("crm".to_string()),
+                        Some("customers".to_string()),
+                        Some("tenant_id".to_string()),
+                        Some("CASCADE".to_string()),
+                        Some("NO_ACTION".to_string()),
+                    ],
+                    vec![
+                        Some("FK_orders_customer".to_string()),
+                        Some("2".to_string()),
+                        Some("order_id".to_string()),
+                        Some("crm".to_string()),
+                        Some("customers".to_string()),
+                        Some("customer_order_id".to_string()),
+                        Some("CASCADE".to_string()),
+                        Some("NO_ACTION".to_string()),
+                    ],
+                ]
+            } else if query.contains("sys.check_constraints") {
+                vec![vec![
+                    Some("CK_orders_status".to_string()),
+                    Some("([status]>=(0))".to_string()),
+                ]]
+            } else if query.contains("ep.minor_id = 0") {
+                vec![vec![Some("Customer's orders".to_string())]]
+            } else if query.contains("i.is_unique_constraint = 0") {
+                vec![
+                    vec![
+                        Some("IX_orders_clustered".to_string()),
+                        Some("0".to_string()),
+                        Some("CLUSTERED".to_string()),
+                        None,
+                        Some("1".to_string()),
+                        Some("status".to_string()),
+                        Some("0".to_string()),
+                        Some("0".to_string()),
+                    ],
+                    vec![
+                        Some("IX_orders_lookup".to_string()),
+                        Some("1".to_string()),
+                        Some("NONCLUSTERED".to_string()),
+                        Some("([status]>(0))".to_string()),
+                        Some("1".to_string()),
+                        Some("order_id".to_string()),
+                        Some("1".to_string()),
+                        Some("0".to_string()),
+                    ],
+                    vec![
+                        Some("IX_orders_lookup".to_string()),
+                        Some("1".to_string()),
+                        Some("NONCLUSTERED".to_string()),
+                        Some("([status]>(0))".to_string()),
+                        Some("2".to_string()),
+                        Some("note".to_string()),
+                        Some("0".to_string()),
+                        Some("1".to_string()),
+                    ],
+                ]
+            } else {
+                return Err(DbError::query(format!(
+                    "unexpected SQL Server export query: {query}"
+                )));
+            };
+
+            Ok(SqlResult::Query(QueryResult {
+                sql: query.to_string(),
+                columns: vec![],
+                column_meta: vec![],
+                rows,
+                binary_cells: vec![],
+                elapsed_ms: 0,
+                ..Default::default()
+            }))
+        }
+
+        async fn current_database(&self) -> Result<Option<String>, DbError> {
+            Ok(self.config.database.clone())
+        }
+
+        async fn switch_database(&self, _database: &str) -> Result<(), DbError> {
+            Ok(())
+        }
+
+        async fn execute_streaming(
+            &self,
+            _plugin: &dyn DatabasePlugin,
+            _source: SqlSource,
+            _options: ExecOptions,
+            _sender: mpsc::Sender<crate::connection::StreamingProgress>,
+        ) -> Result<(), DbError> {
+            Ok(())
+        }
+    }
 
     fn create_plugin() -> MsSqlPlugin {
         MsSqlPlugin::new()
@@ -2866,6 +3865,57 @@ mod tests {
         assert_eq!(plugin.quote_identifier("table_name"), "[table_name]");
         assert_eq!(plugin.quote_identifier("column"), "[column]");
         assert_eq!(plugin.quote_identifier("col]umn"), "[col]]umn]");
+    }
+
+    #[tokio::test]
+    async fn export_table_create_sql_preserves_sql_server_metadata() {
+        let connection = ExportDdlConnection::new();
+        let ddl = create_plugin()
+            .export_table_create_sql(&connection, "salesdb", Some("app"), "orders")
+            .await
+            .expect("SQL Server DDL export should succeed");
+
+        assert!(ddl.starts_with("CREATE TABLE [app].[orders]"));
+        assert!(ddl.contains("[tenant_id] bigint IDENTITY(100,5) NOT NULL"));
+        assert!(
+            ddl.contains("[order_id] int NOT NULL CONSTRAINT [DF_orders_order_id] DEFAULT ((0))")
+        );
+        assert!(ddl.contains("[total] AS ([quantity]*[unit_price]) PERSISTED"));
+        assert!(ddl.contains(
+            "CONSTRAINT [PK_orders] PRIMARY KEY NONCLUSTERED ([tenant_id] ASC, [order_id] DESC)"
+        ));
+        assert!(ddl.contains(
+            "CONSTRAINT [UQ_orders_note] UNIQUE NONCLUSTERED ([tenant_id] ASC, [note] ASC)"
+        ));
+        assert!(ddl.contains(
+            "CONSTRAINT [FK_orders_customer] FOREIGN KEY ([tenant_id], [order_id]) REFERENCES [crm].[customers] ([tenant_id], [customer_order_id]) ON DELETE CASCADE ON UPDATE NO ACTION"
+        ));
+        assert!(ddl.contains("CONSTRAINT [CK_orders_status] CHECK ([status]>=(0))"));
+        assert!(ddl.contains("@level0name=N'app'"));
+        assert!(ddl.contains("@level1name=N'orders'"));
+        assert!(ddl.contains("@value=N'Customer''s orders'"));
+        assert!(ddl.contains("@level2name=N'note'"));
+        assert!(ddl.contains("@value=N'Customer''s note'"));
+        assert!(ddl.contains(
+            "CREATE CLUSTERED INDEX [IX_orders_clustered] ON [app].[orders] ([status] ASC)"
+        ));
+        assert!(ddl.contains(
+            "CREATE UNIQUE NONCLUSTERED INDEX [IX_orders_lookup] ON [app].[orders] ([order_id] DESC) INCLUDE ([note]) WHERE ([status]>(0))"
+        ));
+        assert!(ddl.contains(");\nEXEC sys.sp_addextendedproperty"));
+        assert!(
+            !ddl.ends_with(';'),
+            "format handler owns the final script semicolon"
+        );
+
+        let queries = connection.queries();
+        assert_eq!(queries.len(), 6);
+        assert!(queries.iter().all(|query| query.contains("[salesdb].sys.")));
+        let index_query = queries
+            .iter()
+            .find(|query| query.contains("i.is_unique_constraint = 0"))
+            .expect("ordinary index metadata query should be executed");
+        assert!(index_query.contains("i.is_primary_key = 0"));
     }
 
     #[test]
@@ -2929,6 +3979,232 @@ mod tests {
         assert_eq!(
             plugin.format_pagination(500, 0, ""),
             " ORDER BY (SELECT NULL) OFFSET 0 ROWS FETCH NEXT 500 ROWS ONLY"
+        );
+    }
+
+    /// 只回答兼容级别探测的假连接，用于分页能力分流测试。
+    struct PaginationProbeConnection {
+        config: DbConnectionConfig,
+        compatibility_level: Option<&'static str>,
+    }
+
+    impl PaginationProbeConnection {
+        fn new(compatibility_level: Option<&'static str>) -> Self {
+            Self {
+                config: DbConnectionConfig {
+                    id: "mssql-pagination-probe".to_string(),
+                    name: "SQL Server pagination probe".to_string(),
+                    database_type: DatabaseType::MSSQL,
+                    host: "localhost".to_string(),
+                    port: 1433,
+                    username: "sa".to_string(),
+                    password: String::new(),
+                    credential_reference: None,
+                    database: Some("legacy_compat".to_string()),
+                    service_name: None,
+                    sid: None,
+                    workspace_id: None,
+                    proxy: None,
+                    extra_params: Default::default(),
+                },
+                compatibility_level,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DbConnection for PaginationProbeConnection {
+        fn config(&self) -> &DbConnectionConfig {
+            &self.config
+        }
+
+        fn set_config_database(&mut self, database: Option<String>) {
+            self.config.database = database;
+        }
+
+        async fn connect(&mut self) -> Result<(), DbError> {
+            Ok(())
+        }
+
+        async fn disconnect(&mut self) -> Result<(), DbError> {
+            Ok(())
+        }
+
+        async fn execute(
+            &self,
+            _plugin: &dyn DatabasePlugin,
+            _script: &str,
+            _options: ExecOptions,
+        ) -> Result<Vec<SqlResult>, DbError> {
+            Err(DbError::query(
+                "execute should not be used by pagination tests",
+            ))
+        }
+
+        async fn query(&self, query: &str) -> Result<SqlResult, DbError> {
+            let Some(compatibility_level) = self.compatibility_level else {
+                return Err(DbError::query("compatibility probe denied"));
+            };
+            assert!(
+                query.contains("compatibility_level"),
+                "unexpected probe query: {query}"
+            );
+            Ok(SqlResult::Query(QueryResult {
+                sql: query.to_string(),
+                columns: vec!["compatibility_level".to_string()],
+                column_meta: vec![],
+                rows: vec![vec![Some(compatibility_level.to_string())]],
+                binary_cells: vec![],
+                elapsed_ms: 0,
+                ..Default::default()
+            }))
+        }
+
+        async fn current_database(&self) -> Result<Option<String>, DbError> {
+            Ok(self.config.database.clone())
+        }
+
+        async fn switch_database(&self, _database: &str) -> Result<(), DbError> {
+            Ok(())
+        }
+
+        async fn execute_streaming(
+            &self,
+            _plugin: &dyn DatabasePlugin,
+            _source: SqlSource,
+            _options: ExecOptions,
+            _sender: mpsc::Sender<crate::connection::StreamingProgress>,
+        ) -> Result<(), DbError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn offset_fetch_requires_compatibility_level_110() {
+        assert_eq!(false, mssql_offset_fetch_supported(100));
+        assert_eq!(false, mssql_offset_fetch_supported(109));
+        assert_eq!(true, mssql_offset_fetch_supported(110));
+        assert_eq!(true, mssql_offset_fetch_supported(160));
+    }
+
+    #[test]
+    fn compatibility_probe_sql_escapes_database_name() {
+        assert_eq!(
+            "SELECT compatibility_level FROM sys.databases WHERE name = N'O''Brien'",
+            mssql_compatibility_level_sql("O'Brien")
+        );
+        assert_eq!(
+            "SELECT compatibility_level FROM sys.databases WHERE database_id = DB_ID()",
+            mssql_compatibility_level_sql("  ")
+        );
+    }
+
+    #[test]
+    fn legacy_pagination_wraps_row_number_without_offset_fetch() {
+        let query = mssql_legacy_paginated_query(
+            "SELECT * FROM [sales].[dbo].[orders] WHERE [status] = 'open'",
+            25,
+            50,
+            " ORDER BY [id] DESC",
+        );
+
+        let expected = concat!(
+            "SELECT * FROM (SELECT *, ROW_NUMBER() OVER (ORDER BY [id] DESC) AS ",
+            "[__navop_pagination_rownum__] FROM (SELECT * FROM [sales].[dbo].[orders] ",
+            "WHERE [status] = 'open') AS [navop_pagination_source]) AS ",
+            "[navop_pagination_page] WHERE [__navop_pagination_rownum__] BETWEEN 51 AND 75 ",
+            "ORDER BY [__navop_pagination_rownum__]",
+        );
+        assert_eq!(expected, query.sql);
+        assert_eq!(false, query.sql.contains("OFFSET"));
+        assert_eq!(false, query.sql.contains("FETCH NEXT"));
+    }
+
+    #[test]
+    fn legacy_pagination_without_order_uses_arbitrary_order() {
+        let query = mssql_legacy_paginated_query("SELECT * FROM [orders]", 10, 0, "");
+
+        assert_eq!(
+            true,
+            query
+                .sql
+                .contains("ROW_NUMBER() OVER (ORDER BY (SELECT NULL))")
+        );
+        assert_eq!(
+            true,
+            query
+                .sql
+                .contains("WHERE [__navop_pagination_rownum__] BETWEEN 1 AND 10")
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_compatibility_level_uses_row_number_pagination() {
+        let plugin = create_plugin();
+        let connection = PaginationProbeConnection::new(Some("100"));
+
+        assert_eq!(
+            false,
+            plugin
+                .supports_offset_fetch_pagination(&connection, "legacy_compat")
+                .await
+                .expect("compatibility probe should succeed")
+        );
+
+        let query = plugin
+            .paginated_query_for_connection(
+                &connection,
+                "legacy_compat",
+                "SELECT * FROM [sales].[dbo].[orders]",
+                25,
+                0,
+                " ORDER BY [id]",
+            )
+            .await
+            .expect("legacy pagination should be available");
+
+        assert_eq!(
+            true,
+            query.sql.contains("ROW_NUMBER() OVER (ORDER BY [id])")
+        );
+        assert_eq!(true, query.sql.contains("BETWEEN 1 AND 25"));
+        assert_eq!(false, query.sql.contains("FETCH NEXT"));
+    }
+
+    #[tokio::test]
+    async fn modern_compatibility_level_keeps_offset_fetch() {
+        let plugin = create_plugin();
+        let connection = PaginationProbeConnection::new(Some("150"));
+
+        let query = plugin
+            .paginated_query_for_connection(
+                &connection,
+                "legacy_compat",
+                "SELECT * FROM [sales].[dbo].[orders]",
+                25,
+                50,
+                " ORDER BY [id]",
+            )
+            .await
+            .expect("offset fetch pagination should be available");
+
+        assert_eq!(
+            "SELECT * FROM [sales].[dbo].[orders] ORDER BY [id] OFFSET 50 ROWS FETCH NEXT 25 ROWS ONLY",
+            query.sql
+        );
+    }
+
+    #[tokio::test]
+    async fn compatibility_probe_failure_keeps_offset_fetch() {
+        let plugin = create_plugin();
+        let connection = PaginationProbeConnection::new(None);
+
+        assert_eq!(
+            true,
+            plugin
+                .supports_offset_fetch_pagination(&connection, "legacy_compat")
+                .await
+                .expect("probe failure must not fail table data loading")
         );
     }
 
@@ -3267,6 +4543,7 @@ mod tests {
                 name: "fk_order_items_order".to_string(),
                 columns: vec!["order_id".to_string()],
                 ref_table: "orders".to_string(),
+                ref_schema: None,
                 ref_columns: vec!["id".to_string()],
                 on_delete: "CASCADE".to_string(),
                 on_update: "NO ACTION".to_string(),
@@ -3481,6 +4758,7 @@ mod tests {
                 name: "fk_order_items_legacy".to_string(),
                 columns: vec!["legacy_order_id".to_string()],
                 ref_table: "orders".to_string(),
+                ref_schema: None,
                 ref_columns: vec!["id".to_string()],
                 on_delete: String::new(),
                 on_update: String::new(),
@@ -3499,6 +4777,7 @@ mod tests {
                 name: "fk_order_items_order".to_string(),
                 columns: vec!["order_id".to_string()],
                 ref_table: "orders".to_string(),
+                ref_schema: None,
                 ref_columns: vec!["id".to_string()],
                 on_delete: "CASCADE".to_string(),
                 on_update: "NO ACTION".to_string(),

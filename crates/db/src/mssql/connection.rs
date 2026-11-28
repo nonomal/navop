@@ -2,8 +2,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use async_trait::async_trait;
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime};
 use one_core::storage::DbConnectionConfig;
-use tiberius::{AuthMethod, Client, ColumnType, Config, Row};
+use tiberius::{AuthMethod, Client, ColumnType, Config, Row, Uuid};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc;
@@ -13,11 +14,67 @@ use tracing::{debug, error, info};
 use crate::connection::{DbConnection, DbError, StreamingProgress};
 use crate::executor::{
     BinaryCell, ExecOptions, ExecResult, QueryColumnMeta, QueryResult, SqlErrorInfo, SqlResult,
-    SqlSource, apply_query_max_rows,
+    SqlSource,
 };
 use crate::ssh_tunnel::resolve_connection_target;
+use crate::types::FieldType;
 use crate::{DatabasePlugin, format_message, truncate_str};
 use connection_tunnel::TunnelGuard;
+use db_value::{
+    CellState, ColumnDescriptor, DbValue, FloatWidth, Nullability, RawPayload, RawRepresentation,
+    ResultBatch, ResultRow,
+};
+
+/// MSSQL 标量类型对应的 typed 解码目标。
+///
+/// TDS 对可空列使用变长包装类型：可空 `bit` 走 `BITN`、可空 `int` 走 `INTN`、
+/// 可空 `float` 走 `FLOATN` 等。系统目录视图里的 `is_nullable`、`is_unique`
+/// 这类列几乎都是可空 `bit`，因此变长包装类型必须与定长类型一起建模，否则
+/// 列/索引元数据读取会因为单个单元格无法解码而整条失败。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MssqlScalarDecoder {
+    Bit,
+    Null,
+    Int1,
+    Int2,
+    Int4,
+    Int8,
+    Money,
+    Float4,
+    Float8,
+    Guid,
+    Decimal,
+    DateTime,
+    Date,
+    Time,
+    DateTimeOffset,
+}
+
+impl MssqlScalarDecoder {
+    /// 未建模类型（如 `Udt`、`SSVariant`）返回 `None`，由调用方标为 `Undecoded`。
+    fn for_column_type(column_type: ColumnType) -> Option<Self> {
+        use ColumnType::*;
+        Some(match column_type {
+            Bit | Bitn => Self::Bit,
+            Null => Self::Null,
+            Int1 => Self::Int1,
+            Int2 => Self::Int2,
+            Int4 => Self::Int4,
+            // `Intn` 只会在不常见列宽下出现，按最宽整数兜底。
+            Int8 | Intn => Self::Int8,
+            Money | Money4 => Self::Money,
+            Float4 => Self::Float4,
+            Float8 | Floatn => Self::Float8,
+            Guid => Self::Guid,
+            Decimaln | Numericn => Self::Decimal,
+            Datetime | Datetimen | Datetime2 => Self::DateTime,
+            Daten => Self::Date,
+            Timen => Self::Time,
+            DatetimeOffsetn => Self::DateTimeOffset,
+            _ => return None,
+        })
+    }
+}
 
 pub struct MssqlDbConnection {
     config: DbConnectionConfig,
@@ -85,6 +142,268 @@ impl MssqlDbConnection {
             })
     }
 
+    fn is_character_column_type(column_type: ColumnType) -> bool {
+        matches!(
+            column_type,
+            ColumnType::BigVarChar
+                | ColumnType::BigChar
+                | ColumnType::NVarchar
+                | ColumnType::NChar
+                | ColumnType::Text
+                | ColumnType::NText
+                | ColumnType::Xml
+        )
+    }
+
+    fn is_binary_column_type(column_type: ColumnType) -> bool {
+        matches!(
+            column_type,
+            ColumnType::BigVarBin | ColumnType::BigBinary | ColumnType::Image
+        )
+    }
+
+    /// 处理 `try_get` 的解码结果:成功值、SQL NULL 与解码失败严格分开。
+    fn try_cell<T>(
+        result: tiberius::Result<Option<T>>,
+        native_type: ColumnType,
+        to_value: impl FnOnce(T) -> (DbValue, String),
+    ) -> (CellState, Option<String>) {
+        match result {
+            Ok(Some(value)) => {
+                let (typed, display) = to_value(value);
+                (CellState::Decoded(typed), Some(display))
+            }
+            Ok(None) => (CellState::Decoded(DbValue::Null), None),
+            Err(error) => Self::decode_failure(native_type, None, error.to_string()),
+        }
+    }
+
+    fn decode_failure(
+        native_type: ColumnType,
+        raw: Option<Vec<u8>>,
+        diagnostic: String,
+    ) -> (CellState, Option<String>) {
+        let type_name = format!("{native_type:?}");
+        let display = match &raw {
+            Some(bytes) => format!("0x{}", hex::encode(bytes)),
+            None => format!("<{type_name} decode error>"),
+        };
+        (
+            CellState::DecodeError {
+                native_type: type_name,
+                raw: raw.map(|bytes| RawPayload {
+                    bytes,
+                    representation: RawRepresentation::DatabaseValueBytes,
+                }),
+                diagnostic,
+            },
+            Some(display),
+        )
+    }
+
+    /// 按 Tiberius 列类型分派解码:binary/text 由列类型决定,不再靠字节内容猜测。
+    fn extract_cell(
+        row: &Row,
+        index: usize,
+        column_type: ColumnType,
+    ) -> (CellState, Option<String>) {
+        if Self::is_binary_column_type(column_type) {
+            return match row.try_get::<&[u8], _>(index) {
+                Ok(Some(bytes)) => {
+                    let bytes = bytes.to_vec();
+                    (
+                        CellState::Decoded(DbValue::Binary(bytes.clone())),
+                        Some(format!("0x{}", hex::encode(bytes))),
+                    )
+                }
+                Ok(None) => (CellState::Decoded(DbValue::Null), None),
+                Err(error) => Self::decode_failure(column_type, None, error.to_string()),
+            };
+        }
+
+        if matches!(column_type, ColumnType::Xml) {
+            return match row.try_get::<&tiberius::xml::XmlData, _>(index) {
+                Ok(Some(xml)) => {
+                    let text = xml.as_ref().to_string();
+                    (CellState::Decoded(DbValue::Text(text.clone())), Some(text))
+                }
+                Ok(None) => (CellState::Decoded(DbValue::Null), None),
+                Err(error) => Self::decode_failure(column_type, None, error.to_string()),
+            };
+        }
+
+        if Self::is_character_column_type(column_type) {
+            return match row.try_get::<&str, _>(index) {
+                Ok(Some(text)) => {
+                    let text = text.to_string();
+                    (CellState::Decoded(DbValue::Text(text.clone())), Some(text))
+                }
+                Ok(None) => (CellState::Decoded(DbValue::Null), None),
+                Err(error) => match row.try_get::<&[u8], _>(index) {
+                    Ok(Some(bytes)) => {
+                        Self::decode_failure(column_type, Some(bytes.to_vec()), error.to_string())
+                    }
+                    _ => Self::decode_failure(column_type, None, error.to_string()),
+                },
+            };
+        }
+
+        let Some(decoder) = MssqlScalarDecoder::for_column_type(column_type) else {
+            // 未建模类型:保留 legacy 显示,typed 明确 Undecoded,不伪装成值。
+            let display = Self::extract_value(row, index);
+            return (
+                CellState::Undecoded {
+                    native_type: format!("{column_type:?}"),
+                    raw: None,
+                    reason: "no typed decoder for this MSSQL column type".to_string(),
+                },
+                display,
+            );
+        };
+
+        match decoder {
+            MssqlScalarDecoder::Bit => {
+                Self::try_cell(row.try_get::<bool, _>(index), column_type, |v| {
+                    (DbValue::Bool(v), v.to_string())
+                })
+            }
+            MssqlScalarDecoder::Null => (CellState::Decoded(DbValue::Null), None),
+            MssqlScalarDecoder::Int1 => {
+                Self::try_cell(row.try_get::<u8, _>(index), column_type, |v| {
+                    let s = v.to_string();
+                    (DbValue::Integer(s.clone()), s)
+                })
+            }
+            MssqlScalarDecoder::Int2 => {
+                Self::try_cell(row.try_get::<i16, _>(index), column_type, |v| {
+                    let s = v.to_string();
+                    (DbValue::Integer(s.clone()), s)
+                })
+            }
+            MssqlScalarDecoder::Int4 => {
+                Self::try_cell(row.try_get::<i32, _>(index), column_type, |v| {
+                    let s = v.to_string();
+                    (DbValue::Integer(s.clone()), s)
+                })
+            }
+            MssqlScalarDecoder::Int8 => {
+                Self::try_cell(row.try_get::<i64, _>(index), column_type, |v| {
+                    let s = v.to_string();
+                    (DbValue::Integer(s.clone()), s)
+                })
+            }
+            // Driver limitation: tiberius decodes TDS money as `ColumnData::F64`
+            // after already losing the exact scaled integer, so large money values
+            // cannot be recovered with full precision here. Kept as Decimal text
+            // for display; not claimed as exact.
+            MssqlScalarDecoder::Money => {
+                Self::try_cell(row.try_get::<f64, _>(index), column_type, |v| {
+                    let s = v.to_string();
+                    (DbValue::Decimal(s.clone()), s)
+                })
+            }
+            MssqlScalarDecoder::Float4 => {
+                Self::try_cell(row.try_get::<f32, _>(index), column_type, |v| {
+                    let s = v.to_string();
+                    (
+                        DbValue::Float {
+                            value: s.clone(),
+                            width: FloatWidth::F32,
+                        },
+                        s,
+                    )
+                })
+            }
+            MssqlScalarDecoder::Float8 => {
+                Self::try_cell(row.try_get::<f64, _>(index), column_type, |v| {
+                    let s = v.to_string();
+                    (
+                        DbValue::Float {
+                            value: s.clone(),
+                            width: FloatWidth::F64,
+                        },
+                        s,
+                    )
+                })
+            }
+            MssqlScalarDecoder::Guid => {
+                Self::try_cell(row.try_get::<Uuid, _>(index), column_type, |v| {
+                    let s = v.to_string();
+                    (DbValue::Uuid(s.clone()), s)
+                })
+            }
+            MssqlScalarDecoder::Decimal => Self::try_cell(
+                row.try_get::<tiberius::numeric::Numeric, _>(index),
+                column_type,
+                |v| {
+                    let s = v.to_string();
+                    (DbValue::Decimal(s.clone()), s)
+                },
+            ),
+            MssqlScalarDecoder::DateTime => {
+                Self::try_cell(row.try_get::<NaiveDateTime, _>(index), column_type, |v| {
+                    let s = v.format("%Y-%m-%d %H:%M:%S").to_string();
+                    (DbValue::DateTime(s.clone()), s)
+                })
+            }
+            MssqlScalarDecoder::Date => {
+                Self::try_cell(row.try_get::<NaiveDate, _>(index), column_type, |v| {
+                    let s = v.format("%Y-%m-%d").to_string();
+                    (DbValue::Date(s.clone()), s)
+                })
+            }
+            MssqlScalarDecoder::Time => {
+                Self::try_cell(row.try_get::<NaiveTime, _>(index), column_type, |v| {
+                    let s = v.format("%H:%M:%S%.f").to_string();
+                    (DbValue::Time(s.clone()), s)
+                })
+            }
+            MssqlScalarDecoder::DateTimeOffset => Self::try_cell(
+                row.try_get::<DateTime<FixedOffset>, _>(index),
+                column_type,
+                |v| {
+                    let s = v.format("%Y-%m-%d %H:%M:%S%.f%:z").to_string();
+                    (DbValue::DateTime(s.clone()), s)
+                },
+            ),
+        }
+    }
+
+    fn build_descriptors(columns: &[String], column_types: &[String]) -> Vec<ColumnDescriptor> {
+        columns
+            .iter()
+            .zip(column_types.iter())
+            .enumerate()
+            .map(|(index, (name, db_type))| ColumnDescriptor {
+                id: format!("column:{index}"),
+                label: name.clone(),
+                native_type: db_type.clone(),
+                logical_type: format!("{:?}", FieldType::from_db_type(db_type)),
+                nullable: Nullability::Unknown,
+                charset: None,
+                collation: None,
+                precision: None,
+                scale: None,
+            })
+            .collect()
+    }
+
+    fn collect_binary_cells(rows: &[ResultRow]) -> Vec<BinaryCell> {
+        let mut binary_cells = Vec::new();
+        for (row_index, row) in rows.iter().enumerate() {
+            for (column_index, cell) in row.cells.iter().enumerate() {
+                if let CellState::Decoded(DbValue::Binary(bytes)) = cell {
+                    binary_cells.push(BinaryCell {
+                        row_index,
+                        column_index,
+                        bytes: bytes.clone(),
+                    });
+                }
+            }
+        }
+        binary_cells
+    }
+
     fn build_query_result(
         columns: Vec<String>,
         column_types: Vec<String>,
@@ -104,40 +423,50 @@ impl MssqlDbConnection {
             .zip(column_types.iter())
             .map(|(name, db_type)| QueryColumnMeta::new(name.clone(), db_type.clone()))
             .collect();
+        let descriptors = Self::build_descriptors(&columns, &column_types);
 
-        let mut binary_cells = Vec::new();
-        let all_rows: Vec<Vec<Option<String>>> = rows
+        let (cells_rows, display_rows): (Vec<Vec<CellState>>, Vec<Vec<Option<String>>>) = rows
             .iter()
-            .enumerate()
-            .map(|(row_index, row)| {
-                (0..columns.len())
-                    .map(|i| {
-                        if matches!(
-                            row.columns()[i].column_type(),
-                            ColumnType::BigVarBin | ColumnType::BigBinary | ColumnType::Image
-                        ) {
-                            if let Some(bytes) = row.try_get::<&[u8], _>(i).ok().flatten() {
-                                binary_cells.push(BinaryCell {
-                                    row_index,
-                                    column_index: i,
-                                    bytes: bytes.to_vec(),
-                                });
-                                return Some(format!("0x{}", hex::encode(bytes)));
-                            }
-                        }
-                        Self::extract_value(row, i)
-                    })
-                    .collect()
+            .map(|row| {
+                let mut cells = Vec::with_capacity(columns.len());
+                let mut display = Vec::with_capacity(columns.len());
+                for i in 0..columns.len() {
+                    let column_type = row.columns()[i].column_type();
+                    let (state, cell_display) = Self::extract_cell(row, i, column_type);
+                    cells.push(state);
+                    display.push(cell_display);
+                }
+                (cells, display)
             })
             .collect();
+
+        let batch_rows = cells_rows
+            .into_iter()
+            .enumerate()
+            .map(|(row_index, cells)| ResultRow {
+                id: row_index as u64,
+                cells,
+            })
+            .collect::<Vec<_>>();
+        let binary_cells = Self::collect_binary_cells(&batch_rows);
+        let typed_batch = match ResultBatch::try_new(0, descriptors, batch_rows, true) {
+            Ok(batch) => Arc::new(batch),
+            Err(error) => {
+                return SqlResult::Error(SqlErrorInfo {
+                    sql,
+                    message: format!("failed to build typed result batch: {error}"),
+                });
+            }
+        };
 
         SqlResult::Query(QueryResult {
             sql,
             columns,
             column_meta,
-            rows: all_rows,
+            rows: display_rows,
             binary_cells,
             elapsed_ms,
+            typed_batch: Some(typed_batch),
         })
     }
 
@@ -240,6 +569,149 @@ impl MssqlDbConnection {
                 }))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nullable_tds_wrapped_types_have_typed_decoders() {
+        // 回归：可空列会让 TDS 换成变长包装类型，例如系统目录里的
+        // `is_nullable` / `is_unique` 都是可空 `bit`（BITN）。缺这些分支时
+        // 单元格会落成 Undecoded，列/索引元数据读取整条失败。
+        let expected = [
+            (ColumnType::Bitn, MssqlScalarDecoder::Bit),
+            (ColumnType::Intn, MssqlScalarDecoder::Int8),
+            (ColumnType::Floatn, MssqlScalarDecoder::Float8),
+            (
+                ColumnType::DatetimeOffsetn,
+                MssqlScalarDecoder::DateTimeOffset,
+            ),
+            (ColumnType::Null, MssqlScalarDecoder::Null),
+        ];
+
+        for (column_type, decoder) in expected {
+            assert_eq!(
+                MssqlScalarDecoder::for_column_type(column_type),
+                Some(decoder),
+                "{column_type:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_length_types_map_to_their_decoders() {
+        let expected = [
+            (ColumnType::Bit, MssqlScalarDecoder::Bit),
+            (ColumnType::Int1, MssqlScalarDecoder::Int1),
+            (ColumnType::Int2, MssqlScalarDecoder::Int2),
+            (ColumnType::Int4, MssqlScalarDecoder::Int4),
+            (ColumnType::Int8, MssqlScalarDecoder::Int8),
+            (ColumnType::Money, MssqlScalarDecoder::Money),
+            (ColumnType::Money4, MssqlScalarDecoder::Money),
+            (ColumnType::Float4, MssqlScalarDecoder::Float4),
+            (ColumnType::Float8, MssqlScalarDecoder::Float8),
+            (ColumnType::Guid, MssqlScalarDecoder::Guid),
+            (ColumnType::Decimaln, MssqlScalarDecoder::Decimal),
+            (ColumnType::Numericn, MssqlScalarDecoder::Decimal),
+            (ColumnType::Datetime, MssqlScalarDecoder::DateTime),
+            (ColumnType::Datetimen, MssqlScalarDecoder::DateTime),
+            (ColumnType::Datetime2, MssqlScalarDecoder::DateTime),
+            (ColumnType::Daten, MssqlScalarDecoder::Date),
+            (ColumnType::Timen, MssqlScalarDecoder::Time),
+        ];
+
+        for (column_type, decoder) in expected {
+            assert_eq!(
+                MssqlScalarDecoder::for_column_type(column_type),
+                Some(decoder),
+                "{column_type:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unmodelled_types_stay_undecoded() {
+        // `Udt` / `SSVariant` 在驱动层就是未实现，保持 Undecoded 而不是伪装成值。
+        for column_type in [ColumnType::Udt, ColumnType::SSVariant] {
+            assert_eq!(MssqlScalarDecoder::for_column_type(column_type), None);
+        }
+    }
+
+    #[test]
+    fn fixed_and_variable_character_types_are_text() {
+        for column_type in [
+            ColumnType::BigChar,
+            ColumnType::BigVarChar,
+            ColumnType::NChar,
+            ColumnType::NVarchar,
+            ColumnType::Text,
+            ColumnType::NText,
+            ColumnType::Xml,
+        ] {
+            assert!(
+                MssqlDbConnection::is_character_column_type(column_type),
+                "{column_type:?}"
+            );
+        }
+
+        for column_type in [
+            ColumnType::BigBinary,
+            ColumnType::BigVarBin,
+            ColumnType::Image,
+        ] {
+            assert!(
+                !MssqlDbConnection::is_character_column_type(column_type),
+                "{column_type:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn binary_column_types_are_classified_as_binary() {
+        for column_type in [
+            ColumnType::BigBinary,
+            ColumnType::BigVarBin,
+            ColumnType::Image,
+        ] {
+            assert!(
+                MssqlDbConnection::is_binary_column_type(column_type),
+                "{column_type:?}"
+            );
+        }
+        for column_type in [
+            ColumnType::BigChar,
+            ColumnType::BigVarChar,
+            ColumnType::NVarchar,
+        ] {
+            assert!(
+                !MssqlDbConnection::is_binary_column_type(column_type),
+                "{column_type:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_failure_is_distinct_from_null_and_carries_raw_bytes() {
+        let (state, display) = MssqlDbConnection::decode_failure(
+            ColumnType::BigVarChar,
+            Some(b"\xFF\xFE".to_vec()),
+            "boom".into(),
+        );
+        assert_eq!(
+            state,
+            CellState::DecodeError {
+                native_type: "BigVarChar".to_string(),
+                raw: Some(RawPayload {
+                    bytes: b"\xFF\xFE".to_vec(),
+                    representation: RawRepresentation::DatabaseValueBytes,
+                }),
+                diagnostic: "boom".to_string(),
+            }
+        );
+        assert_eq!(display, Some("0xfffe".to_string()));
     }
 }
 
@@ -420,12 +892,7 @@ impl DbConnection for MssqlDbConnection {
                     idx + 1,
                     statements.len()
                 );
-                let sql_to_execute = apply_query_max_rows(
-                    plugin.name(),
-                    sql,
-                    options.max_rows,
-                    plugin.is_query_statement(sql),
-                );
+                let sql_to_execute = plugin.apply_query_max_rows(sql, options.max_rows);
                 let result = Self::execute_single(client, sql_to_execute.as_ref()).await?;
 
                 let is_error = result.is_error();
@@ -458,10 +925,9 @@ impl DbConnection for MssqlDbConnection {
         let client = guard.as_mut().ok_or(DbError::NotConnected)?;
         debug!("[MSSQL] Lock acquired");
 
-        debug!(
-            "[MSSQL] Executing query: {}",
-            &query[..query.len().min(100)]
-        );
+        // 按字节硬切会在预算落进汉字内部时让 `&str` panic，日志预览同样要夹边界。
+        let preview = &query[..query.floor_char_boundary(100.min(query.len()))];
+        debug!("[MSSQL] Executing query: {preview}");
         Self::execute_single(client, query).await
     }
 
@@ -561,12 +1027,7 @@ impl DbConnection for MssqlDbConnection {
                 current += 1;
                 debug!("[MSSQL] Streaming statement {}", current);
 
-                let sql_to_execute = apply_query_max_rows(
-                    plugin.name(),
-                    &sql,
-                    options.max_rows,
-                    plugin.is_query_statement(&sql),
-                );
+                let sql_to_execute = plugin.apply_query_max_rows(&sql, options.max_rows);
                 let result = match Self::execute_single(client, sql_to_execute.as_ref()).await {
                     Ok(r) => r,
                     Err(e) => {
@@ -645,12 +1106,7 @@ impl DbConnection for MssqlDbConnection {
                     let current = index + 1;
                     debug!("[MSSQL] Streaming statement {}/{}", current, total);
 
-                    let sql_to_execute = apply_query_max_rows(
-                        plugin.name(),
-                        &sql,
-                        options.max_rows,
-                        plugin.is_query_statement(&sql),
-                    );
+                    let sql_to_execute = plugin.apply_query_max_rows(&sql, options.max_rows);
                     let result = match Self::execute_single(client, sql_to_execute.as_ref()).await {
                         Ok(r) => r,
                         Err(e) => {

@@ -1,12 +1,12 @@
 [package]
 name = "ssh"
-version = "0.1.0"
+version = "0.15.2"
 publish.workspace = true
 edition.workspace = true
 
 [dependencies]
 # Async runtime
-tokio = { workspace = true, features = ["fs", "net", "io-util"] }
+tokio = { workspace = true, features = ["fs", "net", "io-util", "process"] }
 tokio-util.workspace = true
 async-trait = { workspace = true }
 anyhow = { workspace = true }
@@ -17,6 +17,7 @@ serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"
 hmac.workspace = true
+otp = { workspace = true }
 sha1 = "0.10"
 # SSH and SFTP
 russh.workspace = true
@@ -27,6 +28,8 @@ tokio-socks.workspace = true
 [dev-dependencies]
 rand_010 = { package = "rand", version = "0.10" }
 tokio = { workspace = true, features = ["test-util"] }
+base64 = "0.22"
+russh.workspace = true
 
 [lints]
 workspace = true

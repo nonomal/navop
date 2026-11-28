@@ -25,6 +25,22 @@ TerminalWorkspace:
     en: Cancel Split and Return to Tab Bar
     zh-CN: 取消分屏并返回标签栏
     zh-HK: 取消分屏並返回標籤列
+  tmux_split_failed:
+    en: "Failed to split tmux pane: %{error}"
+    zh-CN: "tmux 分屏失败：%{error}"
+    zh-HK: "tmux 分屏失敗：%{error}"
+  tmux_pane_tree:
+    en: tmux Panes
+    zh-CN: tmux 窗格
+    zh-HK: tmux 窗格
+  tmux_detached:
+    en: tmux control channel disconnected
+    zh-CN: tmux 控制通道已断开
+    zh-HK: tmux 控制通道已斷開
+  tmux_select_failed:
+    en: "Failed to switch tmux pane: %{error}"
+    zh-CN: "切换 tmux 窗格失败：%{error}"
+    zh-HK: "切換 tmux 窗格失敗：%{error}"
   close_title:
     en: Close Terminal Workspace?
     zh-CN: 关闭终端工作区？
@@ -185,6 +201,10 @@ SSH:
     en: Enter username
     zh-CN: 请输入用户名
     zh-HK: 請輸入用戶名
+  keychain:
+    en: Keychain
+    zh-CN: 钥匙串
+    zh-HK: 鑰匙圈
   save_username_desc:
     en: Save username
     zh-CN: 保存用户名
@@ -213,6 +233,14 @@ SSH:
     en: The password will not be saved. Enter it on the first connection and every manual reconnect.
     zh-CN: 密码不会保存；首次连接及每次手动重连时都需要重新输入。
     zh-HK: 密碼不會儲存；首次連線及每次手動重新連線時都需要重新輸入。
+  password_and_private_key:
+    en: Password + Private Key
+    zh-CN: 密码 + 密钥
+    zh-HK: 密碼 + 金鑰
+  password_and_private_key_hint:
+    en: The server asks for both a password and a private key. The actual order follows what the server requires.
+    zh-CN: 服务器要求同时提供密码与私钥（双因素）。实际认证顺序以服务器要求为准。
+    zh-HK: 伺服器要求同時提供密碼與私鑰（雙因素）。實際認證順序以伺服器要求為準。
   private_key:
     en: Private Key File
     zh-CN: 私钥文件
@@ -225,6 +253,10 @@ SSH:
     en: SSH Agent
     zh-CN: SSH Agent
     zh-HK: SSH Agent
+  pageant:
+    en: Pageant (Windows)
+    zh-CN: Pageant（Windows）
+    zh-HK: Pageant（Windows）
   auto_publickey:
     en: Auto Public Key
     zh-CN: 自动公钥认证
@@ -266,9 +298,9 @@ SSH:
     zh-CN: 启用
     zh-HK: 啟用
   keyboard_interactive_desc:
-    en: Allow Keyboard-Interactive prompts such as OTP, hardware tokens, and challenge-response.
-    zh-CN: 允许服务器通过 Keyboard-Interactive 请求 OTP、硬件令牌或质询响应。
-    zh-HK: 允許伺服器透過 Keyboard-Interactive 要求 OTP、硬件權杖或質詢回應。
+    en: Allow Keyboard-Interactive prompts such as OTP, hardware tokens, and challenge-response. Enable it when the server demands keyboard-interactive (MFA/OTP authentication); some switches deliver the normal password prompt this way, but most devices accept plain password authentication. If the server drops the connection during the keyboard-interactive exchange, navop retries once with password authentication.
+    zh-CN: 允许服务器通过 Keyboard-Interactive 请求 OTP、硬件令牌或质询响应。服务器要求 keyboard-interactive（二次认证/OTP）时请开启；部分交换机用它下发普通密码提示，但多数设备也支持普通密码认证。若服务器在 keyboard-interactive 往返中直接断开连接，navop 会自动改用密码认证重试一次。
+    zh-HK: 允許伺服器透過 Keyboard-Interactive 要求 OTP、硬體權杖或質詢回應。伺服器要求 keyboard-interactive（二次認證/OTP）時請開啟；部分交換器用它下發一般密碼提示，但多數設備也支援一般密碼認證。若伺服器在 keyboard-interactive 往返中直接中斷連線，navop 會自動改用密碼認證重試一次。
   terminal_encoding:
     en: Terminal Encoding
     zh-CN: 终端字符集
@@ -278,9 +310,9 @@ SSH:
     zh-CN: 终端类型
     zh-HK: 終端類型
   auto_publickey_hint:
-    en: Try SSH Agent first, then default private keys under ~/.ssh.
-    zh-CN: 将优先尝试 SSH Agent，若不可用则尝试 ~/.ssh 下的默认私钥。
-    zh-HK: 將優先嘗試 SSH Agent，若不可用則嘗試 ~/.ssh 下的預設私鑰。
+    en: Try available SSH agents first (including Pageant on Windows), then default private keys under ~/.ssh.
+    zh-CN: 将优先尝试可用的 SSH Agent（Windows 上包括 Pageant），再尝试 ~/.ssh 下的默认私钥。
+    zh-HK: 將優先嘗試可用的 SSH Agent（Windows 上包括 Pageant），再嘗試 ~/.ssh 下的預設私鑰。
   auto_publickey_next_step:
     en: Please load SSH Agent or switch to "Private Key" mode to specify a key file manually
     zh-CN: 请加载 SSH Agent，或切换为「私钥文件」模式手动指定私钥
@@ -306,9 +338,9 @@ SSH:
     zh-CN: 请等待远端 Shell 集成卸载完成后再保存。
     zh-HK: 請等待遠端 Shell 整合解除安裝完成後再儲存。
   workspace:
-    en: Workspace
-    zh-CN: 工作区
-    zh-HK: 工作區
+    en: Group
+    zh-CN: 分组
+    zh-HK: 分組
   validation_error:
     en: Please fill in all required fields
     zh-CN: 请填写所有必填字段
@@ -333,18 +365,14 @@ SSH:
     en: Auto follows the OS detected by a successful connection test
     zh-CN: 自动模式跟随测试连接探测到的系统类型，也可以手动固定图标
     zh-HK: 自動模式跟隨連線測試偵測到的系統類型，也可以手動固定圖標
-  icon:
-    en: Icon
-    zh-CN: 图标
-    zh-HK: 圖標
-  icon_auto:
-    en: Auto
-    zh-CN: 自动
-    zh-HK: 自動
-  icon_hint:
-    en: Auto follows the OS detected by a successful connection test
-    zh-CN: 自动模式跟随测试连接探测到的系统类型，也可以手动固定图标
-    zh-HK: 自動模式跟隨連線測試偵測到的系統類型，也可以手動固定圖標
+  icon_local:
+    en: Local image
+    zh-CN: 本地图片
+    zh-HK: 本機圖片
+  icon_select_file:
+    en: Select a local connection icon
+    zh-CN: 选择本地连接图标
+    zh-HK: 選擇本機連線圖標
   # 标签页
   tab_basic:
     en: Basic
@@ -362,6 +390,10 @@ SSH:
     en: Jump Server
     zh-CN: 跳板机
     zh-HK: 跳板機
+  tab_remote_files:
+    en: Remote Files
+    zh-CN: 远程文件
+    zh-HK: 遠端檔案
   tab_proxy:
     en: Proxy
     zh-CN: 代理设置
@@ -415,6 +447,31 @@ SSH:
     en: Jump server requires MFA. Fill in the dynamic field below, then test again.
     zh-CN: 跳板机要求 MFA。请填写下方动态字段后重新测试。
     zh-HK: 跳板機要求 MFA。請填寫下方動態字段後重新測試。
+  # 独立 SFTP 账户相关
+  sftp_account:
+    en: Separate SFTP Account
+    zh-CN: 独立 SFTP 账户
+    zh-HK: 獨立 SFTP 賬戶
+  sftp_account_desc:
+    en: When enabled, SFTP transfers and remote file editing use this account while the SSH terminal keeps using the main account. Leave it disabled to share the SSH credentials.
+    zh-CN: 启用后，SFTP 传输与远程文件编辑使用该账户连接，SSH 终端仍使用主账户；关闭时 SFTP 与 SSH 共用一套凭据。
+    zh-HK: 啟用後，SFTP 傳輸與遠程文件編輯使用該賬戶連接，SSH 終端仍使用主賬戶；關閉時 SFTP 與 SSH 共用一套憑據。
+  sftp_username:
+    en: SFTP Username
+    zh-CN: SFTP 用户名
+    zh-HK: SFTP 用戶名
+  sftp_password:
+    en: SFTP Password
+    zh-CN: SFTP 密码
+    zh-HK: SFTP 密碼
+  open_mode_dual_pane:
+    en: Open Dual-Pane File View by Default
+    zh-CN: 默认打开双栏文件视图
+    zh-HK: 預設開啟雙欄檔案視圖
+  open_mode_dual_pane_desc:
+    en: When enabled, double-clicking or opening this connection in the background goes to the dual-pane SFTP file view instead of a terminal. You can still open a terminal from the right-click menu.
+    zh-CN: 启用后，双击或后台打开该连接时进入双栏 SFTP 文件视图而非终端；仍可通过右键菜单打开终端。
+    zh-HK: 啟用後，雙擊或後台開啟該連接時進入雙欄 SFTP 檔案視圖而非終端；仍可通過右鍵選單開啟終端。
   mfa_prompt_placeholder:
     en: MFA response
     zh-CN: MFA 响应
@@ -466,9 +523,17 @@ SSH:
     zh-CN: 允许旧版 SSH 算法
     zh-HK: 允許舊版 SSH 演算法
   allow_legacy_algorithms_desc:
-    en: Enable compatibility key-exchange algorithms for legacy SSH servers. Keep disabled unless the server requires them.
-    zh-CN: 为旧版 SSH 服务器启用兼容密钥交换算法。仅在服务器确有需要时开启。
-    zh-HK: 為舊版 SSH 伺服器啟用相容金鑰交換演算法。僅在伺服器確有需要時開啟。
+    en: Enable legacy key-exchange and host-key algorithms, including ssh-dss. Keep disabled unless the server requires them.
+    zh-CN: 启用旧版密钥交换和主机密钥算法，包括 ssh-dss。仅在服务器确有需要时开启。
+    zh-HK: 啟用舊版金鑰交換和主機金鑰演算法，包括 ssh-dss。僅在伺服器確有需要時開啟。
+  disable_shell_integration:
+    en: Disable Shell Integration
+    zh-CN: 禁用 Shell 集成
+    zh-HK: 停用 Shell 整合
+  disable_shell_integration_desc:
+    en: Skip the shell-integration probe and injection for this connection. Recommended for network devices (firewalls, switches) and industrial hosts that reject extra SSH channels. Loses prompt hook and command recording.
+    zh-CN: 连接时跳过 Shell 集成探测与注入。建议网络设备（防火墙、交换机等仅允许单个 SSH 会话）和工控主机开启。将失去提示符感知与命令记录。
+    zh-HK: 連線時跳過 Shell 整合探測與注入。建議網路設備（防火牆、交換器等僅允許單一 SSH 會話）和工控主機開啟。將失去提示符感知與命令記錄。
   # 初始化
   init_script:
     en: Init Script
@@ -486,14 +551,74 @@ SSH:
     en: Default working directory
     zh-CN: 默认工作目录
     zh-HK: 默認工作目錄
-  disable_shell_integration:
-    en: Disable Shell Integration
-    zh-CN: 禁用 Shell 集成
-    zh-HK: 禁用 Shell 集成
-  disable_shell_integration_desc:
-    en: Disable OSC shell hooks for future connections; command history, prompt status, working-directory tracking, and terminal/file-manager path sync will be unavailable. This does not remove remote files; use Uninstall below when cleanup is needed.
-    zh-CN: 后续连接将禁用 OSC Shell hook，无法使用命令历史、prompt 状态、工作目录跟踪及终端/文件管理器路径同步。此选项不会删除远端文件；需要清理时请点击下方“卸载”。
-    zh-HK: 後續連線將禁用 OSC Shell hook，無法使用命令歷史、prompt 狀態、工作目錄追蹤及終端/檔案管理器路徑同步。此選項不會刪除遠端檔案；需要清理時請點擊下方「解除安裝」。
+  sftp_default_directory:
+    en: SFTP Initial Directory
+    zh-CN: SFTP 初始目录
+    zh-HK: SFTP 初始目錄
+  sftp_default_directory_placeholder:
+    en: Directory to open when SFTP connects
+    zh-CN: SFTP 连接后打开的目录
+    zh-HK: SFTP 連接後打開的目錄
+  remote_file_protocol:
+    en: Remote file protocol
+    zh-CN: 远程文件协议
+    zh-HK: 遠端檔案協定
+  sftp:
+    en: SFTP
+    zh-CN: SFTP
+    zh-HK: SFTP
+  ftp:
+    en: FTP / FTPS
+    zh-CN: FTP / FTPS
+    zh-HK: FTP / FTPS
+  ftp_host:
+    en: FTP host
+    zh-CN: FTP 主机
+    zh-HK: FTP 主機
+  ftp_host_placeholder:
+    en: e.g. ftp.example.com
+    zh-CN: 例如 ftp.example.com
+    zh-HK: 例如 ftp.example.com
+  ftp_port:
+    en: FTP port
+    zh-CN: FTP 端口
+    zh-HK: FTP 埠
+  ftp_port_placeholder:
+    en: Default 21
+    zh-CN: 默认 21
+    zh-HK: 預設 21
+  ftp_username:
+    en: FTP username
+    zh-CN: FTP 用户名
+    zh-HK: FTP 使用者名稱
+  ftp_username_placeholder:
+    en: FTP login username
+    zh-CN: FTP 登录用户名
+    zh-HK: FTP 登入使用者名稱
+  ftp_password:
+    en: FTP password
+    zh-CN: FTP 密码
+    zh-HK: FTP 密碼
+  ftp_password_placeholder:
+    en: FTP login password
+    zh-CN: FTP 登录密码
+    zh-HK: FTP 登入密碼
+  ftp_passive_mode:
+    en: Passive mode
+    zh-CN: 被动模式
+    zh-HK: 被動模式
+  ftp_tls:
+    en: Explicit TLS (FTPS)
+    zh-CN: 显式 TLS (FTPS)
+    zh-HK: 顯式 TLS (FTPS)
+  ftp_credential:
+    en: FTP credential reference
+    zh-CN: FTP 凭据引用
+    zh-HK: FTP 憑證引用
+  ftp_not_supported:
+    en: This FTP operation is not supported
+    zh-CN: FTP 不支持此操作
+    zh-HK: FTP 不支援此操作
   x11_forwarding:
     en: X11 Forwarding
     zh-CN: X11 转发
@@ -502,6 +627,14 @@ SSH:
     en: Forward remote X11 graphical applications to the local X server. macOS requires XQuartz to be installed and running. Applies to new terminal sessions.
     zh-CN: 将远端 X11 图形应用转发到本机 X server。macOS 需要安装并启动 XQuartz。对新开的终端会话生效。
     zh-HK: 將遠端 X11 圖形應用轉發到本機 X server。macOS 需要安裝並啟動 XQuartz。對新開的終端工作階段生效。
+  forward_agent:
+    en: SSH Agent Forwarding
+    zh-CN: SSH Agent 转发
+    zh-HK: SSH Agent 轉發
+  forward_agent_desc:
+    en: Forward the local ssh-agent to the remote host (ForwardAgent), letting it authenticate to deeper hosts using your local keys. Applies to new terminal sessions.
+    zh-CN: 将本地 ssh-agent 转发给远端主机（ForwardAgent），使远端可代表你用本机私钥向更内层主机认证。对新开的终端会话生效。
+    zh-HK: 將本機 ssh-agent 轉發給遠端主機（ForwardAgent），使遠端可代表你用本機私鑰向更內層主機認證。對新開的終端工作階段生效。
   xquartz_not_installed:
     en: XQuartz was not detected. Install and start XQuartz before using X11 forwarding on macOS, then reconnect the SSH session.
     zh-CN: 未检测到 XQuartz。请先安装并启动 XQuartz，再重新建立 SSH 连接以使用 X11 转发。
@@ -511,29 +644,29 @@ SSH:
     zh-CN: X11 转发不可用：XQuartz 可能未安装、未运行，或 DISPLAY 授权尚未就绪。请安装或启动 XQuartz，然后重新建立 SSH 连接。
     zh-HK: X11 轉發無法使用：XQuartz 可能未安裝、未執行，或 DISPLAY 授權尚未就緒。請安裝或啟動 XQuartz，然後重新建立 SSH 連線。
   remote_shell_integration:
-    en: Remote Shell Integration
-    zh-CN: 远端 Shell 集成
-    zh-HK: 遠端 Shell 整合
+    en: Shell Integration
+    zh-CN: Shell 集成
+    zh-HK: Shell 整合
   uninstall_shell_integration:
-    en: Uninstall
-    zh-CN: 卸载
-    zh-HK: 解除安裝
+    en: Clean up legacy files
+    zh-CN: 清理旧版文件
+    zh-HK: 清理舊版檔案
   uninstalling_shell_integration:
-    en: Uninstalling...
-    zh-CN: 卸载中...
-    zh-HK: 解除安裝中...
+    en: Cleaning up...
+    zh-CN: 清理中...
+    zh-HK: 清理中...
   uninstall_shell_integration_desc:
-    en: Remove Navop-managed rc blocks and ~/.config/onetcli shell integration scripts from the remote host. Future sessions will reinstall them when Shell integration is enabled.
-    zh-CN: 删除远端主机上由 Navop 管理的 rc 配置块和 ~/.config/onetcli Shell 集成脚本。后续会话在启用 Shell 集成时会重新安装。
-    zh-HK: 刪除遠端主機上由 Navop 管理的 rc 設定區塊和 ~/.config/onetcli Shell 整合腳本。後續工作階段在啟用 Shell 整合時會重新安裝。
+    en: Shell integration is injected at runtime for every session and never writes files to the remote host. Older Navop versions may have left persistent integration files (rc blocks and ~/.config/onetcli) behind; click once to clean them up if you no longer use that version.
+    zh-CN: Shell 集成在每次连接时运行时注入，不会在远端写入任何文件。旧版本 Navop 可能遗留过持久化集成文件（rc 配置块和 ~/.config/onetcli），如已不再使用旧版，可点击清理一次。
+    zh-HK: Shell 整合在每次連線時執行時注入，不會在遠端寫入任何檔案。舊版本 Navop 可能遺留過持久化整合檔案（rc 設定區塊和 ~/.config/onetcli），如已不再使用舊版，可點擊清理一次。
   uninstall_shell_integration_success:
-    en: Remote Shell integration uninstalled.
-    zh-CN: 已卸载远端 Shell 集成。
-    zh-HK: 已解除安裝遠端 Shell 整合。
+    en: Shell integration uninstalled successfully.
+    zh-CN: Shell 集成已成功卸载。
+    zh-HK: Shell 整合已成功解除安裝。
   uninstall_shell_integration_failed:
-    en: "Failed to uninstall remote Shell integration: %{error}"
-    zh-CN: "卸载远端 Shell 集成失败：%{error}"
-    zh-HK: "解除安裝遠端 Shell 整合失敗：%{error}"
+    en: "Failed to clean up legacy integration files: %{error}"
+    zh-CN: "清理旧版集成文件失败：%{error}"
+    zh-HK: "清理舊版整合檔案失敗：%{error}"
   # 其他设置
   remark:
     en: Remark
@@ -561,6 +694,22 @@ ConnectionForm:
 
 # 设置面板
 Settings:
+  suggestion_popup:
+    en: Suggestion popup
+    zh-CN: 弹框候选词
+    zh-HK: 彈框候選詞
+  suggestion_popup_opacity:
+    en: Popup background
+    zh-CN: 弹层背景不透明度
+    zh-HK: 彈層背景不透明度
+  suggestion_popup_opacity_value:
+    en: "%{percent}%"
+    zh-CN: "%{percent}%"
+    zh-HK: "%{percent}%"
+  suggestion_popup_opacity_help:
+    en: Higher values hide more of the terminal text behind the popup.
+    zh-CN: 数值越高，弹层越不透出下层终端文字。
+    zh-HK: 數值越高，彈層越不透出下層終端文字。
   title:
     en: Settings
     zh-CN: 设置
@@ -573,10 +722,30 @@ Settings:
     en: Search...
     zh-CN: 搜索...
     zh-HK: 搜尋...
+  search_open_hint:
+    en: "Open with %{shortcut} or the terminal right-click menu."
+    zh-CN: "可按 %{shortcut}，或使用终端右键菜单打开。"
+    zh-HK: "可按 %{shortcut}，或使用終端右鍵選單開啟。"
   search_shortcuts_hint:
-    en: Press ⌘G for next, ⇧⌘G for previous
-    zh-CN: 按 ⌘G 跳到下一个，按 ⇧⌘G 跳到上一个
-    zh-HK: 按 ⌘G 跳到下一個，按 ⇧⌘G 跳到上一個
+    en: Press Enter for next, Shift+Enter for previous
+    zh-CN: 按 Enter 跳到下一个，按 Shift+Enter 跳到上一个
+    zh-HK: 按 Enter 跳到下一個，按 Shift+Enter 跳到上一個
+  search_match_case:
+    en: Match case
+    zh-CN: 区分大小写
+    zh-HK: 區分大小寫
+  search_whole_word:
+    en: Match whole word
+    zh-CN: 全词匹配
+    zh-HK: 全詞匹配
+  search_regex:
+    en: Use regular expression
+    zh-CN: 使用正则表达式
+    zh-HK: 使用正則表達式
+  search_regex_invalid:
+    en: Invalid regular expression
+    zh-CN: 正则表达式无效
+    zh-HK: 正則表達式無效
   font_size:
     en: Font Size
     zh-CN: 字体大小
@@ -625,6 +794,18 @@ Settings:
     en: Confirm high-risk command paste
     zh-CN: 高危命令粘贴需确认
     zh-HK: 高危命令貼上需確認
+  session_logging:
+    en: Session Logging
+    zh-CN: 会话日志
+    zh-HK: 會話日誌
+  automatic_session_logging:
+    en: Automatically save new sessions
+    zh-CN: 自动保存新建会话
+    zh-HK: 自動儲存新建會話
+  automatic_session_logging_help:
+    en: Enabled by default for new local terminal, SSH, and serial sessions. Saves terminal output history for static, read-only terminal browsing with scrolling, selection, copying, searching, and TXT export. Keyboard input is never recorded. Session logs have no playback timeline or replay controls. Existing sessions are not affected.
+    zh-CN: 默认自动保存之后新建的本地终端、SSH 和串口会话输出历史，并以静态只读终端方式查看，支持滚动、选中、复制、搜索和导出 TXT。绝不记录键盘输入；会话日志没有播放时间轴或回放控制。已打开的会话不受影响。
+    zh-HK: 預設自動儲存之後新建的本地終端、SSH 和序列埠會話輸出歷史，並以靜態唯讀終端方式查看，支援捲動、選取、複製、搜尋和匯出 TXT。絕不記錄鍵盤輸入；工作階段日誌沒有播放時間軸或回放控制。已開啟的會話不受影響。
   auto_copy:
     en: Auto copy on select
     zh-CN: 选中自动复制
@@ -633,6 +814,18 @@ Settings:
     en: Terminal autocomplete
     zh-CN: 终端自动补全
     zh-HK: 終端自動補全
+  pane_toolbar_section:
+    en: Panel
+    zh-CN: 面板
+    zh-HK: 面板
+  pane_toolbar:
+    en: Pane toolbar
+    zh-CN: 面板工具条
+    zh-HK: 面板工具列
+  pane_toolbar_help:
+    en: Show the floating toolbar with split and recording buttons in the top-right corner of the terminal pane.
+    zh-CN: 在终端面板右上角显示包含分屏与录制按钮的悬浮工具条。
+    zh-HK: 在終端面板右上角顯示包含分屏與錄製按鈕的懸浮工具列。
   middle_click_paste:
     en: Middle click paste
     zh-CN: 中键粘贴
@@ -649,6 +842,38 @@ Settings:
     en: Mouse wheel as arrow keys in vim/TUI
     zh-CN: vim/TUI 中鼠标滚轮映射为方向键
     zh-HK: vim/TUI 中滑鼠滾輪映射為方向鍵
+  selection_highlight:
+    en: Highlight matching text on selection
+    zh-CN: 选中文本后高亮相同内容
+    zh-HK: 選取文字後高亮相同內容
+  show_line_timestamps:
+    en: Show line timestamps
+    zh-CN: 显示每行时间戳
+    zh-HK: 顯示每行時間戳
+  show_line_numbers:
+    en: Show line numbers
+    zh-CN: 显示行号
+    zh-HK: 顯示行號
+  tmux_section:
+    en: tmux
+    zh-CN: tmux
+    zh-HK: tmux
+  tmux_integration:
+    en: Enable tmux integration
+    zh-CN: 启用 tmux 集成
+    zh-HK: 啟用 tmux 整合
+  tmux_socket:
+    en: Custom socket path
+    zh-CN: 自定义 socket 路径
+    zh-HK: 自訂 socket 路徑
+  tmux_socket_placeholder:
+    en: Leave empty for the default tmux socket
+    zh-CN: 留空使用 tmux 默认 socket
+    zh-HK: 留空使用 tmux 預設 socket
+  tmux_socket_help:
+    en: Global setting. Applies to local and SSH terminals; changing it rebuilds the tmux control channel.
+    zh-CN: 全局设置，作用于本地和 SSH 终端；修改后会重建 tmux 控制通道。
+    zh-HK: 全域設定，作用於本機與 SSH 終端；修改後會重建 tmux 控制通道。
   file_manager_section:
     en: FILE MANAGER
     zh-CN: 文件管理器
@@ -899,6 +1124,10 @@ CustomHighlight:
 
 # 右键菜单
 ContextMenu:
+  search_with_shortcut:
+    en: "Search (%{shortcut})"
+    zh-CN: "搜索（%{shortcut}）"
+    zh-HK: "搜尋（%{shortcut}）"
   copy:
     en: Copy
     zh-CN: 复制
@@ -996,6 +1225,14 @@ TerminalView:
     en: "Clipboard image upload task failed: %{error}"
     zh-CN: "上传剪贴板图片任务失败：%{error}"
     zh-HK: "上傳剪貼簿圖片工作失敗：%{error}"
+  clipboard_image_saved_locally:
+    en: "Clipboard image saved locally, path pasted: %{path}"
+    zh-CN: "剪贴板图片已保存到本地并粘贴路径：%{path}"
+    zh-HK: "剪貼簿圖片已儲存到本機並貼上路徑：%{path}"
+  clipboard_image_save_local_failed:
+    en: "Failed to save the clipboard image locally: %{error}"
+    zh-CN: "保存剪贴板图片到本地失败：%{error}"
+    zh-HK: "儲存剪貼簿圖片到本機失敗：%{error}"
   terminal_size_changed:
     en: "Terminal size changed: %{old} -> %{new}, cell_width=%{cell_width}, line_height=%{line_height}, bounds=%{bounds}"
     zh-CN: "终端尺寸变化: %{old} -> %{new}, cell_width=%{cell_width}, line_height=%{line_height}, bounds=%{bounds}"
@@ -1005,29 +1242,48 @@ TerminalView:
     zh-CN: "cell_width 变化: %{old} -> %{new}, font=%{font}, size=%{size}"
     zh-HK: "cell_width 變化: %{old} -> %{new}, font=%{font}, size=%{size}"
   ask_ai_selection_template:
-    en: "Here is the text I selected in the terminal. Please analyze:
+    en: |-
+      Here is the text I selected in the terminal. Please analyze:
 
-```
-%{content}
-```"
-    zh-CN: "以下是我在终端中选中的内容，请帮我分析：
+      ```
+      %{content}
+      ```
+    zh-CN: |-
+      以下是我在终端中选中的内容，请帮我分析：
 
-```
-%{content}
-```"
-    zh-HK: "以下是我在終端中選中的內容，請幫我分析：
+      ```
+      %{content}
+      ```
+    zh-HK: |-
+      以下是我在終端中選中的內容，請幫我分析：
 
-```
-%{content}
-```"
+      ```
+      %{content}
+      ```
   vi_mode_enabled:
     en: "Vi mode enabled. Press %{shortcut} again or Esc to exit."
     zh-CN: "已进入 Vi 模式。再次按 %{shortcut} 或按 Esc 退出。"
     zh-HK: "已進入 Vi 模式。再次按 %{shortcut} 或按 Esc 退出。"
   vi_mode_disabled:
-    en: "Vi mode disabled."
-    zh-CN: "已退出 Vi 模式。"
-    zh-HK: "已退出 Vi 模式。"
+    en: "Vi mode disabled. Press %{shortcut} to enable it again."
+    zh-CN: "已退出 Vi 模式。再次按 %{shortcut} 可重新进入。"
+    zh-HK: "已退出 Vi 模式。再次按 %{shortcut} 可重新進入。"
+  reset_session_settings:
+    en: Reset to global defaults
+    zh-CN: 恢复全局默认
+    zh-HK: 恢復全域預設
+  reset_session_settings_hint:
+    en: Resets back to the global defaults set in Settings → Terminal.
+    zh-CN: 重置后回到「设置 → 终端」里的全局默认值。
+    zh-HK: 重設後回到「設定 → 終端」裡的全域預設值。
+  session_scope_hint_title:
+    en: Applies to this session only
+    zh-CN: 仅对当前会话生效
+    zh-HK: 僅對當前工作階段生效
+  session_scope_hint_body:
+    en: Changes here are not saved. To change the defaults for new terminals, go to Settings → Terminal.
+    zh-CN: 这里的改动不会保存；如需对所有终端生效，请到「设置 → 终端」调整。
+    zh-HK: 這裡的改動不會儲存；如需對所有終端生效，請到「設定 → 終端」調整。
   font_reset_triggered:
     en: "Terminal font size has been reset to 15."
     zh-CN: "已触发终端字体重置为 15。"
@@ -1060,20 +1316,96 @@ TerminalView:
     en: The pasted content contains an unterminated quoted string. Without bracketed paste, the remote shell may continue waiting for more input and merge later commands into the same block.
     zh-CN: 粘贴内容包含未闭合的引号结构。当前远端未开启 bracketed paste，shell 可能继续等待补全输入，并把后续命令并入同一块内容。
     zh-HK: 貼上內容包含未閉合的引號結構。當前遠端未開啟 bracketed paste，shell 可能繼續等待補全輸入，並把後續命令併入同一塊內容。
-  unbracketed_paste_continuation_message:
-    en: The pasted content uses trailing backslash line continuation. Without bracketed paste, the remote shell may continue consuming later input and break the pasted block.
-    zh-CN: 粘贴内容包含行尾反斜杠续行。当前远端未开启 bracketed paste，shell 可能继续吞入后续输入，导致整块粘贴被拆乱。
-    zh-HK: 貼上內容包含行尾反斜杠續行。當前遠端未開啟 bracketed paste，shell 可能繼續吞入後續輸入，導致整塊貼上被拆亂。
+  paste_anyway:
+    en: Paste Anyway
+    zh-CN: 仍然粘贴
+    zh-HK: 仍然貼上
   paste_preview:
     en: Paste preview
     zh-CN: 粘贴预览
     zh-HK: 貼上預覽
+  paste_edit:
+    en: Review and edit
+    zh-CN: 检查并编辑
+    zh-HK: 檢查並編輯
+  paste_summary:
+    en: "%{lines} lines · %{chars} chars"
+    zh-CN: 共 %{lines} 行 · %{chars} 字符
+    zh-HK: 共 %{lines} 行 · %{chars} 字元
+  paste_as_single_line:
+    en: Paste as single line
+    zh-CN: 合并为单行粘贴
+    zh-HK: 合併為單行貼上
+  paste_line_by_line:
+    en: Send line by line
+    zh-CN: 逐行发送
+    zh-HK: 逐行傳送
+  paste_open_settings:
+    en: Open Settings
+    zh-CN: 打开设置
+    zh-HK: 開啟設定
+  paste_dont_ask_again:
+    en: Don't Ask Again
+    zh-CN: 不再提示
+    zh-HK: 不再提示
+  large_paste_title:
+    en: Confirm Large Paste
+    zh-CN: 确认大段粘贴
+    zh-HK: 確認大段貼上
+  large_paste_message:
+    en: The pasted content is large (over 200 lines or 32 KB). Please confirm before pasting.
+    zh-CN: 粘贴内容较大（超过 200 行或 32 KB），请确认后再粘贴。
+    zh-HK: 貼上內容較大（超過 200 行或 32 KB），請確認後再貼上。
 
 TerminalSidebar:
   paste_to_terminal:
     en: "Paste to terminal"
     zh-CN: "粘贴到终端"
     zh-HK: "貼上到終端"
+  file_explorer:
+    en: File Explorer
+    zh-CN: 文件浏览器
+    zh-HK: 檔案瀏覽器
+  settings:
+    en: Settings
+    zh-CN: 设置
+    zh-HK: 設定
+  quick_commands:
+    en: Quick Commands
+    zh-CN: 快捷命令
+    zh-HK: 快捷命令
+  history_commands:
+    en: History Commands
+    zh-CN: 历史命令
+    zh-HK: 歷史命令
+  ai_chat:
+    en: AI Chat
+    zh-CN: AI 对话
+    zh-HK: AI 對話
+  broadcast_input:
+    en: Broadcast Input
+    zh-CN: 广播输入
+    zh-HK: 廣播輸入
+  file_manager:
+    en: File Manager
+    zh-CN: 文件管理器
+    zh-HK: 檔案管理器
+  connection_notes:
+    en: Connection Notes
+    zh-CN: 连接笔记
+    zh-HK: 連線筆記
+  server_monitor:
+    en: Server Monitor
+    zh-CN: 服务器监控
+    zh-HK: 伺服器監控
+  tmux_panes:
+    en: tmux Panes
+    zh-CN: tmux 窗格
+    zh-HK: tmux 窗格
+  save_as_connection:
+    en: Save as connection
+    zh-CN: 保存为连接
+    zh-HK: 儲存為連線
 
 LocalTerminalClose:
   title:
@@ -1110,18 +1442,38 @@ ServerMonitor:
     en: Server Monitor
     zh-CN: 服务器监控
     zh-HK: 伺服器監控
+  overview:
+    en: Overview
+    zh-CN: 总览
+    zh-HK: 總覽
+  gpu:
+    en: GPU
+    zh-CN: GPU
+    zh-HK: GPU
+  npu:
+    en: NPU
+    zh-CN: NPU
+    zh-HK: NPU
+  utilization:
+    en: Utilization
+    zh-CN: 使用率
+    zh-HK: 使用率
   start:
     en: Start Monitoring
     zh-CN: 开始监控
     zh-HK: 開始監控
   start_hint:
-    en: Start monitoring for the current SSH connection. This will deploy a helper script under ~/.onetcli-monitor on the remote host after your confirmation.
-    zh-CN: 为当前 SSH 连接启动监控。确认后会在远端主目录下部署 ~/.onetcli-monitor 监控脚本，并开始定时采集。
-    zh-HK: 為目前 SSH 連線啟動監控。確認後會在遠端主目錄下部署 ~/.onetcli-monitor 監控腳本，並開始定時採集。
+    en: Start monitoring for the current SSH connection. The collector runs only within this SSH session and nothing is written to the remote host.
+    zh-CN: 为当前 SSH 连接启动监控。采集脚本仅通过当前 SSH 会话推送执行，不会在远端主机写入任何文件。
+    zh-HK: 為目前 SSH 連線啟動監控。採集腳本僅透過目前 SSH 連線推送執行，不會在遠端主機寫入任何檔案。
+  monitoring:
+    en: Monitoring
+    zh-CN: 监控
+    zh-HK: 監控
   preparing:
-    en: Preparing remote monitor helper...
-    zh-CN: 正在准备远端监控脚本...
-    zh-HK: 正在準備遠端監控腳本...
+    en: Collecting first sample...
+    zh-CN: 正在采集第一份数据...
+    zh-HK: 正在採集第一份數據...
   refresh:
     en: Refresh
     zh-CN: 刷新
@@ -1175,6 +1527,40 @@ ServerMonitor:
     zh-CN: 暂不可用
     zh-HK: 暫不可用
 
+ConnectionNotes:
+  placeholder:
+    en: Record server details, setup commands, maintenance steps, or reminders...
+    zh-CN: 记录服务器信息、安装命令、维护步骤或备忘事项...
+    zh-HK: 記錄伺服器資訊、安裝命令、維護步驟或備忘事項...
+  description:
+    en: Notes are saved with this connection and remain available whenever it is opened.
+    zh-CN: 笔记随当前连接保存，之后再次打开该连接时仍可查看。
+    zh-HK: 筆記會隨目前連線儲存，之後再次開啟該連線時仍可查看。
+  security_hint:
+    en: Do not store plaintext passwords or other secrets here.
+    zh-CN: 请勿在此保存明文密码或其他密钥。
+    zh-HK: 請勿在此儲存明文密碼或其他密鑰。
+  save:
+    en: Save notes
+    zh-CN: 保存笔记
+    zh-HK: 儲存筆記
+  unsaved:
+    en: Unsaved changes
+    zh-CN: 有未保存的修改
+    zh-HK: 有未儲存的修改
+  saved:
+    en: Saved
+    zh-CN: 已保存
+    zh-HK: 已儲存
+  storage_unavailable:
+    en: Connection storage is unavailable.
+    zh-CN: 连接存储不可用。
+    zh-HK: 連線儲存不可用。
+  save_failed:
+    en: "Failed to save notes: %{error}"
+    zh-CN: "保存笔记失败：%{error}"
+    zh-HK: "儲存筆記失敗：%{error}"
+
 QuickCommand:
   search:
     en: Search
@@ -1213,9 +1599,61 @@ QuickCommand:
     zh-CN: 命令
     zh-HK: 命令
   command_placeholder:
-    en: Enter command
-    zh-CN: 输入命令
-    zh-HK: 輸入命令
+    en: "Enter command, e.g. ssh {{host}} — use {{name}} for parameters"
+    zh-CN: "输入命令，如 ssh {{host}}；用 {{name}} 定义参数"
+    zh-HK: "輸入命令，如 ssh {{host}}；用 {{name}} 定義參數"
+  parameters_title:
+    en: Fill Command Parameters
+    zh-CN: 填写命令参数
+    zh-HK: 填寫命令參數
+  parameters_hint:
+    en: "Use {{name}} placeholders in the command; fill their values here before sending."
+    zh-CN: "在命令中使用 {{name}} 占位符，发送前在这里填写对应值。"
+    zh-HK: "在命令中使用 {{name}} 佔位符，傳送前在這裡填寫對應值。"
+  parameter_placeholder:
+    en: Enter %{name}
+    zh-CN: 输入 %{name}
+    zh-HK: 輸入 %{name}
+  auto_run:
+    en: Execute on click
+    zh-CN: 点击执行
+    zh-HK: 點擊執行
+  auto_run_hint:
+    en: Send Enter automatically after triggering the command
+    zh-CN: 触发后自动发送回车执行命令
+    zh-HK: 觸發後自動傳送回車執行命令
+  shortcut:
+    en: Shortcut
+    zh-CN: 快捷键
+    zh-HK: 快捷鍵
+  shortcut_unassigned:
+    en: Not assigned
+    zh-CN: 未绑定
+    zh-HK: 未綁定
+  press_shortcut:
+    en: Press a shortcut
+    zh-CN: 请按下快捷键
+    zh-HK: 請按下快捷鍵
+  invalid_shortcut:
+    en: Shortcut must include Ctrl, Alt, Shift, or Command
+    zh-CN: 快捷键必须包含 Ctrl、Alt、Shift 或 Command
+    zh-HK: 快捷鍵必須包含 Ctrl、Alt、Shift 或 Command
+  scope:
+    en: Scope
+    zh-CN: 作用范围
+    zh-HK: 作用範圍
+  current_connection:
+    en: Current connection
+    zh-CN: 当前连接
+    zh-HK: 目前連線
+  global_shared:
+    en: Global
+    zh-CN: 全局共享
+    zh-HK: 全域共享
+  global_shared_description:
+    en: Available to all connections and local terminals
+    zh-CN: 所有连接和本地终端均可使用
+    zh-HK: 所有連線和本機終端均可使用
   add:
     en: Add Quick Command
     zh-CN: 新增快捷命令
@@ -1338,6 +1776,10 @@ QuickCommand:
     zh-HK: 刪除
 
 HistoryCommand:
+  remote_history_unavailable:
+    en: No shell history was found for this session. The device may block reading history files or keep it somewhere else.
+    zh-CN: 这个会话没有读到历史命令。设备可能禁止读取历史文件，或把历史写在了其他位置。
+    zh-HK: 這個工作階段沒有讀到歷史指令。裝置可能禁止讀取歷史檔案，或把歷史寫在其他位置。
   search:
     en: Search
     zh-CN: 搜索
@@ -1377,9 +1819,9 @@ TerminalCommandBar:
     zh-CN: 命令输入
     zh-HK: 命令輸入
   placeholder:
-    en: Enter commands, one per line. Shift+Enter for newline, Enter to run lines one by one
-    zh-CN: 输入命令，每行一条，Enter 逐条执行，Shift+Enter 换行
-    zh-HK: 輸入命令，每行一條，Enter 逐條執行，Shift+Enter 換行
+    en: One command per line · Up/Down select · Tab complete · Enter run · Shift+Enter newline
+    zh-CN: 输入命令，每行一条 · ↑/↓ 选择 · Tab 补全 · Enter 逐条执行 · Shift+Enter 换行
+    zh-HK: 輸入命令，每行一條 · ↑/↓ 選擇 · Tab 補全 · Enter 逐條執行 · Shift+Enter 換行
   search_quick_commands:
     en: Search quick commands
     zh-CN: 搜索快捷指令
@@ -1412,10 +1854,10 @@ TerminalCommandBar:
     en: History
     zh-CN: 历史
     zh-HK: 歷史
-  keyboard_hint:
-    en: Up/Down select · Tab complete · Enter run · Shift+Enter newline
-    zh-CN: ↑/↓ 选择 · Tab 补全 · Enter 逐条执行 · Shift+Enter 换行
-    zh-HK: ↑/↓ 選擇 · Tab 補全 · Enter 逐條執行 · Shift+Enter 換行
+  collapsed_hint:
+    en: Click to expand · Command input runs multiple commands
+    zh-CN: 点击展开 · 命令输入支持批量执行
+    zh-HK: 點擊展開 · 命令輸入支援批次執行
   expand:
     en: Expand command input
     zh-CN: 展开命令输入
@@ -1432,6 +1874,14 @@ TerminalCommandBar:
     en: Close quick commands
     zh-CN: 关闭快捷指令
     zh-HK: 關閉快速指令
+  quick_bar_hint:
+    en: Pinned quick commands appear here
+    zh-CN: 置顶的快捷指令会显示在这里
+    zh-HK: 置頂的快捷指令會顯示在這裡
+  quick_bar_hint_tooltip:
+    en: Pin a command with the star in the quick command list to show it here.
+    zh-CN: 在快捷指令列表中点击星标置顶，置顶后会常驻显示在这里。
+    zh-HK: 在快捷指令列表中點擊星標置頂，置頂後會常駐顯示在這裡。
   fill:
     en: Fill
     zh-CN: 填入
@@ -1448,40 +1898,6 @@ TerminalCommandBar:
     en: Serial Terminal
     zh-CN: 串口终端
     zh-HK: 串口終端
-
-TerminalSidebar:
-  file_explorer:
-    en: File Explorer
-    zh-CN: 文件浏览器
-    zh-HK: 檔案瀏覽器
-  settings:
-    en: Settings
-    zh-CN: 设置
-    zh-HK: 設定
-  quick_commands:
-    en: Quick Commands
-    zh-CN: 快捷命令
-    zh-HK: 快捷命令
-  history_commands:
-    en: History Commands
-    zh-CN: 历史命令
-    zh-HK: 歷史命令
-  ai_chat:
-    en: AI Chat
-    zh-CN: AI 对话
-    zh-HK: AI 對話
-  broadcast_input:
-    en: Broadcast Input
-    zh-CN: 广播输入
-    zh-HK: 廣播輸入
-  file_manager:
-    en: File Manager
-    zh-CN: 文件管理器
-    zh-HK: 檔案管理器
-  server_monitor:
-    en: Server Monitor
-    zh-CN: 服务器监控
-    zh-HK: 伺服器監控
 
 Sidebar:
   panel_options:
@@ -1512,6 +1928,143 @@ Sidebar:
     en: Remove from Sidebar
     zh-CN: 从侧边栏移除
     zh-HK: 從側邊欄移除
+  add_extension_panel:
+    en: Add extension panel
+    zh-CN: 添加扩展面板
+    zh-HK: 添加擴展面板
+
+# Telnet 连接
+Telnet:
+  new:
+    en: New Telnet Connection
+    zh-CN: 新建 Telnet 连接
+    zh-HK: 新建 Telnet 連接
+  edit:
+    en: Edit Telnet Connection
+    zh-CN: 编辑 Telnet 连接
+    zh-HK: 編輯 Telnet 連接
+  name:
+    en: Connection Name
+    zh-CN: 连接名称
+    zh-HK: 連線名稱
+  name_placeholder:
+    en: Enter connection name
+    zh-CN: 请输入连接名称
+    zh-HK: 請輸入連線名稱
+  host:
+    en: Host
+    zh-CN: 主机
+    zh-HK: 主機
+  host_placeholder:
+    en: "e.g. 192.168.1.1 or switch.example.com"
+    zh-CN: "如 192.168.1.1 或 switch.example.com"
+    zh-HK: "如 192.168.1.1 或 switch.example.com"
+  port:
+    en: Port
+    zh-CN: 端口
+    zh-HK: 端口
+  port_placeholder:
+    en: "23"
+    zh-CN: "23"
+    zh-HK: "23"
+  backspace_code:
+    en: Backspace Key
+    zh-CN: 退格键
+    zh-HK: 退格鍵
+  keychain:
+    en: Keychain
+    zh-CN: 钥匙串
+    zh-HK: 鑰匙圈
+  workspace:
+    en: Group
+    zh-CN: 分组
+    zh-HK: 分組
+  remark:
+    en: Remark
+    zh-CN: 备注
+    zh-HK: 備註
+  remark_placeholder:
+    en: Enter remark
+    zh-CN: 请输入备注
+    zh-HK: 請輸入備註
+  validation_error:
+    en: Please enter a valid host and port
+    zh-CN: 请输入有效的主机和端口
+    zh-HK: 請輸入有效的主機和端口
+  login_script:
+    en: Login Script
+    zh-CN: 登录脚本
+    zh-HK: 登入腳本
+  login_script_hint:
+    en: "Expect is a regular expression matched against server output. An explicit Send value takes priority; when Send is empty, Navop recognizes username/password prompts from Expect and uses the referenced keychain value. A carriage return is appended automatically when Send does not end with \\r or \\n."
+    zh-CN: "Expect 是匹配服务端输出的正则表达式。显式填写的发送内容优先；发送内容为空时，Navop 会根据 Expect 识别用户名或密码提示，并使用引用钥匙串中的对应值。发送内容不以 \\r 或 \\n 结尾时会自动补回车。"
+    zh-HK: "Expect 是比對伺服器輸出的正規表示式。明確填寫的傳送內容優先；傳送內容為空時，Navop 會依據 Expect 識別使用者名稱或密碼提示，並使用引用鑰匙圈中的對應值。傳送內容不以 \\r 或 \\n 結尾時會自動補回車。"
+  login_script_credential_hint:
+    en: "Keychain values are injected only into the in-memory connection and are not written to the connection configuration. Automated login sends are excluded from input recording, but Telnet still transmits credentials in plaintext on the network."
+    zh-CN: "钥匙串中的值只会注入本次内存连接，不会写入连接配置；自动登录发送内容不会写入输入录制，但 Telnet 仍会在网络上明文传输凭据。"
+    zh-HK: "鑰匙圈中的值只會注入本次記憶體連線，不會寫入連線設定；自動登入傳送內容不會寫入輸入錄製，但 Telnet 仍會在網路上以明文傳輸憑據。"
+  login_script_expect:
+    en: Expect Regex
+    zh-CN: Expect 正则
+    zh-HK: Expect 正規表示式
+  login_script_expect_placeholder:
+    en: "e.g. (?i)(?:login|username)\\s*:"
+    zh-CN: "如 (?i)(?:login|username)\\s*:"
+    zh-HK: "如 (?i)(?:login|username)\\s*:"
+  login_script_send:
+    en: Send
+    zh-CN: 发送内容
+    zh-HK: 傳送內容
+  login_script_send_placeholder:
+    en: "Leave empty to use the recognized keychain field"
+    zh-CN: "留空时使用识别到的钥匙串字段"
+    zh-HK: "留空時使用識別到的鑰匙圈欄位"
+  login_script_add:
+    en: Add Step
+    zh-CN: 添加步骤
+    zh-HK: 新增步驟
+  login_script_remove:
+    en: Remove Step
+    zh-CN: 移除步骤
+    zh-HK: 移除步驟
+  login_script_validation_error:
+    en: Please complete all expect fields and use valid regular expressions that do not match empty input
+    zh-CN: 请完整填写登录脚本的 expect 字段，并使用不会匹配空内容的有效正则表达式
+    zh-HK: 請完整填寫登入腳本的 expect 欄位，並使用不會匹配空內容的有效正規表示式
+  save_failed:
+    en: "Failed to save Telnet connection: %{error}"
+    zh-CN: "保存 Telnet 连接失败：%{error}"
+    zh-HK: "儲存 Telnet 連線失敗：%{error}"
+  test_tcp:
+    en: Test TCP Port
+    zh-CN: 测试 TCP 端口
+    zh-HK: 測試 TCP 端口
+  test_tcp_success:
+    en: TCP port is reachable (this does not validate the Telnet protocol or login script)
+    zh-CN: TCP 端口可达（此测试不验证 Telnet 协议或登录脚本）
+    zh-HK: TCP 端口可達（此測試不驗證 Telnet 協定或登入腳本）
+  test_timeout:
+    en: TCP connection timed out
+    zh-CN: TCP 连接超时
+    zh-HK: TCP 連接超時
+
+TelnetSession:
+  credentials_required:
+    en: Telnet Credentials Required
+    zh-CN: 需要 Telnet 连接凭据
+    zh-HK: 需要 Telnet 連線憑據
+  credentials_hint:
+    en: The referenced keychain item is unavailable on this device. Enter a username and password for this connection only; they will not be saved or synced.
+    zh-CN: 当前设备无法获取此连接引用的钥匙串，请仅为本次连接输入用户名和密码；这些内容不会保存或同步。
+    zh-HK: 目前裝置無法取得此連線引用的鑰匙圈，請只為本次連線輸入使用者名稱和密碼；這些內容不會儲存或同步。
+  username:
+    en: Username
+    zh-CN: 用户名
+    zh-HK: 使用者名稱
+  password:
+    en: Password
+    zh-CN: 密码
+    zh-HK: 密碼
 
 # 串口连接
 Serial:
@@ -1543,6 +2096,10 @@ Serial:
     en: Baud Rate
     zh-CN: 波特率
     zh-HK: 波特率
+  custom_baud_rate_placeholder:
+    en: Custom baud rate (optional)
+    zh-CN: 自定义波特率（可选）
+    zh-HK: 自訂波特率（可選）
   data_bits:
     en: Data Bits
     zh-CN: 数据位
@@ -1560,9 +2117,9 @@ Serial:
     zh-CN: 流控
     zh-HK: 流控
   workspace:
-    en: Workspace
-    zh-CN: 工作区
-    zh-HK: 工作區
+    en: Group
+    zh-CN: 分组
+    zh-HK: 分組
   remark:
     en: Remark
     zh-CN: 备注
@@ -1647,9 +2204,9 @@ SshSession:
     zh-CN: 需要 SSH 连接凭据
     zh-HK: 需要 SSH 連線憑據
   credentials_hint:
-    en: This connection does not save the following credentials. Enter them to continue.
-    zh-CN: 此连接未保存以下凭据，请输入后继续连接。
-    zh-HK: 此連線未儲存以下憑據，請輸入後繼續連線。
+    en: Enter the required credentials for this connection only. They will not be saved or synced.
+    zh-CN: 请输入本次连接所需的凭据；这些内容不会保存或同步。
+    zh-HK: 請輸入本次連線所需的憑據；這些內容不會儲存或同步。
   username:
     en: Username
     zh-CN: 用户名
@@ -1658,14 +2215,14 @@ SshSession:
     en: Password
     zh-CN: 密码
     zh-HK: 密碼
-  reconnected_new_shell:
-    en: Reconnected. A new remote shell was opened below the preserved terminal output.
-    zh-CN: 已重新连接并打开新的远端 Shell，之前的终端内容已保留。
-    zh-HK: 已重新連線並開啟新的遠端 Shell，之前的終端內容已保留。
   reconnect:
     en: Reconnect
     zh-CN: 重新连接
     zh-HK: 重新連接
+  press_enter_to_reconnect:
+    en: Press Enter to reconnect.
+    zh-CN: 按 Enter 重新连接。
+    zh-HK: 按 Enter 重新連線。
   host_key_title:
     en: Verify SSH Host Key
     zh-CN: 验证 SSH 主机指纹
@@ -1725,6 +2282,10 @@ SshSession:
 
 # 文件管理器
 FileManager:
+  open_sftp:
+    en: Open SFTP in New Tab
+    zh-CN: 在新页签中打开 SFTP
+    zh-HK: 在新頁籤中開啟 SFTP
   clipboard_upload_not_connected:
     en: File Manager is not connected, so clipboard content cannot be uploaded
     zh-CN: 文件管理器未连接，无法上传剪贴板内容
@@ -1765,6 +2326,42 @@ FileManager:
     en: "Failed to read directory: %{error}. Returned to your working directory."
     zh-CN: "读取目录失败：%{error}。已返回你的工作目录。"
     zh-HK: "讀取目錄失敗：%{error}。已返回你的工作目錄。"
+  follow_suspended_restricted_root:
+    en: "Stopped following the terminal directory: this session exposes only a restricted file root (such as a bastion host's file management root), so the terminal's paths do not exist remotely. The panel went back to the root directory; browse it manually, or turn following back on from the toolbar."
+    zh-CN: "已停止跟随终端目录：当前会话只开放了受限的文件根目录（如堡垒机的「文件管理根目录」），终端里的路径在远端并不存在。面板已回到根目录，可手动浏览；需要时可在工具栏重新打开跟随。"
+    zh-HK: "已停止跟隨終端目錄：目前工作階段只開放受限的檔案根目錄（如堡壘機的「檔案管理根目錄」），終端中的路徑在遠端並不存在。面板已回到根目錄，可手動瀏覽；需要時可在工具列重新開啟跟隨。"
+  foreign_host_notice:
+    en: "Terminal is now on %{host}; the file panel is still connected to %{connection}."
+    zh-CN: "终端已进入 %{host}，文件面板仍连接 %{connection}。"
+    zh-HK: "終端已進入 %{host}，檔案面板仍連線 %{connection}。"
+  foreign_host_hint:
+    en: "Directory sync is paused: SFTP follows the connection's host, so nested SSH sessions are not tracked. If this host is saved as its own connection (with the current one as jump host), use the target picker in the toolbar to switch to it."
+    zh-CN: "已暂停目录同步：SFTP 跟随连接所在主机，嵌套 SSH 不会被跟踪。若该主机已保存为独立连接（跳板机填当前主机），可用工具栏的目标选择器直接切过去。"
+    zh-HK: "已暫停目錄同步：SFTP 跟隨連線所在主機，嵌套 SSH 不會被追蹤。若該主機已存為獨立連線（跳板機填目前主機），可用工具列的目標選擇器直接切過去。"
+  target_tooltip:
+    en: "Choose the remote target this panel browses"
+    zh-CN: "选择该面板浏览的远端目标"
+    zh-HK: "選擇該面板瀏覽的遠端目標"
+  target_picker_title:
+    en: Choose remote target
+    zh-CN: 选择远端目标
+    zh-HK: 選擇遠端目標
+  target_search:
+    en: Search hosts
+    zh-CN: 搜索主机
+    zh-HK: 搜尋主機
+  target_empty:
+    en: "No saved SSH or FTP connection available"
+    zh-CN: "没有可用的 SSH 或 FTP 连接"
+    zh-HK: "沒有可用的 SSH 或 FTP 連線"
+  target_terminal_badge:
+    en: "Terminal"
+    zh-CN: "终端"
+    zh-HK: "終端"
+  target_switch_invalid:
+    en: "Cannot switch remote target"
+    zh-CN: "无法切换远端目标"
+    zh-HK: "無法切換遠端目標"
   retry:
     en: Retry
     zh-CN: 重试
@@ -1921,6 +2518,18 @@ FileManager:
     en: Sync Terminal Directory
     zh-CN: 同步终端目录
     zh-HK: 同步終端目錄
+  locate_terminal_dir:
+    en: Locate Current Directory in Terminal
+    zh-CN: 定位到终端目录
+    zh-HK: 定位到終端目錄
+  follow_terminal_dir_on:
+    en: "Following terminal directory: on. Click to stop auto-following."
+    zh-CN: "已跟随终端目录：开启。点击可停止自动跟随。"
+    zh-HK: "已跟隨終端目錄：開啟。點擊可停止自動跟隨。"
+  follow_terminal_dir_off:
+    en: "Following terminal directory: off. Click to auto-follow the terminal directory."
+    zh-CN: "已跟随终端目录：关闭。点击可自动跟随终端目录。"
+    zh-HK: "已跟隨終端目錄：關閉。點擊可自動跟隨終端目錄。"
   download:
     en: Download
     zh-CN: 下载
@@ -2153,6 +2762,18 @@ Dialog:
     zh-HK: 文件衝突
 
 Conflict:
+  item_exists:
+    en: "An item with this name already exists at destination:"
+    zh-CN: "目标位置已存在同名项目："
+    zh-HK: "目標位置已存在同名項目："
+  progress:
+    en: "Conflict %{current} of %{total}"
+    zh-CN: "第 %{current} / %{total} 个冲突"
+    zh-HK: "第 %{current} / %{total} 個衝突"
+  apply_all:
+    en: "Apply to all similar conflicts"
+    zh-CN: "应用到所有同类冲突"
+    zh-HK: "套用到所有同類衝突"
   files_exist:
     en: "The following files already exist at destination:"
     zh-CN: "以下文件在目标位置已存在："
@@ -2177,6 +2798,26 @@ Conflict:
     en: Overwrite
     zh-CN: 覆盖
     zh-HK: 覆蓋
+  difference_hint:
+    en: "Merge keeps everything already in the destination folder and only replaces files with the same name. Overwrite replaces the whole folder, so files that exist only in the destination are deleted."
+    zh-CN: "合并：保留目标文件夹里已有的内容，只替换同名文件；覆盖：整个文件夹被替换，目标文件夹里独有的文件会被删除。"
+    zh-HK: "合併：保留目標文件夾裡已有的內容，只替換同名檔案；覆蓋：整個文件夾被替換，目標文件夾裡獨有的檔案會被刪除。"
+  overwrite_warning_title:
+    en: Confirm Overwrite Folder
+    zh-CN: 确认覆盖文件夹
+    zh-HK: 確認覆蓋文件夾
+  overwrite_warning:
+    en: "Overwrite replaces the existing folder at the destination with the local folder as a whole. Files that exist only in the destination folder will be deleted. Choose Merge if you only want to replace files with the same name and keep the rest."
+    zh-CN: "覆盖会用本地文件夹的整体内容替换目标位置的同名文件夹，只存在于目标文件夹里的其它文件会被删除。如果只想替换同名文件、保留目标文件夹里的其它内容，请选择「合并」。"
+    zh-HK: "覆蓋會用本地文件夾的整體內容替換目標位置的同名文件夾，只存在於目標文件夾裡的其它檔案會被刪除。如果只想替換同名檔案、保留目標文件夾裡的其它內容，請選擇「合併」。"
+  overwrite_warning_apply_all:
+    en: "Note: 'Apply to all similar conflicts' is checked, so every similar folder conflict will use overwrite."
+    zh-CN: "注意：已勾选「应用到所有同类冲突」，确认后所有同类的文件夹冲突都会按覆盖处理。"
+    zh-HK: "注意：已勾選「套用到所有同類衝突」，確認後所有同類的文件夾衝突都會按覆蓋處理。"
+  overwrite_confirm:
+    en: Overwrite Anyway
+    zh-CN: 仍然覆盖
+    zh-HK: 仍然覆蓋
   n_files:
     en: "%{name} and %{count} other files"
     zh-CN: "%{name} 等 %{count} 个文件"
@@ -2247,6 +2888,18 @@ TerminalRecording:
     en: Failed to select recording folder
     zh-CN: 选择录制目录失败
     zh-HK: 選擇錄製目錄失敗
+
+TerminalX11:
+  external:
+    en: "External X server: %{server}"
+    zh-CN: "外部 X server：%{server}"
+    zh-HK: "外部 X server：%{server}"
+
+TerminalSessionLog:
+  tab_title:
+    en: "Log · %{name}"
+    zh-CN: "日志 · %{name}"
+    zh-HK: "日誌 · %{name}"
 
 TerminalRecordingPlayback:
   title:
@@ -2323,6 +2976,18 @@ TerminalRecordingPlayback:
     zh-HK: 回放控制目前不可用
 
 TerminalZmodem:
+  upload_title:
+    en: Upload
+    zh-CN: 上传
+    zh-HK: 上傳
+  download_title:
+    en: Download
+    zh-CN: 下载
+    zh-HK: 下載
+  uploading:
+    en: Uploading with ZMODEM
+    zh-CN: 正在通过 ZMODEM 上传
+    zh-HK: 正在透過 ZMODEM 上傳
   select_upload_files:
     en: Select files to upload with ZMODEM
     zh-CN: 选择要通过 ZMODEM 上传的文件
@@ -2331,3 +2996,134 @@ TerminalZmodem:
     en: Select a folder for the ZMODEM download
     zh-CN: 选择 ZMODEM 下载保存目录
     zh-HK: 選擇 ZMODEM 下載儲存目錄
+Ftp:
+  new:
+    en: New FTP Connection
+    zh-CN: 新建 FTP 连接
+    zh-HK: 新建 FTP 連接
+  edit:
+    en: Edit FTP Connection
+    zh-CN: 编辑 FTP 连接
+    zh-HK: 編輯 FTP 連接
+  name:
+    en: Connection Name
+    zh-CN: 连接名称
+    zh-HK: 連線名稱
+  name_placeholder:
+    en: e.g. intranet FTP
+    zh-CN: 例如：内网 FTP
+    zh-HK: 例如：內網 FTP
+  host:
+    en: Host
+    zh-CN: 主机
+    zh-HK: 主機
+  host_placeholder:
+    en: Hostname or IP address
+    zh-CN: 主机名或 IP 地址
+    zh-HK: 主機名稱或 IP 位址
+  port:
+    en: Port
+    zh-CN: 端口
+    zh-HK: 連接埠
+  port_placeholder:
+    en: Port
+    zh-CN: 端口
+    zh-HK: 連接埠
+  username:
+    en: Username
+    zh-CN: 用户名
+    zh-HK: 使用者名稱
+  username_placeholder:
+    en: Username
+    zh-CN: 用户名
+    zh-HK: 使用者名稱
+  password:
+    en: Password
+    zh-CN: 密码
+    zh-HK: 密碼
+  password_placeholder:
+    en: Password
+    zh-CN: 密码
+    zh-HK: 密碼
+  passive_mode:
+    en: Passive Mode
+    zh-CN: 被动模式
+    zh-HK: 被動模式
+  passive_mode_desc:
+    en: Recommended behind NAT/firewall
+    zh-CN: NAT/防火墙后建议开启
+    zh-HK: NAT/防火牆後建議開啟
+  use_tls:
+    en: FTPS (Explicit TLS)
+    zh-CN: FTPS（显式 TLS）
+    zh-HK: FTPS（顯式 TLS）
+  use_tls_desc:
+    en: Encrypt control and data connections via AUTH TLS
+    zh-CN: 通过 AUTH TLS 加密控制与数据连接
+    zh-HK: 透過 AUTH TLS 加密控制與資料連線
+  keychain:
+    en: Keychain
+    zh-CN: 钥匙串
+    zh-HK: 鑰匙圈
+  workspace:
+    en: Group
+    zh-CN: 分组
+    zh-HK: 分組
+  remark:
+    en: Remark
+    zh-CN: 备注
+    zh-HK: 備註
+  remark_placeholder:
+    en: Optional notes for this connection
+    zh-CN: 可选的连接备注
+    zh-HK: 可選的連線備註
+  validation_error:
+    en: Host is required and port must be valid
+    zh-CN: 请填写主机并确保端口有效
+    zh-HK: 請填寫主機並確保連接埠有效
+  test:
+    en: Test Connection
+    zh-CN: 测试连接
+    zh-HK: 測試連線
+  test_success:
+    en: FTP connection established
+    zh-CN: FTP 连接成功
+    zh-HK: FTP 連線成功
+  save_failed:
+    en: "Failed to save connection: %{error}"
+    zh-CN: "保存连接失败：%{error}"
+    zh-HK: "儲存連線失敗：%{error}"
+
+# 会话锁定：锁定后的占位文案由终端视图自己渲染，`t!` 只查本 crate 的语言包，
+# 不能指望 core 语言包里那份 SessionLock.*（见 crates/core/locales/core.yml）。
+SessionLock:
+  locked_notice:
+    en: "Session Locked"
+    zh-CN: "会话已锁定"
+    zh-HK: "會話已鎖定"
+  hidden_notice:
+    en: "Session Locked - Output Hidden"
+    zh-CN: "会话已锁定 - 输出已隐藏"
+    zh-HK: "會話已鎖定 - 輸出已隱藏"
+
+# 侧边栏文件管理器的操作菜单按钮
+File:
+  actions:
+    en: "File actions"
+    zh-CN: "文件操作"
+    zh-HK: "文件操作"
+
+# 侧栏 composer 的上下文行：工作区目录选择、worktree 创建失败的提示。
+# `t!` 只查调用方 crate 的语言包，不能指望 workspace_explorer / main 里那两份。
+WorkspaceExplorer:
+  frame:
+    choose_root:
+      en: "Choose Workspace Folder"
+      zh-CN: "选择工作区目录"
+      zh-HK: "選擇工作區資料夾"
+
+Home:
+  worktree_create_failed:
+    en: "Could not create the Git worktree, message not sent: %{error}"
+    zh-CN: "Git worktree 创建失败，消息未发送：%{error}"
+    zh-HK: "Git worktree 建立失敗，訊息未傳送：%{error}"

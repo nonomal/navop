@@ -3,11 +3,10 @@ use std::rc::Rc;
 use anyhow::Result;
 use db::ColumnInfo;
 use gpui::{
-    App, AppContext, Context, Entity, EventEmitter, IntoElement, Render, Styled as _, Subscription,
-    Task, Window,
+    App, AppContext, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ParentElement as _, Render, Styled as _, Subscription, Task, Window, div,
 };
-use gpui_component::highlighter::Language;
-use gpui_component::input::{CompletionProvider, Input, InputEvent, InputState};
+use gpui_component::input::{CompletionProvider, Editor, EditorState, InputEvent};
 use gpui_component::{ActiveTheme, Rope, RopeExt};
 use lsp_types::{
     CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit,
@@ -55,14 +54,23 @@ enum SuggestionContext<'a> {
 }
 
 /// 获取当前正在输入的 token
+fn previous_char_boundary(rope: &Rope, byte_offset: usize) -> usize {
+    let char_index = rope.byte_to_char_idx(byte_offset);
+    if char_index == 0 {
+        return 0;
+    }
+    rope.char_to_byte_idx(char_index - 1)
+}
+
 fn extract_current_word(rope: &Rope, offset: usize) -> (String, usize) {
     let mut start = offset;
     while start > 0 {
-        let ch = rope.char(start - 1);
+        let previous_start = previous_char_boundary(rope, start);
+        let ch = rope.char(previous_start);
         if !(ch.is_alphanumeric() || ch == '_' || ch == '.') {
             break;
         }
-        start -= 1;
+        start = previous_start;
     }
     (rope.slice(start..offset).to_string().to_uppercase(), start)
 }
@@ -99,8 +107,12 @@ fn get_last_token_before(rope: &Rope, offset: usize) -> Option<String> {
     }
 
     let mut idx = offset;
-    while idx > 0 && rope.char(idx - 1).is_whitespace() {
-        idx -= 1;
+    while idx > 0 {
+        let previous_start = previous_char_boundary(rope, idx);
+        if !rope.char(previous_start).is_whitespace() {
+            break;
+        }
+        idx = previous_start;
     }
     if idx == 0 {
         return None;
@@ -108,11 +120,12 @@ fn get_last_token_before(rope: &Rope, offset: usize) -> Option<String> {
 
     let mut token_start = idx;
     while token_start > 0 {
-        let ch = rope.char(token_start - 1);
+        let previous_start = previous_char_boundary(rope, token_start);
+        let ch = rope.char(previous_start);
         if !(ch.is_alphanumeric() || ch == '_' || ch == '.') {
             break;
         }
-        token_start -= 1;
+        token_start = previous_start;
     }
     let token = rope.slice(token_start..idx).to_string();
     if token.is_empty() { None } else { Some(token) }
@@ -714,7 +727,7 @@ impl CompletionProvider for WhereCompletionProvider {
         offset: usize,
         _trigger: CompletionContext,
         _window: &mut Window,
-        cx: &mut Context<InputState>,
+        cx: &mut App,
     ) -> Task<Result<CompletionResponse>> {
         let rope = rope.clone();
         let schema = self.schema.clone();
@@ -743,12 +756,7 @@ impl CompletionProvider for WhereCompletionProvider {
         })
     }
 
-    fn is_completion_trigger(
-        &self,
-        _offset: usize,
-        new_text: &str,
-        _cx: &mut Context<InputState>,
-    ) -> bool {
+    fn is_completion_trigger(&self, _offset: usize, new_text: &str, _cx: &mut App) -> bool {
         // 触发自动完成的条件：
         // 1. 空格、点、操作符后
         // 2. 输入字母、数字、下划线时
@@ -779,7 +787,7 @@ impl CompletionProvider for OrderByCompletionProvider {
         offset: usize,
         _trigger: CompletionContext,
         _window: &mut Window,
-        cx: &mut Context<InputState>,
+        cx: &mut App,
     ) -> Task<Result<CompletionResponse>> {
         let rope = rope.clone();
         let schema = self.schema.clone();
@@ -853,12 +861,7 @@ impl CompletionProvider for OrderByCompletionProvider {
         })
     }
 
-    fn is_completion_trigger(
-        &self,
-        _offset: usize,
-        new_text: &str,
-        _cx: &mut Context<InputState>,
-    ) -> bool {
+    fn is_completion_trigger(&self, _offset: usize, new_text: &str, _cx: &mut App) -> bool {
         // Trigger completion on space, dot, comma, or when typing letters/numbers/underscore
         matches!(new_text, " " | "." | ",")
             || new_text
@@ -872,31 +875,147 @@ pub enum FilterEditorEvent {
     QueryApply,
 }
 
+fn normalize_single_line_text(text: &str) -> String {
+    let mut normalized = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                if !normalized.ends_with(' ') {
+                    normalized.push(' ');
+                }
+            }
+            '\n' => {
+                if !normalized.ends_with(' ') {
+                    normalized.push(' ');
+                }
+            }
+            _ => normalized.push(ch),
+        }
+    }
+    normalized.trim_end_matches(' ').to_string()
+}
+
+fn normalize_single_line_text_and_offsets(text: &str, offsets: &[usize]) -> (String, Vec<usize>) {
+    let mut normalized = String::with_capacity(text.len());
+    let mut boundaries = Vec::with_capacity(text.len() + 1);
+    boundaries.push((0, 0));
+
+    let mut chars = text.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        let mut next_index = index + ch.len_utf8();
+        match ch {
+            '\r' => {
+                if chars.peek().is_some_and(|(_, next)| *next == '\n') {
+                    let (next_index_after_lf, _) = chars.next().expect("peeked newline");
+                    next_index = next_index_after_lf + 1;
+                }
+                if !normalized.ends_with(' ') {
+                    normalized.push(' ');
+                }
+            }
+            '\n' => {
+                if !normalized.ends_with(' ') {
+                    normalized.push(' ');
+                }
+            }
+            _ => normalized.push(ch),
+        }
+        boundaries.push((next_index, normalized.len()));
+    }
+
+    let mapped_offsets = offsets
+        .iter()
+        .map(|offset| {
+            let offset = (*offset).min(text.len());
+            boundaries
+                .iter()
+                .find(|(source_offset, _)| *source_offset >= offset)
+                .map(|(_, normalized_offset)| *normalized_offset)
+                .unwrap_or(normalized.len())
+        })
+        .collect();
+
+    (normalized, mapped_offsets)
+}
+
 pub struct SimpleCodeEditor {
-    editor: Entity<InputState>,
+    editor: Entity<EditorState>,
     _sub: Subscription,
 }
 
 impl SimpleCodeEditor {
-    pub fn new(editor: Entity<InputState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let _sub = cx.subscribe_in(&editor, window, |_, _, event: &InputEvent, _, cx| {
-            if let InputEvent::PressEnter { .. } = event {
-                cx.emit(FilterEditorEvent::QueryApply);
-            }
-        });
+    pub fn new(editor: Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let _sub = cx.subscribe_in(
+            &editor,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => this.normalize_single_line_value(window, cx),
+                InputEvent::PressEnter { .. } => {
+                    this.normalize_single_line_value(window, cx);
+                    cx.emit(FilterEditorEvent::QueryApply);
+                }
+                _ => {}
+            },
+        );
         Self { editor, _sub }
     }
 
     pub fn get_text_from_app(&self, app_cx: &App) -> String {
-        self.editor.read(app_cx).text().to_string()
+        normalize_single_line_text(self.editor.read(app_cx).text().to_string().as_str())
+    }
+
+    fn normalize_single_line_value(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (text, cursor, selection, selection_reversed) = {
+            let editor = self.editor.read(cx);
+            (
+                editor.text().to_string(),
+                editor.cursor(),
+                editor.selected_range(),
+                editor.is_selection_reversed(),
+            )
+        };
+        if !text.contains('\r') && !text.contains('\n') {
+            return;
+        }
+
+        let (normalized, offsets) = normalize_single_line_text_and_offsets(
+            &text,
+            &[cursor, selection.start, selection.end],
+        );
+        self.editor.update(cx, |editor, cx| {
+            editor.set_value(normalized, window, cx);
+            editor.set_selected_range_with_direction(
+                offsets[1]..offsets[2],
+                selection_reversed,
+                cx,
+            );
+        });
     }
 }
 
 impl EventEmitter<FilterEditorEvent> for SimpleCodeEditor {}
 
 impl Render for SimpleCodeEditor {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        Input::new(&self.editor).cleanable(true).size_full()
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            // Enter 提交后平台仍会把 key_char（macOS 上是 "\n"）塞进输入框：keymap 动作
+            // 分发早于 key_down 监听，`submit_on_enter` 只保证编辑态不自己插换行，随后那次
+            // 平台文本插入要在这里消费掉，单行语义才完整。
+            .on_key_down(|event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "enter" {
+                    cx.stop_propagation();
+                }
+            })
+            .child(
+                Editor::new(&self.editor)
+                    .bg(cx.theme().background)
+                    .size_full(),
+            )
     }
 }
 
@@ -905,11 +1024,17 @@ pub fn create_simple_editor(
     cx: &mut Context<SimpleCodeEditor>,
 ) -> SimpleCodeEditor {
     let editor = cx.new(|cx| {
-        let editor = InputState::new(window, cx)
-            .code_editor(Language::from_str("sql"))
-            .multi_line(false)
-            .clean_on_escape();
-
+        let editor = EditorState::new(window, cx)
+            .language("sql")
+            .line_number(false)
+            // 过滤条件严格按单行语义使用：Enter 直接查询，不保留任何换行。
+            // `EditorState` 恒为多行（`EditorMode::MULTI_LINE`），旧版 `InputState`
+            // 的 `.multi_line(false)` 已无对应 API，用 `submit_on_enter` 等价表达。
+            .submit_on_enter(true)
+            .clean_on_escape()
+            // 行数写在 layout mode 上，代码编辑器的默认值是 2 行；不给这一行，
+            // 过滤条的外层容器是 auto 高度，会直接退化成 2 行的下界高度。
+            .rows(1);
         editor
     });
 
@@ -967,7 +1092,7 @@ impl TableFilterEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let clause = clause.into();
+        let clause = normalize_single_line_text(clause.into().as_str());
         self.order_by_editor.update(cx, |editor, cx| {
             editor.editor.update(cx, |input_state, cx| {
                 input_state.set_value(clause.clone(), window, cx);
@@ -980,14 +1105,14 @@ impl TableFilterEditor {
 
         self.where_editor.update(cx, |editor, cx| {
             editor.editor.update(cx, |input_state, _cx| {
-                input_state.lsp.completion_provider =
+                input_state.lsp_mut().completion_provider =
                     Some(Rc::new(WhereCompletionProvider::new(schema.clone())));
             });
         });
 
         self.order_by_editor.update(cx, |editor, cx| {
             editor.editor.update(cx, |input_state, _cx| {
-                input_state.lsp.completion_provider =
+                input_state.lsp_mut().completion_provider =
                     Some(Rc::new(OrderByCompletionProvider::new(schema_clone)));
             });
         });
@@ -1040,6 +1165,9 @@ impl EventEmitter<FilterEditorEvent> for TableFilterEditor {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{Focusable as _, TestAppContext, VisualTestContext, WindowOptions};
+    use gpui_component::Root;
+    use std::cell::Cell;
 
     fn sample_schema() -> TableSchema {
         TableSchema {
@@ -1053,6 +1181,7 @@ mod tests {
                     comment: None,
                     charset: None,
                     collation: None,
+                    is_auto_increment: false,
                 },
                 ColumnInfo {
                     name: "age".into(),
@@ -1063,6 +1192,7 @@ mod tests {
                     comment: None,
                     charset: None,
                     collation: None,
+                    is_auto_increment: false,
                 },
                 ColumnInfo {
                     name: "created_at".into(),
@@ -1073,6 +1203,7 @@ mod tests {
                     comment: None,
                     charset: None,
                     collation: None,
+                    is_auto_increment: false,
                 },
             ],
         }
@@ -1128,5 +1259,223 @@ mod tests {
     fn suggests_between_end_value_after_and() {
         let labels = labels_for("age BETWEEN 1 AND ", "");
         assert_eq!(labels.first().map(String::as_str), Some("0"));
+    }
+
+    #[test]
+    fn normalizes_crlf_lf_and_trailing_line_breaks_to_one_line() {
+        assert_eq!("a b", normalize_single_line_text("a\r\nb"));
+        assert_eq!("a b", normalize_single_line_text("a\nb"));
+        assert_eq!("a b", normalize_single_line_text("a\rb"));
+        assert_eq!("a", normalize_single_line_text("a\n"));
+        assert_eq!("a", normalize_single_line_text("a\r\n"));
+    }
+
+    /// 回归：过滤条收起时按单行语义使用，Enter 应直接查询。
+    ///
+    /// 外部化 gpui-component 时 `InputState.multi_line(false)` 被换成恒为
+    /// 多行的 `EditorState`，Enter 变成插入换行（查询仍会发，但输入框被撑成两行）。
+    #[gpui::test]
+    fn enter_applies_the_filter_without_inserting_a_newline(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+
+        let (window, editor) = cx.update(|cx| {
+            let mut editor = None;
+            let window = cx
+                .open_window(WindowOptions::default(), |window, cx| {
+                    let entity = cx.new(|cx| create_simple_editor(window, cx));
+                    editor = Some(entity.clone());
+                    cx.new(|cx| Root::new(entity, window, cx))
+                })
+                .expect("open filter editor test window");
+            (window, editor.expect("filter editor"))
+        });
+
+        let applied = Rc::new(Cell::new(0usize));
+        let sink = applied.clone();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|_window, cx| {
+            cx.subscribe(&editor, move |_, _: &FilterEditorEvent, _| {
+                sink.set(sink.get() + 1);
+            })
+            .detach();
+        });
+
+        let input = editor.read_with(&cx, |editor, _| editor.editor.clone());
+        let focus_handle = cx.read(|cx| input.read(cx).focus_handle(cx));
+        cx.update(|window, cx| window.focus(&focus_handle, cx));
+
+        cx.simulate_input("age > 18");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+
+        assert_eq!(
+            "age > 18",
+            cx.read(|cx| editor.read(cx).get_text_from_app(cx)),
+            "回车应按单行语义直接查询，而不是在输入框里插入换行"
+        );
+        assert!(applied.get() >= 1, "回车应触发一次查询");
+
+        cx.simulate_keystrokes("shift-enter");
+        cx.run_until_parked();
+        assert_eq!(
+            "age > 18",
+            cx.read(|cx| editor.read(cx).get_text_from_app(cx)),
+            "过滤条收起时 Shift+Enter 也不应留下不可见的换行"
+        );
+        let raw_text = cx.read(|cx| {
+            let editor = editor.read(cx);
+            editor.editor.read(cx).text().to_string()
+        });
+        assert!(
+            !raw_text.contains('\r') && !raw_text.contains('\n'),
+            "编辑器状态本身也必须不含换行，不能只在读取时过滤：{raw_text:?}"
+        );
+        assert!(applied.get() >= 2, "Shift+Enter 也应直接触发查询");
+    }
+
+    /// 回归：粘贴多行 SQL 时不能把换行藏在一行高的编辑器里。
+    #[gpui::test]
+    fn pasted_line_breaks_are_normalized_to_spaces(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+
+        let (window, editor) = cx.update(|cx| {
+            let mut editor = None;
+            let window = cx
+                .open_window(WindowOptions::default(), |window, cx| {
+                    let entity = cx.new(|cx| create_simple_editor(window, cx));
+                    editor = Some(entity.clone());
+                    cx.new(|cx| Root::new(entity, window, cx))
+                })
+                .expect("open filter editor test window");
+            (window, editor.expect("filter editor"))
+        });
+
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let input = editor.read_with(&cx, |editor, _| editor.editor.clone());
+        let focus_handle = cx.read(|cx| input.read(cx).focus_handle(cx));
+        cx.update(|window, cx| window.focus(&focus_handle, cx));
+
+        cx.simulate_input("age > 18\r\nAND name = 'Alice'\n");
+        cx.run_until_parked();
+
+        assert_eq!(
+            "age > 18 AND name = 'Alice'",
+            cx.read(|cx| editor.read(cx).get_text_from_app(cx)),
+            "粘贴进来的 CRLF/LF 应规范为空格，尾部换行应删除"
+        );
+        let raw_text = cx.read(|cx| {
+            let editor = editor.read(cx);
+            editor.editor.read(cx).text().to_string()
+        });
+        assert!(
+            !raw_text.contains('\r') && !raw_text.contains('\n'),
+            "编辑器状态本身也必须完成单行规范化：{raw_text:?}"
+        );
+    }
+
+    /// `data_grid` 里包住过滤条的那一层，原样搬来量高度。
+    struct FilterBarRow(Entity<TableFilterEditor>);
+
+    impl Render for FilterBarRow {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .w_full()
+                .px_2()
+                .py_1()
+                .child(self.0.clone())
+        }
+    }
+
+    /// 回归：过滤条输入框保持单行高度。
+    ///
+    /// `EditorState` 恒为多行且默认占 2 行高度，而过滤条外层是 auto 高度容器，
+    /// 不给它显式行数就会退化成 2 行的下界高度。
+    #[gpui::test]
+    fn filter_editor_keeps_a_single_line_height(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+
+        let (window, filter_editor) = cx.update(|cx| {
+            let mut filter_editor = None;
+            let window = cx
+                .open_window(WindowOptions::default(), |window, cx| {
+                    let entity = cx.new(|cx| TableFilterEditor::new(window, cx));
+                    filter_editor = Some(entity.clone());
+                    cx.new(|_| FilterBarRow(entity))
+                })
+                .expect("open table filter editor test window");
+            (window, filter_editor.expect("table filter editor"))
+        });
+
+        let cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+
+        for editor in [
+            filter_editor.read_with(&cx, |editor, _| editor.where_editor.clone()),
+            filter_editor.read_with(&cx, |editor, _| editor.order_by_editor.clone()),
+        ] {
+            let input = editor.read_with(&cx, |editor, _| editor.editor.clone());
+            let (line_height, bounds) = cx.read(|cx| {
+                let input = input.read(cx);
+                (
+                    input.line_height().expect("line height"),
+                    input.text_bounds().expect("laid out"),
+                )
+            });
+            assert!(
+                bounds.size.height < line_height * 2.0,
+                "过滤条输入框不应再占两行高：高度 {:?}，单行 {:?}",
+                bounds.size.height,
+                line_height,
+            );
+        }
+    }
+
+    /// 回归：过滤条件 completion 扫描必须按 UTF-8 字符边界回退。
+    ///
+    /// `Rope::char()` 接收 byte index，中文首字符占三个字节；用 `start -= 1`
+    /// 扫描会把索引 2 传进去并落在字符中间，导致应用崩溃。
+    #[gpui::test]
+    fn chinese_input_does_not_crash_in_filter_editors(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+
+        let (window, filter_editor) = cx.update(|cx| {
+            let mut filter_editor = None;
+            let window = cx
+                .open_window(WindowOptions::default(), |window, cx| {
+                    let entity = cx.new(|cx| TableFilterEditor::new(window, cx));
+                    filter_editor = Some(entity.clone());
+                    cx.new(|cx| Root::new(entity, window, cx))
+                })
+                .expect("open table filter editor test window");
+            (window, filter_editor.expect("table filter editor"))
+        });
+
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|_window, cx| {
+            filter_editor.update(cx, |editor, cx| {
+                editor.set_schema(sample_schema(), cx);
+            });
+        });
+
+        for editor in [
+            filter_editor.read_with(&cx, |editor, _| editor.where_editor.clone()),
+            filter_editor.read_with(&cx, |editor, _| editor.order_by_editor.clone()),
+        ] {
+            let input = editor.read_with(&cx, |editor, _| editor.editor.clone());
+            let focus_handle = cx.read(|cx| input.read(cx).focus_handle(cx));
+            cx.update(|window, cx| window.focus(&focus_handle, cx));
+
+            cx.simulate_input("中");
+            cx.run_until_parked();
+
+            assert_eq!(
+                "中",
+                editor.read_with(&cx, |editor, cx| editor.get_text_from_app(cx)),
+                "中文输入应保留在过滤器中，而不是触发 completion panic"
+            );
+        }
     }
 }

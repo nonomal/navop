@@ -3,7 +3,7 @@
 use crate::cloud_sync::models::*;
 use crate::cloud_sync::queue::{OperationQueue, SyncOperation};
 use crate::crypto::{self, CryptoError};
-use crate::storage::{ConnectionType, StoredConnection};
+use crate::storage::{ConnectionType, CredentialEntry, StoredConnection};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -17,6 +17,8 @@ pub enum SyncError {
     InvalidMasterKey,
     /// 密钥版本不匹配
     KeyVersionMismatch,
+    /// 云端主密钥已被其他设备更换，本机密钥已过期
+    MasterKeyChangedOnCloud,
     /// 网络错误
     NetworkError(String),
     /// 加解密错误
@@ -27,6 +29,26 @@ pub enum SyncError {
     StorageError(String),
     /// 未登录
     NotLoggedIn,
+    /// 团队管理操作被服务端拒绝（文案已本地化，可直接展示）
+    TeamAdmin(String),
+}
+
+impl SyncError {
+    /// 是否意味着"本机主密钥已不是云端那一把"
+    ///
+    /// 既包括云端主动上报了更高的密钥版本（其他设备改过主密钥），也包括拉取
+    /// 下来的密文用本机密钥解不开——本机密钥刚通过本地验证，所以后者只可能是
+    /// 云端数据由另一把密钥加密。这两种情况都引导用户输入新的主密钥，而不是
+    /// 让他怀疑自己输错了。
+    pub fn is_master_key_mismatch(&self) -> bool {
+        match self {
+            SyncError::MasterKeyChangedOnCloud | SyncError::KeyVersionMismatch => true,
+            SyncError::CryptoError(CryptoError::DecryptionFailed) => true,
+            SyncError::CryptoError(CryptoError::NoPasswordSet)
+            | SyncError::CryptoError(CryptoError::LoadVerificationFailed) => true,
+            _ => false,
+        }
+    }
 }
 
 impl std::fmt::Display for SyncError {
@@ -35,11 +57,15 @@ impl std::fmt::Display for SyncError {
             SyncError::NotUnlocked => write!(f, "请先输入主密钥解锁"),
             SyncError::InvalidMasterKey => write!(f, "主密钥错误"),
             SyncError::KeyVersionMismatch => write!(f, "密钥版本不匹配，请重新同步"),
+            SyncError::MasterKeyChangedOnCloud => {
+                write!(f, "云端主密钥已在其他设备上被修改，请输入新的主密钥")
+            }
             SyncError::NetworkError(e) => write!(f, "网络错误: {}", e),
             SyncError::CryptoError(e) => write!(f, "加解密错误: {}", e),
             SyncError::DataFormatError(e) => write!(f, "数据格式错误: {}", e),
             SyncError::StorageError(e) => write!(f, "存储错误: {}", e),
             SyncError::NotLoggedIn => write!(f, "请先登录云端账户"),
+            SyncError::TeamAdmin(message) => f.write_str(message),
         }
     }
 }
@@ -76,6 +102,11 @@ pub struct CloudSyncService {
     operation_queues: HashMap<String, OperationQueue>,
     /// 团队密钥缓存：team_id -> team_key
     team_keys: HashMap<String, String>,
+    /// 主密钥是否由调用方显式指定且应保持权威
+    ///
+    /// 应用内的共享服务不设置该标志，由同步引擎在每次同步前从本地 crypto
+    /// 模块对齐；持有独立测试/迁移场景的密钥时置位，避免被进程级主密钥覆盖。
+    master_key_pinned: bool,
 }
 
 impl CloudSyncService {
@@ -89,6 +120,7 @@ impl CloudSyncService {
             sync_states: HashMap::new(),
             operation_queues: HashMap::new(),
             team_keys: HashMap::new(),
+            master_key_pinned: false,
         }
     }
 
@@ -118,6 +150,7 @@ impl CloudSyncService {
         self.logged_in = false;
         self.user_id = None;
         self.master_key = None;
+        self.master_key_pinned = false;
         self.key_version = 0;
         self.sync_states.clear();
         self.operation_queues.clear();
@@ -150,11 +183,31 @@ impl CloudSyncService {
 
     /// 直接设置主密钥（不验证）
     ///
-    /// 用于从本地 crypto 模块同步密钥状态，跳过云端验证。
-    /// 调用者需确保密钥已通过本地验证。
+    /// 调用者显式声明该密钥为本服务实例的权威密钥：此后同步引擎不会再用
+    /// 本地 crypto 模块的全局主密钥覆盖它。用于改主密钥后的迁移、测试等
+    /// 场景；应用内的共享服务请交给引擎在同步前自动对齐。
     pub fn set_master_key_directly(&mut self, master_key: String) {
         self.master_key = Some(master_key);
+        self.master_key_pinned = true;
         // key_version 保持默认或之前的值，实际同步时会从云端更新
+    }
+
+    /// 由同步引擎从本地 crypto 模块注入主密钥（不取得权威、不置位 pinned）
+    pub fn set_master_key_from_local(&mut self, master_key: String) {
+        self.master_key = Some(master_key);
+    }
+
+    /// 当前主密钥是否由调用方显式指定
+    pub fn master_key_pinned(&self) -> bool {
+        self.master_key_pinned
+    }
+
+    /// 服务内当前的主密钥是否与给定密钥一致
+    ///
+    /// 主密钥被修改后，持有旧密钥的同步服务必须被重新注入，否则会用旧密钥去
+    /// 解已经换成新密文的云端数据。
+    pub fn master_key_matches(&self, master_key: &str) -> bool {
+        self.master_key.as_deref() == Some(master_key)
     }
 
     /// 解锁同步服务（验证主密钥）
@@ -362,6 +415,8 @@ impl CloudSyncService {
             params: serde_json::from_str(&conn.params_for_storage())
                 .unwrap_or(Value::Object(serde_json::Map::new())),
             owner_id: conn.owner_id.clone(),
+            preferred_open_mode: conn.preferred_open_mode,
+            ai_access_level: conn.ai_access_level,
         };
 
         let plaintext = serde_json::to_string(&plain_data)
@@ -386,17 +441,25 @@ impl CloudSyncService {
     }
 
     /// 准备上传工作空间到 sync_data（整体 blob 加密）
+    ///
+    /// `parent_link` 为父分组的云端引用，调用方负责把本地 `parent_id`
+    /// 解析成云端 ID（用 `WorkspaceParentLink::for_upload`）；父分组尚未
+    /// 取得云端 ID 时会得到 [`WorkspaceParentLink::Unknown`]，载荷按旧格式
+    /// 上报，目标设备据此保留本地层级并且不做误删。
     pub fn prepare_workspace_sync_data_upload(
         &self,
         ws: &crate::storage::Workspace,
+        parent_link: WorkspaceParentLink,
         team_id: Option<&str>,
         teams: &[Team],
     ) -> Result<CloudSyncData, SyncError> {
         let plain_data = WorkspacePlainData {
+            format_version: parent_link.payload_format_version(),
             name: ws.name.clone(),
             color: ws.color.clone(),
             icon: ws.icon.clone(),
             sort_order: ws.sort_order,
+            parent_cloud_id: parent_link.cloud_id().map(str::to_string),
         };
 
         let plaintext = serde_json::to_string(&plain_data)
@@ -413,6 +476,50 @@ impl CloudSyncService {
             data_type: data_type::WORKSPACE.to_string(),
             encrypted_data,
             key_version,
+            checksum,
+            version: 1,
+            updated_at: current_timestamp(),
+            deleted_at: None,
+        })
+    }
+
+    /// 准备上传个人钥匙串条目。
+    ///
+    /// 密码、已导入的私钥内容和私钥口令会包含在整体加密 blob 中；
+    /// 本机私钥路径永不进入同步载荷。
+    pub fn prepare_credential_sync_data_upload(
+        &self,
+        credential: &CredentialEntry,
+    ) -> Result<CloudSyncData, SyncError> {
+        if credential.team_id.is_some() {
+            return Err(SyncError::DataFormatError(
+                "personal credential sync does not support team credentials".to_string(),
+            ));
+        }
+
+        let plain_data = CredentialPlainData {
+            format_version: 2,
+            name: credential.name.clone(),
+            username: credential.username.clone(),
+            password: credential.password.clone(),
+            private_key_content: credential.private_key_content.clone(),
+            passphrase: credential.passphrase.clone(),
+            ssh_expect: credential.ssh_expect.clone(),
+            owner_id: credential.owner_id.clone(),
+            forward_to_agent: credential.forward_to_agent,
+        };
+        let plaintext = serde_json::to_string(&plain_data)
+            .map_err(|error| SyncError::DataFormatError(error.to_string()))?;
+        let checksum = Self::calculate_blob_checksum(&plaintext);
+        let encrypted_data = self.encrypt_blob(&plaintext, None)?;
+
+        Ok(CloudSyncData {
+            id: uuid::Uuid::new_v4().to_string(),
+            owner_id: self.user_id.clone().unwrap_or_default(),
+            team_id: None,
+            data_type: data_type::CREDENTIAL.to_string(),
+            encrypted_data,
+            key_version: self.key_version,
             checksum,
             version: 1,
             updated_at: current_timestamp(),
@@ -462,6 +569,8 @@ impl CloudSyncService {
                 updated_at: None,
                 team_id: cloud_data.team_id.clone(),
                 owner_id: plain_data.owner_id,
+                preferred_open_mode: plain_data.preferred_open_mode,
+                ai_access_level: plain_data.ai_access_level,
             },
             workspace_cloud_id,
         ))
@@ -472,23 +581,97 @@ impl CloudSyncService {
         &self,
         cloud_data: &CloudSyncData,
     ) -> Result<crate::storage::Workspace, SyncError> {
+        self.decrypt_sync_data_workspace_with_parent_link(cloud_data)
+            .map(|(workspace, _)| workspace)
+    }
+
+    /// 解密 sync_data 中的工作空间数据，并返回其父分组关系
+    ///
+    /// 返回的 `Workspace.parent_id` 始终为 `None`：本地父分组 ID 必须由调用方
+    /// 根据 `WorkspaceParentLink` 在目标设备上重新解析。
+    pub fn decrypt_sync_data_workspace_with_parent_link(
+        &self,
+        cloud_data: &CloudSyncData,
+    ) -> Result<(crate::storage::Workspace, WorkspaceParentLink), SyncError> {
         let plaintext =
             self.decrypt_blob(&cloud_data.encrypted_data, cloud_data.team_id.as_deref())?;
         let plain_data: WorkspacePlainData = serde_json::from_str(&plaintext)
             .map_err(|e| SyncError::DataFormatError(e.to_string()))?;
 
-        Ok(crate::storage::Workspace {
+        let parent_link = WorkspaceParentLink::from_payload(
+            plain_data.format_version,
+            plain_data.parent_cloud_id.clone(),
+        );
+
+        Ok((
+            crate::storage::Workspace {
+                id: None,
+                name: plain_data.name,
+                color: plain_data.color,
+                icon: plain_data.icon,
+                parent_id: None,
+                created_at: None,
+                updated_at: Some(cloud_data.updated_at / 1000),
+                cloud_id: Some(cloud_data.id.clone()),
+                last_synced_at: Some(cloud_data.updated_at / 1000),
+                sort_order: plain_data.sort_order,
+                sidebar_collapsed: false,
+            },
+            parent_link,
+        ))
+    }
+
+    /// 解密个人钥匙串同步记录。
+    pub fn decrypt_sync_data_credential(
+        &self,
+        cloud_data: &CloudSyncData,
+    ) -> Result<CredentialEntry, SyncError> {
+        if cloud_data.data_type != data_type::CREDENTIAL {
+            return Err(SyncError::DataFormatError(format!(
+                "expected credential data, got {}",
+                cloud_data.data_type
+            )));
+        }
+        if cloud_data.team_id.is_some() {
+            return Err(SyncError::DataFormatError(
+                "personal credential sync data must not have a team".to_string(),
+            ));
+        }
+
+        let plaintext = self.decrypt_blob(&cloud_data.encrypted_data, None)?;
+        let checksum = Self::calculate_blob_checksum(&plaintext);
+        if checksum != cloud_data.checksum {
+            return Err(SyncError::DataFormatError(
+                "credential checksum mismatch".to_string(),
+            ));
+        }
+        let plain_data: CredentialPlainData = serde_json::from_str(&plaintext)
+            .map_err(|error| SyncError::DataFormatError(error.to_string()))?;
+        if !matches!(plain_data.format_version, 1 | 2) {
+            return Err(SyncError::DataFormatError(format!(
+                "unsupported credential format version {}",
+                plain_data.format_version
+            )));
+        }
+        let synced_at = cloud_data.updated_at / 1000;
+
+        Ok(CredentialEntry {
             id: None,
             name: plain_data.name,
-            color: plain_data.color,
-            icon: plain_data.icon,
-            parent_id: None,
-            created_at: None,
-            updated_at: Some(cloud_data.updated_at / 1000),
+            username: plain_data.username,
+            password: plain_data.password,
+            private_key_path: None,
+            private_key_content: plain_data.private_key_content,
+            passphrase: plain_data.passphrase,
+            ssh_expect: plain_data.ssh_expect,
+            sync_enabled: true,
             cloud_id: Some(cloud_data.id.clone()),
-            last_synced_at: Some(cloud_data.updated_at / 1000),
-            sort_order: plain_data.sort_order,
-            sidebar_collapsed: false,
+            last_synced_at: Some(synced_at),
+            team_id: None,
+            owner_id: plain_data.owner_id,
+            created_at: None,
+            updated_at: Some(synced_at),
+            forward_to_agent: plain_data.forward_to_agent,
         })
     }
 
@@ -522,6 +705,80 @@ impl CloudSyncService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tool_runtime::AiAccessLevel;
+
+    fn ai_access_connection(level: AiAccessLevel) -> StoredConnection {
+        StoredConnection {
+            ai_access_level: level,
+            id: Some(1),
+            credential_revision: Some(1),
+            name: "prod".to_string(),
+            connection_type: ConnectionType::Database,
+            params: r#"{"host":"localhost","port":5432}"#.to_string(),
+            workspace_id: None,
+            selected_databases: None,
+            remark: None,
+            sync_enabled: true,
+            cloud_id: None,
+            last_synced_at: None,
+            last_used_at: None,
+            sort_order: None,
+            created_at: None,
+            updated_at: None,
+            team_id: None,
+            owner_id: None,
+            preferred_open_mode: None,
+        }
+    }
+
+    #[test]
+    fn connection_sync_payload_carries_ai_access_level() {
+        let mut service = CloudSyncService::new();
+        service.set_master_key_directly("test_blob_key".to_string());
+
+        let cloud_data = service
+            .prepare_sync_data_upload(&ai_access_connection(AiAccessLevel::Denied), None, &[])
+            .unwrap();
+        let plaintext = service
+            .decrypt_blob(&cloud_data.encrypted_data, None)
+            .unwrap();
+        // 载荷必须带级别，否则换设备/换客户端后策略会丢。
+        assert!(
+            plaintext.contains(r#""ai_access_level":"denied""#),
+            "payload should carry the level: {plaintext}"
+        );
+
+        let (decrypted, _) = service
+            .decrypt_sync_data_connection_with_workspace_cloud_id(&cloud_data)
+            .unwrap();
+        assert_eq!(AiAccessLevel::Denied, decrypted.ai_access_level);
+    }
+
+    #[test]
+    fn connection_sync_payload_defaults_missing_ai_access_level_to_allowed() {
+        let mut service = CloudSyncService::new();
+        service.set_master_key_directly("test_blob_key".to_string());
+
+        // 老客户端上传的载荷没有该字段：必须按默认「允许」解析，而不是报错。
+        let legacy_plain = r#"{"id":1,"name":"prod","connection_type":"Database","params":"{}"}"#;
+        let data = service.encrypt_blob(legacy_plain, None).unwrap();
+        let cloud_data = CloudSyncData {
+            id: "cloud-1".to_string(),
+            owner_id: "user-1".to_string(),
+            team_id: None,
+            data_type: data_type::CONNECTION.to_string(),
+            encrypted_data: data,
+            key_version: 1,
+            checksum: String::new(),
+            version: 1,
+            updated_at: 1,
+            deleted_at: None,
+        };
+        let (decrypted, _) = service
+            .decrypt_sync_data_connection_with_workspace_cloud_id(&cloud_data)
+            .unwrap();
+        assert_eq!(AiAccessLevel::Allowed, decrypted.ai_access_level);
+    }
 
     #[test]
     fn test_blob_encrypt_decrypt() {
@@ -578,6 +835,7 @@ mod tests {
         service.set_master_key_directly("test_blob_key".to_string());
 
         let conn = StoredConnection {
+            ai_access_level: Default::default(),
             id: Some(1),
             credential_revision: Some(1),
             name: "db".to_string(),
@@ -595,6 +853,7 @@ mod tests {
             updated_at: None,
             team_id: None,
             owner_id: None,
+            preferred_open_mode: None,
         };
 
         let cloud_data = service
@@ -622,7 +881,7 @@ mod tests {
         workspace.sort_order = Some(7);
 
         let cloud_data = service
-            .prepare_workspace_sync_data_upload(&workspace, None, &[])
+            .prepare_workspace_sync_data_upload(&workspace, WorkspaceParentLink::Root, None, &[])
             .unwrap();
         let plaintext = service
             .decrypt_blob(&cloud_data.encrypted_data, None)
@@ -632,6 +891,80 @@ mod tests {
 
         assert_eq!(Some(7), plain_data.sort_order);
         assert_eq!(Some(7), decrypted.sort_order);
+    }
+
+    #[test]
+    fn workspace_sync_data_roundtrips_parent_cloud_id() {
+        let mut service = CloudSyncService::new();
+        service.set_master_key_directly("test_blob_key".to_string());
+        let workspace = crate::storage::Workspace::new("backend".to_string());
+
+        let cloud_data = service
+            .prepare_workspace_sync_data_upload(
+                &workspace,
+                WorkspaceParentLink::Cloud("parent-cloud-1".to_string()),
+                None,
+                &[],
+            )
+            .unwrap();
+        let plaintext = service
+            .decrypt_blob(&cloud_data.encrypted_data, None)
+            .unwrap();
+        let plain_data: WorkspacePlainData = serde_json::from_str(&plaintext).unwrap();
+        let (decrypted, link) = service
+            .decrypt_sync_data_workspace_with_parent_link(&cloud_data)
+            .unwrap();
+
+        assert_eq!(WORKSPACE_PAYLOAD_FORMAT_VERSION, plain_data.format_version);
+        assert_eq!(
+            Some("parent-cloud-1".to_string()),
+            plain_data.parent_cloud_id
+        );
+        assert_eq!("backend", decrypted.name);
+        assert_eq!(
+            WorkspaceParentLink::Cloud("parent-cloud-1".to_string()),
+            link
+        );
+    }
+
+    #[test]
+    fn workspace_sync_data_marks_uploaded_root_group_as_root() {
+        let mut service = CloudSyncService::new();
+        service.set_master_key_directly("test_blob_key".to_string());
+        let workspace = crate::storage::Workspace::new("root".to_string());
+
+        let cloud_data = service
+            .prepare_workspace_sync_data_upload(&workspace, WorkspaceParentLink::Root, None, &[])
+            .unwrap();
+        let (_, link) = service
+            .decrypt_sync_data_workspace_with_parent_link(&cloud_data)
+            .unwrap();
+
+        assert_eq!(WorkspaceParentLink::Root, link);
+    }
+
+    #[test]
+    fn workspace_sync_data_reports_unknown_hierarchy_when_parent_has_no_cloud_id() {
+        let mut service = CloudSyncService::new();
+        service.set_master_key_directly("test_blob_key".to_string());
+        let workspace = crate::storage::Workspace::new("child".to_string());
+        let parent_link = WorkspaceParentLink::for_upload(Some(3), None);
+
+        let cloud_data = service
+            .prepare_workspace_sync_data_upload(&workspace, parent_link, None, &[])
+            .unwrap();
+        let plaintext = service
+            .decrypt_blob(&cloud_data.encrypted_data, None)
+            .unwrap();
+        let plain_data: WorkspacePlainData = serde_json::from_str(&plaintext).unwrap();
+        let (_, link) = service
+            .decrypt_sync_data_workspace_with_parent_link(&cloud_data)
+            .unwrap();
+
+        // 父分组云端 ID 未知时不能谎称根分组，否则目标设备会永久丢失层级。
+        assert_eq!(0, plain_data.format_version);
+        assert_eq!(None, plain_data.parent_cloud_id);
+        assert_eq!(WorkspaceParentLink::Unknown, link);
     }
 
     #[test]
@@ -655,8 +988,149 @@ mod tests {
         };
 
         let decrypted = service.decrypt_sync_data_workspace(&cloud_data).unwrap();
+        let (_, link) = service
+            .decrypt_sync_data_workspace_with_parent_link(&cloud_data)
+            .unwrap();
 
         assert_eq!("legacy", decrypted.name);
         assert_eq!(None, decrypted.sort_order);
+        // 旧载荷没有层级信息，应用时必须保留本地已有的父子关系。
+        assert_eq!(WorkspaceParentLink::Unknown, link);
+    }
+
+    #[test]
+    fn credential_sync_data_roundtrips_secrets_without_local_private_key_path() {
+        let mut service = CloudSyncService::new();
+        service.set_logged_in("personal-user".to_string());
+        service.set_master_key_directly("credential-sync-test-key".to_string());
+        let mut credential = CredentialEntry::new("production");
+        credential.username = Some("deploy".to_string());
+        credential.password = Some("credential-password-unique".to_string());
+        credential.private_key_path = Some("/private/local-only/id_ed25519".to_string());
+        credential.private_key_content = Some("credential-private-key-unique".to_string());
+        credential.passphrase = Some("credential-passphrase-unique".to_string());
+        credential.sync_enabled = true;
+        credential.owner_id = Some("personal-user".to_string());
+
+        let record = service
+            .prepare_credential_sync_data_upload(&credential)
+            .expect("credential prepares");
+        let serialized = serde_json::to_string(&record).expect("record serializes");
+        let plaintext = service
+            .decrypt_blob(&record.encrypted_data, None)
+            .expect("credential blob decrypts");
+        let plaintext_value: Value =
+            serde_json::from_str(&plaintext).expect("credential plaintext parses");
+        let decrypted = service
+            .decrypt_sync_data_credential(&record)
+            .expect("credential record decrypts");
+
+        assert_eq!(data_type::CREDENTIAL, record.data_type);
+        assert_eq!("personal-user", record.owner_id);
+        assert_eq!("production", decrypted.name);
+        assert_eq!(Some("deploy".to_string()), decrypted.username);
+        assert_eq!(
+            Some("credential-password-unique".to_string()),
+            decrypted.password
+        );
+        assert_eq!(
+            Some("credential-private-key-unique".to_string()),
+            decrypted.private_key_content
+        );
+        assert_eq!(
+            Some("credential-passphrase-unique".to_string()),
+            decrypted.passphrase
+        );
+        assert_eq!(None, decrypted.private_key_path);
+        assert!(plaintext_value.get("private_key_path").is_none());
+        for secret in [
+            "credential-password-unique",
+            "credential-private-key-unique",
+            "credential-passphrase-unique",
+            "/private/local-only/id_ed25519",
+        ] {
+            assert!(!serialized.contains(secret));
+        }
+    }
+
+    #[test]
+    fn credential_sync_data_rejects_wrong_type_team_and_checksum_tampering() {
+        let mut service = CloudSyncService::new();
+        service.set_master_key_directly("credential-sync-test-key".to_string());
+        let credential = CredentialEntry::new("production");
+        let record = service
+            .prepare_credential_sync_data_upload(&credential)
+            .expect("credential prepares");
+
+        let mut wrong_type = record.clone();
+        wrong_type.data_type = data_type::CONNECTION.to_string();
+        assert!(matches!(
+            service.decrypt_sync_data_credential(&wrong_type),
+            Err(SyncError::DataFormatError(message))
+                if message.contains("expected credential data")
+        ));
+
+        let mut team_record = record.clone();
+        team_record.team_id = Some("team-1".to_string());
+        assert!(matches!(
+            service.decrypt_sync_data_credential(&team_record),
+            Err(SyncError::DataFormatError(message))
+                if message.contains("must not have a team")
+        ));
+
+        let mut tampered_checksum = record;
+        tampered_checksum.checksum = "not-the-plaintext-checksum".to_string();
+        assert!(matches!(
+            service.decrypt_sync_data_credential(&tampered_checksum),
+            Err(SyncError::DataFormatError(message))
+                if message.contains("checksum mismatch")
+        ));
+    }
+
+    #[test]
+    fn credential_sync_data_rejects_unknown_format_and_team_uploads() {
+        let mut service = CloudSyncService::new();
+        service.set_master_key_directly("credential-sync-test-key".to_string());
+        let credential = CredentialEntry::new("production");
+        let mut record = service
+            .prepare_credential_sync_data_upload(&credential)
+            .expect("credential prepares");
+        let plaintext = service
+            .decrypt_blob(&record.encrypted_data, None)
+            .expect("credential blob decrypts");
+        let mut plaintext_value: Value =
+            serde_json::from_str(&plaintext).expect("credential plaintext parses");
+        plaintext_value["format_version"] = Value::from(3);
+        let unsupported_plaintext =
+            serde_json::to_string(&plaintext_value).expect("credential plaintext serializes");
+        record.checksum = CloudSyncService::calculate_blob_checksum(&unsupported_plaintext);
+        record.encrypted_data = service
+            .encrypt_blob(&unsupported_plaintext, None)
+            .expect("credential blob encrypts");
+
+        assert!(matches!(
+            service.decrypt_sync_data_credential(&record),
+            Err(SyncError::DataFormatError(message))
+                if message.contains("unsupported credential format version 3")
+        ));
+
+        let mut team_credential = CredentialEntry::new("team production");
+        team_credential.team_id = Some("team-1".to_string());
+        assert!(matches!(
+            service.prepare_credential_sync_data_upload(&team_credential),
+            Err(SyncError::DataFormatError(message))
+                if message.contains("does not support team credentials")
+        ));
+    }
+
+    #[test]
+    fn credential_sync_data_requires_unlocked_personal_master_key() {
+        let service = CloudSyncService::new();
+        let credential = CredentialEntry::new("production");
+
+        assert!(matches!(
+            service.prepare_credential_sync_data_upload(&credential),
+            Err(SyncError::NotUnlocked)
+        ));
     }
 }

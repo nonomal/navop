@@ -13,7 +13,8 @@ use std::time::Duration;
 
 use agent_runtime::error::ToolError;
 use agent_runtime::model::{
-    MockModelClient, ModelRequest, ModelResponse, ModelStream, ModelStreamEvent, function_tool_call,
+    MockModelClient, ModelRequest, ModelResponse, ModelStream, ModelStreamEvent, Role,
+    function_tool_call,
 };
 use agent_runtime::tools::builtin::{EchoTool, default_agent_tools};
 use agent_runtime::tools::{
@@ -481,16 +482,28 @@ async fn agent_loop_compacts_large_history_before_model_request() {
 
     let requests = model.received_requests();
     assert_eq!(2, requests.len());
-    assert!(
-        requests[0].messages[0]
-            .content_as_text()
-            .contains("上下文压缩")
-    );
+    assert!(requests[0].messages[0].content_as_text().contains("Codex"));
     assert!(
         requests[1]
             .messages
             .iter()
             .any(|message| message.content_as_text().contains("旧上下文说明用户要部署"))
+    );
+    assert_eq!(Role::System, requests[1].messages[0].role);
+    assert_eq!(
+        1,
+        requests[1]
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::System)
+            .count(),
+        "压缩后请求只能有一条 system 且必须位于开头,否则 Qwen 等严格后端报 \
+         `System message must be at the beginning`: {:?}",
+        requests[1]
+            .messages
+            .iter()
+            .map(|message| &message.role)
+            .collect::<Vec<_>>()
     );
     assert!(
         session
@@ -976,12 +989,12 @@ async fn current_plan_is_included_in_next_turn_prompt() {
     let requests = model.received_requests();
     assert_eq!(3, requests.len());
     let system = requests[2].messages[0].content_as_text();
-    assert!(system.contains("当前计划(Todo)状态"));
-    assert!(system.contains("目标: 安排今天晚上"));
+    assert!(system.contains("<plan_context>"));
+    assert!(system.contains("安排今天晚上"));
     assert!(system.contains("写作业"));
     assert!(system.contains("做晚饭"));
     assert!(system.contains("Pending"));
-    assert!(system.contains("不要把工具调用写成普通文本"));
+    assert!(system.contains("update_plan"));
 }
 
 #[tokio::test]
@@ -1195,9 +1208,7 @@ async fn ask_mode_does_not_send_tools_or_tool_choice() {
         "Ask 模式不能向模型传递 tool_choice"
     );
     let system = requests[0].messages[0].content_as_text();
-    assert!(!system.contains("可用 function calling 工具名"));
-    assert!(!system.contains("update_plan"));
-    assert!(!system.contains("delegate_task"));
+    assert!(!system.contains("function calling"));
 }
 
 #[tokio::test]
@@ -1660,6 +1671,100 @@ async fn agent_retries_after_unknown_pseudo_tool_call() {
 }
 
 #[tokio::test]
+async fn agent_reports_empty_function_name_as_provider_protocol_error() {
+    let model = Arc::new(MockModelClient::new([ModelResponse::tool_call(
+        function_tool_call("c_empty", "", "{}"),
+    )]));
+    let runtime = Runtime::new(RuntimeServices::new(
+        model.clone(),
+        Arc::new(ToolRouter::new(
+            ToolRegistry::new().with_tool(Arc::new(EchoTool)),
+        )),
+    ));
+    let session = runtime.create_session(ResourceContext::new());
+
+    let outcome = runtime
+        .run_turn_blocking(session.id(), "查询连接".into(), TaskKind::Agent)
+        .await
+        .expect("run agent turn");
+
+    assert!(
+        matches!(
+            outcome,
+            TaskOutcome::Failed { reason }
+                if reason.contains("<empty>") && reason.contains("protocol error")
+        ),
+        "空 function name 必须明确报告 Provider 协议错误"
+    );
+    assert_eq!(1, model.request_count(), "协议错误不应被重复回喂");
+}
+
+#[tokio::test]
+async fn unavailable_tool_preserves_raw_invalid_function_name() {
+    let model = Arc::new(MockModelClient::new([
+        ModelResponse::tool_call(function_tool_call("c_invalid", "___", "{}")),
+        ModelResponse::text("已改用可用工具。"),
+    ]));
+    let runtime = Runtime::new(RuntimeServices::new(
+        model.clone(),
+        Arc::new(ToolRouter::new(
+            ToolRegistry::new().with_tool(Arc::new(EchoTool)),
+        )),
+    ));
+    let session = runtime.create_session(ResourceContext::new());
+    let mut rx = runtime.subscribe();
+
+    let outcome = runtime
+        .run_turn_blocking(session.id(), "查询连接".into(), TaskKind::Agent)
+        .await
+        .expect("run agent turn");
+
+    assert!(matches!(outcome, TaskOutcome::Completed { .. }));
+    let events = drain_events(&mut rx);
+    assert!(events.iter().any(|event| {
+        matches!(
+            event,
+            RuntimeEvent::ObservationAdded { observation, .. }
+                if !observation.success
+                    && observation.tool_name.as_str() == "invalid_tool_name"
+                    && observation.summary.contains("`___`")
+                    && !observation.summary.contains("`invalid_tool_name`")
+        )
+    }));
+}
+
+#[tokio::test]
+async fn agent_stops_when_same_unknown_tool_is_repeated_consecutively() {
+    let model = Arc::new(MockModelClient::new([
+        ModelResponse::tool_call(function_tool_call("c_missing_1", "missing_tool", "{}")),
+        ModelResponse::tool_call(function_tool_call("c_missing_2", "missing_tool", "{}")),
+        ModelResponse::text("不应走到这里。"),
+    ]));
+    let runtime = Runtime::new(RuntimeServices::new(
+        model.clone(),
+        Arc::new(ToolRouter::new(
+            ToolRegistry::new().with_tool(Arc::new(EchoTool)),
+        )),
+    ));
+    let session = runtime.create_session(ResourceContext::new());
+
+    let outcome = runtime
+        .run_turn_blocking(session.id(), "查询连接".into(), TaskKind::Agent)
+        .await
+        .expect("run agent turn");
+
+    assert!(
+        matches!(
+            outcome,
+            TaskOutcome::Failed { reason }
+                if reason.contains("missing_tool") && reason.contains("consecutive")
+        ),
+        "连续重复同一未知工具应 fail fast"
+    );
+    assert_eq!(2, model.request_count(), "第二次重复后不应继续重试");
+}
+
+#[tokio::test]
 async fn system_prompt_lists_available_tools_and_json_rule() {
     let model = Arc::new(MockModelClient::new([ModelResponse::text("ok")]));
     let runtime = Runtime::new(RuntimeServices::new(
@@ -1680,8 +1785,9 @@ async fn system_prompt_lists_available_tools_and_json_rule() {
     assert!(system.contains("echo"));
     assert!(system.contains("update_plan"));
     assert!(system.contains("delegate_task"));
-    assert!(system.contains("arguments 必须是合法 JSON object"));
-    assert!(system.contains("不要调用名为 `tool`"));
+    assert!(system.contains("JSON object"));
+    assert!(!system.contains("`tool`"));
+    assert!(!system.contains("generic pseudo-tool"));
 }
 
 #[tokio::test]
@@ -1704,6 +1810,16 @@ async fn system_prompt_guides_visible_terminal_requests_to_terminal_exec() {
                 .with_tool(Arc::new(PromptOnlyTool::new(
                     "terminal.control",
                     "Control a visible terminal.",
+                    RiskLevel::High,
+                )))
+                .with_tool(Arc::new(PromptOnlyTool::new(
+                    "terminal.write_command",
+                    "Write a command directly to a visible terminal.",
+                    RiskLevel::High,
+                )))
+                .with_tool(Arc::new(PromptOnlyTool::new(
+                    "terminal.write_keys",
+                    "Write raw key bytes to a visible terminal.",
                     RiskLevel::High,
                 )))
                 .with_tool(Arc::new(PromptOnlyTool::new(
@@ -1732,22 +1848,18 @@ async fn system_prompt_guides_visible_terminal_requests_to_terminal_exec() {
     let system = requests[0].messages[0].content_as_text();
     assert!(system.contains("terminal_exec"));
     assert!(system.contains("terminal_control"));
+    assert!(system.contains("terminal_write_command"));
+    assert!(system.contains("terminal_write_keys"));
+    assert!(system.contains("[58,119,113,13]"));
+    assert!(system.contains("PTY"));
     assert!(system.contains("ssh_exec"));
-    assert!(system.contains("可见终端"));
     assert!(system.contains("submit=true"));
-    assert!(system.contains("不要声称有 exit code"));
-    assert!(system.contains("不要用 `ssh_exec` 替代"));
-    assert!(system.contains("默认优先"));
-    assert!(system.contains("当前工作目录"));
-    assert!(system.contains("虚拟环境"));
+    assert!(system.contains("exit code"));
+    assert!(system.contains("`ssh_exec`"));
     assert!(system.contains("alias"));
-    assert!(system.contains("独立 SSH channel"));
+    assert!(system.contains("SSH channel"));
     assert!(system.contains("terminal_read"));
-    assert!(system.contains("PTY 现场"));
-    assert!(system.contains("不要为了重新获得输出而重复执行命令"));
-    assert!(system.contains("最少行数"));
     assert!(system.contains("Ctrl+C"));
-    assert!(system.contains("取消对话不会中断终端任务"));
     assert!(system.contains("\\u0003"));
 }
 
@@ -1784,10 +1896,9 @@ async fn system_prompt_prefers_canonical_runtime_tool_names() {
 
     let requests = model.received_requests();
     let system = requests[0].messages[0].content_as_text();
-    assert!(system.contains("统一工具命名规则"));
-    assert!(system.contains("数据库写入使用 `db_exec`"));
-    assert!(system.contains("SFTP 文件操作使用 `sftp_read`"));
-    assert!(system.contains("Redis 操作使用 `redis_get`"));
+    assert!(system.contains("db_exec"));
+    assert!(system.contains("sftp_read"));
+    assert!(system.contains("redis_get"));
     assert!(!system.contains("兼容"));
     assert!(!system.contains("db_execute_sql"));
     assert!(!system.contains("ssh_read_file"));
@@ -1817,13 +1928,58 @@ async fn system_prompt_includes_current_resource_context() {
 
     let requests = model.received_requests();
     let system = requests[0].messages[0].content_as_text();
-    assert!(system.contains("资源池"));
-    assert!(system.contains("target 参数"));
     assert!(system.contains("prod analytics"));
-    assert!(system.contains("类型=postgres"));
+    assert!(system.contains("postgres"));
     assert!(system.contains("id=db-1"));
-    assert!(system.contains("[当前]"));
     assert!(system.contains("database=ai_app"));
     assert!(system.contains("schema=public"));
     assert!(!system.contains("connection、connection_id、session_id"));
+}
+
+#[tokio::test]
+async fn reported_token_usage_updates_session_context_tokens() {
+    let mut response = ModelResponse::text("回答完毕。");
+    response.usage = Some(agent_runtime::model::TokenUsage {
+        prompt_tokens: 1200,
+        completion_tokens: 300,
+        total_tokens: 1500,
+    });
+    let model = Arc::new(MockModelClient::new([response]));
+    let runtime = Runtime::new(RuntimeServices::new(
+        model,
+        Arc::new(ToolRouter::new(ToolRegistry::new())),
+    ));
+    let session = runtime.create_session(ResourceContext::new());
+
+    runtime
+        .run_turn_blocking(session.id(), "随便问点什么".into(), TaskKind::Ask)
+        .await
+        .expect("run ask turn");
+
+    assert_eq!(
+        session.context_tokens(),
+        Some(1500),
+        "模型报告的计量应写入会话的上下文占用"
+    );
+}
+
+#[tokio::test]
+async fn absent_token_usage_leaves_session_context_tokens_unset() {
+    let model = Arc::new(MockModelClient::new([ModelResponse::text("没有计量的回答。")]));
+    let runtime = Runtime::new(RuntimeServices::new(
+        model,
+        Arc::new(ToolRouter::new(ToolRegistry::new())),
+    ));
+    let session = runtime.create_session(ResourceContext::new());
+
+    runtime
+        .run_turn_blocking(session.id(), "随便问点什么".into(), TaskKind::Ask)
+        .await
+        .expect("run ask turn");
+
+    assert_eq!(
+        session.context_tokens(),
+        None,
+        "provider 不报告计量时不能装作测过(不是 Some(0))"
+    );
 }

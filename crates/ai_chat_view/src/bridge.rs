@@ -14,22 +14,24 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use self::model_policy::{
-    should_disable_function_calling_for_model, should_disable_tool_choice_for_model,
-    should_stream_tools_via_completion,
+    reasoning_effort_for_request, should_disable_function_calling_for_model,
+    should_disable_tool_choice_for_model, should_stream_tools_via_completion,
 };
 use self::stream_tools::merge_stream_tool_calls;
 use agent_runtime::model::{
-    ModelClient, ModelRequest, ModelResponse, ModelStream, ModelStreamEvent, ToolCall,
+    ModelClient, ModelRequest, ModelResponse, ModelStream, ModelStreamEvent, TokenUsage, ToolCall,
     model_response_into_stream,
 };
 use agent_runtime::{Runtime, RuntimeError, RuntimeServices, ToolRegistry, ToolRouter};
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream;
+use llm_connector::types::ReasoningEffort;
 use one_core::llm::{
     ChatRequest, GlobalProviderState, LlmConnector, LlmProvider, ProviderConfig,
     extract_stream_text_parts,
 };
+use rust_i18n::t;
 
 mod model_policy;
 mod stream_tools;
@@ -37,6 +39,29 @@ mod stream_tools;
 mod tests;
 
 const DEBUG_PREVIEW_CHARS: usize = 1200;
+
+/// 没有任何已启用 provider 时仍需要一个可创建会话的 Runtime。
+///
+/// 聊天壳、会话历史和 ACP 都不依赖本地模型真正可用；只有本地后端发起一轮
+/// 采样时才需要。这里把失败推迟到采样点，避免空配置直接把整个 AI 页面挡住。
+struct UnconfiguredModelClient;
+
+#[async_trait]
+impl ModelClient for UnconfiguredModelClient {
+    async fn complete(&self, _request: ModelRequest) -> Result<ModelResponse, RuntimeError> {
+        Err(RuntimeError::model(
+            t!("AgentUi.configure_model_before_send").to_string(),
+        ))
+    }
+
+    fn model_name(&self) -> &str {
+        "unconfigured"
+    }
+}
+
+pub(crate) fn build_unconfigured_runtime(registry: ToolRegistry) -> anyhow::Result<Arc<Runtime>> {
+    build_runtime(Arc::new(UnconfiguredModelClient), registry)
+}
 
 /// 把 [`LlmProvider`] 适配为 agent_runtime 的 [`ModelClient`]。
 ///
@@ -47,6 +72,8 @@ pub struct LlmModelClient {
     model: String,
     temperature: Option<f32>,
     max_tokens: Option<u32>,
+    /// 用户为该模型设置的默认思考级别；`None` 表示跟随上游默认。
+    reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl LlmModelClient {
@@ -56,7 +83,13 @@ impl LlmModelClient {
             model: model.into(),
             temperature: None,
             max_tokens: None,
+            reasoning_effort: None,
         }
+    }
+
+    pub fn with_reasoning_effort(mut self, reasoning_effort: ReasoningEffort) -> Self {
+        self.reasoning_effort = Some(reasoning_effort);
+        self
     }
 
     pub fn with_temperature(mut self, temperature: f32) -> Self {
@@ -76,14 +109,32 @@ impl LlmModelClient {
         let disable_tool_choice =
             should_disable_tool_choice_for_model(self.provider.provider_name(), &self.model);
 
+        let tools = if disable_function_calling {
+            None
+        } else {
+            (!request.tools.is_empty()).then_some(request.tools)
+        };
+        // #487: GPT-6 系列推理模型在 chat/completions 上不接受「推理 + 函数工具」，
+        // 必须在带工具的请求里显式关闭推理，否则上游直接 400。这条规避优先于用户设置。
+        let reasoning_effort =
+            match reasoning_effort_for_request(&self.model, tools.as_ref().is_some()) {
+                Some(forced) => Some(forced),
+                // 只有协议原生支持 `reasoning_effort` 才下发；Anthropic / 智谱这类走
+                // 自己的 thinking 字段，硬塞这个参数会被 llm-connector 校验拒绝。
+                None => {
+                    let supported = self.provider.supports_reasoning_effort();
+                    if supported {
+                        self.reasoning_effort
+                    } else {
+                        None
+                    }
+                }
+            };
+
         ChatRequest {
             model: self.model.clone(),
             messages: request.messages,
-            tools: if disable_function_calling {
-                None
-            } else {
-                (!request.tools.is_empty()).then_some(request.tools)
-            },
+            tools,
             tool_choice: if disable_function_calling {
                 None
             } else if disable_tool_choice {
@@ -93,6 +144,7 @@ impl LlmModelClient {
             },
             temperature: request.temperature.or(self.temperature),
             max_tokens: request.max_tokens.or(self.max_tokens),
+            reasoning_effort,
             ..Default::default()
         }
     }
@@ -135,6 +187,7 @@ impl ModelClient for LlmModelClient {
         Ok(ModelResponse {
             text: (!response.content.is_empty()).then(|| response.content.clone()),
             tool_calls,
+            usage: response.usage.map(token_usage_from_connector),
         })
     }
 
@@ -166,6 +219,7 @@ impl ModelClient for LlmModelClient {
             .map_err(|e| RuntimeError::model(e.to_string()))?;
 
         // 状态机:逐段读取底层流,把文本映射为 TextDelta、把分片的工具调用聚合起来;
+        // 最终 chunk 上的 token 计量映射为 Usage(Completed 也会带同一份)。
         // 流尽时补一条 Completed(完整文本 + 聚合后的工具调用)。
         let provider_name = self.provider.provider_name().to_string();
         let model = self.model.clone();
@@ -176,6 +230,7 @@ impl ModelClient for LlmModelClient {
                 inner,
                 text: String::new(),
                 tool_calls: Vec::new(),
+                usage: None,
                 pending_events: VecDeque::new(),
             },
             |state| async move {
@@ -186,6 +241,7 @@ impl ModelClient for LlmModelClient {
                         mut inner,
                         mut text,
                         mut tool_calls,
+                        mut usage,
                         mut pending_events,
                     } => {
                         if let Some(event) = pending_events.pop_front() {
@@ -197,6 +253,7 @@ impl ModelClient for LlmModelClient {
                                     inner,
                                     text,
                                     tool_calls,
+                                    usage,
                                     pending_events,
                                 },
                             ));
@@ -217,6 +274,17 @@ impl ModelClient for LlmModelClient {
                                         );
                                     }
                                     merge_stream_tool_calls(&mut tool_calls, &chunk);
+                                    if let Some(reported) = chunk.usage.clone() {
+                                        // 只在第一次收到时发事件;个别 provider 的
+                                        // 累计型计量会随每个 chunk 重复,事件只表达
+                                        // 「有计量了」,数值以最后一次为准。
+                                        let mapped_usage = token_usage_from_connector(reported);
+                                        if usage.is_none() {
+                                            pending_events
+                                                .push_back(ModelStreamEvent::Usage(mapped_usage));
+                                        }
+                                        usage = Some(mapped_usage);
+                                    }
                                     let parts = extract_stream_text_parts(&chunk);
                                     if let Some(reasoning) = parts.reasoning {
                                         pending_events.push_back(ModelStreamEvent::ReasoningDelta(
@@ -238,6 +306,7 @@ impl ModelClient for LlmModelClient {
                                                 inner,
                                                 text,
                                                 tool_calls,
+                                                usage,
                                                 pending_events,
                                             },
                                         ));
@@ -263,6 +332,7 @@ impl ModelClient for LlmModelClient {
                                     let response = ModelResponse {
                                         text: (!text.is_empty()).then_some(text),
                                         tool_calls,
+                                        usage,
                                     };
                                     let event = Ok(ModelStreamEvent::Completed(response));
                                     return Some((event, StreamState::Done));
@@ -351,19 +421,29 @@ fn preview(value: &str) -> String {
     out
 }
 
-/// `complete_stream` 映射的内部状态。
+/// `stream::unfold` 映射的内部状态。
 enum StreamState {
-    /// 仍在转发底层流(携带底层流、已累积文本与已聚合的工具调用)。
+    /// 仍在转发底层流(携带底层流、已累积文本、已聚合的工具调用与计量)。
     Streaming {
         provider_name: String,
         model: String,
         inner: one_core::llm::ChatStream,
         text: String,
         tool_calls: Vec<ToolCall>,
+        usage: Option<TokenUsage>,
         pending_events: VecDeque<ModelStreamEvent>,
     },
     /// 已产出 Completed,流结束。
     Done,
+}
+
+/// llm-connector 的 [`llm_connector::types::Usage`] 转运行时计量。
+fn token_usage_from_connector(usage: llm_connector::types::Usage) -> TokenUsage {
+    TokenUsage {
+        prompt_tokens: usage.prompt_tokens as u64,
+        completion_tokens: usage.completion_tokens as u64,
+        total_tokens: usage.total_tokens as u64,
+    }
 }
 
 /// 用一个 [`ModelClient`] 与工具注册表装配出可驱动的 [`Runtime`]。
@@ -387,6 +467,7 @@ pub fn build_runtime_from_llm_provider(
     registry: ToolRegistry,
     temperature: Option<f32>,
     max_tokens: Option<u32>,
+    reasoning_effort: Option<ReasoningEffort>,
 ) -> anyhow::Result<Arc<Runtime>> {
     let mut client = LlmModelClient::new(provider, model);
     if let Some(temperature) = temperature {
@@ -395,13 +476,13 @@ pub fn build_runtime_from_llm_provider(
     if let Some(max_tokens) = max_tokens {
         client = client.with_max_tokens(max_tokens);
     }
+    if let Some(reasoning_effort) = reasoning_effort {
+        client = client.with_reasoning_effort(reasoning_effort);
+    }
     build_runtime(Arc::new(client), registry)
 }
 
 /// 用普通 `ProviderConfig` 同步装配 Runtime。
-///
-/// `ProviderType::OnetCli` 需要 `GlobalProviderState` 中的云端 client,请使用
-/// [`build_runtime_from_provider_state`]。
 pub fn build_runtime_from_provider_config(
     config: &ProviderConfig,
     model: impl Into<String>,
@@ -414,10 +495,11 @@ pub fn build_runtime_from_provider_config(
         registry,
         config.temperature,
         config.max_tokens.and_then(|v| u32::try_from(v).ok()),
+        config.reasoning_effort,
     )
 }
 
-/// 用 `GlobalProviderState` 异步装配 Runtime,支持 OnetCli 等需要 manager 的 provider。
+/// 用 `GlobalProviderState` 异步装配 Runtime,复用 provider 缓存与全局代理设置。
 pub async fn build_runtime_from_provider_state(
     provider_state: GlobalProviderState,
     config: &ProviderConfig,
@@ -431,5 +513,6 @@ pub async fn build_runtime_from_provider_state(
         registry,
         config.temperature,
         config.max_tokens.and_then(|v| u32::try_from(v).ok()),
+        config.reasoning_effort,
     )
 }

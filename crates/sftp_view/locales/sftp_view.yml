@@ -94,6 +94,14 @@ Common:
     en: Download
     zh-CN: 下载
     zh-HK: 下載
+  download_to_directory:
+    en: Download To...
+    zh-CN: 下载到…
+    zh-HK: 下載到…
+  download_to_directory_prompt:
+    en: Choose download directory
+    zh-CN: 选择下载目录
+    zh-HK: 選擇下載目錄
   upload:
     en: Upload
     zh-CN: 上传
@@ -134,6 +142,10 @@ Endpoint:
     en: Search servers
     zh-CN: 搜索服务器
     zh-HK: 搜尋伺服器
+  no_results:
+    en: No matching server
+    zh-CN: 没有匹配的服务器
+    zh-HK: 沒有符合的伺服器
   switch_title:
     en: Choose endpoint
     zh-CN: 选择端点
@@ -154,6 +166,17 @@ Endpoint:
     en: Remote editing actions for the left pane are not available yet
     zh-CN: 左侧远程栏的修改操作暂不可用
     zh-HK: 左側遠端欄的修改操作暫不可用
+
+# 本地磁盘下拉
+Volume:
+  open:
+    en: Choose drive
+    zh-CN: 选择硬盘
+    zh-HK: 選擇硬碟
+  empty:
+    en: No local drive found
+    zh-CN: 没有找到本地硬盘
+    zh-HK: 沒有找到本機硬碟
 
 # 文件操作
 File:
@@ -393,6 +416,18 @@ Dialog:
 
 # 冲突处理
 Conflict:
+  item_exists:
+    en: "An item with this name already exists at destination:"
+    zh-CN: "目标位置已存在同名项目："
+    zh-HK: "目標位置已存在同名項目："
+  progress:
+    en: "Conflict %{current} of %{total}"
+    zh-CN: "第 %{current} / %{total} 个冲突"
+    zh-HK: "第 %{current} / %{total} 個衝突"
+  apply_all:
+    en: "Apply to all similar conflicts"
+    zh-CN: "应用到所有同类冲突"
+    zh-HK: "套用到所有同類衝突"
   files_exist:
     en: "The following files already exist at destination:"
     zh-CN: "以下文件在目标位置已存在："
@@ -421,6 +456,26 @@ Conflict:
     en: Overwrite
     zh-CN: 覆盖
     zh-HK: 覆蓋
+  difference_hint:
+    en: "Merge keeps everything already in the destination folder and only replaces files with the same name. Overwrite replaces the whole folder, so files that exist only in the destination are deleted."
+    zh-CN: "合并：保留目标文件夹里已有的内容，只替换同名文件；覆盖：整个文件夹被替换，目标文件夹里独有的文件会被删除。"
+    zh-HK: "合併：保留目標文件夾裡已有的內容，只替換同名檔案；覆蓋：整個文件夾被替換，目標文件夾裡獨有的檔案會被刪除。"
+  overwrite_warning_title:
+    en: Confirm Overwrite Folder
+    zh-CN: 确认覆盖文件夹
+    zh-HK: 確認覆蓋文件夾
+  overwrite_warning:
+    en: "Overwrite replaces the existing folder at the destination with the local folder as a whole. Files that exist only in the destination folder will be deleted. Choose Merge if you only want to replace files with the same name and keep the rest."
+    zh-CN: "覆盖会用本地文件夹的整体内容替换目标位置的同名文件夹，只存在于目标文件夹里的其它文件会被删除。如果只想替换同名文件、保留目标文件夹里的其它内容，请选择「合并」。"
+    zh-HK: "覆蓋會用本地文件夾的整體內容替換目標位置的同名文件夾，只存在於目標文件夾裡的其它檔案會被刪除。如果只想替換同名檔案、保留目標文件夾裡的其它內容，請選擇「合併」。"
+  overwrite_warning_apply_all:
+    en: "Note: 'Apply to all similar conflicts' is checked, so every similar folder conflict will use overwrite."
+    zh-CN: "注意：已勾选「应用到所有同类冲突」，确认后所有同类的文件夹冲突都会按覆盖处理。"
+    zh-HK: "注意：已勾選「套用到所有同類衝突」，確認後所有同類的文件夾衝突都會按覆蓋處理。"
+  overwrite_confirm:
+    en: Overwrite Anyway
+    zh-CN: 仍然覆盖
+    zh-HK: 仍然覆蓋
   n_files:
     en: "%{name} and %{count} other files"
     zh-CN: "%{name} 等 %{count} 个文件"
@@ -487,6 +542,64 @@ Connection:
     en: SFTP session disconnected.
     zh-CN: SFTP 会话已断开连接。
     zh-HK: SFTP 會話已斷開連接。
+
+# SSH 凭据
+Credentials:
+  title:
+    en: SSH credentials required
+    zh-CN: 需要 SSH 凭据
+    zh-HK: 需要 SSH 憑據
+  hint:
+    en: Enter the credentials for this SFTP session. They will not be saved.
+    zh-CN: 请输入本次 SFTP 会话使用的凭据，这些内容不会被保存。
+    zh-HK: 請輸入本次 SFTP 工作階段使用的憑據，這些內容不會被儲存。
+  username:
+    en: Username
+    zh-CN: 用户名
+    zh-HK: 使用者名稱
+  password:
+    en: Password
+    zh-CN: 密码
+    zh-HK: 密碼
+  connect:
+    en: Connect
+    zh-CN: 连接
+    zh-HK: 連線
+  cancel:
+    en: Cancel
+    zh-CN: 取消
+    zh-HK: 取消
+  username_required:
+    en: Username is required.
+    zh-CN: 请输入用户名。
+    zh-HK: 請輸入使用者名稱。
+  password_required:
+    en: Password is required.
+    zh-CN: 请输入密码。
+    zh-HK: 請輸入密碼。
+
+# Keyboard-interactive / MFA
+Mfa:
+  title:
+    en: Keyboard-interactive authentication
+    zh-CN: 键盘交互认证
+    zh-HK: 鍵盤互動認證
+  response_placeholder:
+    en: MFA response
+    zh-CN: MFA 响应
+    zh-HK: MFA 回應
+  response_required:
+    en: Please fill in every field.
+    zh-CN: 请填写所有字段。
+    zh-HK: 請填寫所有欄位。
+  auth_keyboard_interactive_cancelled:
+    en: MFA/keyboard-interactive authentication was cancelled
+    zh-CN: 已取消 MFA/keyboard-interactive 二次认证
+    zh-HK: 已取消 MFA/keyboard-interactive 二次認證
+  submit:
+    en: Continue
+    zh-CN: 继续
+    zh-HK: 繼續
 
 # 终端
 Terminal:
@@ -627,10 +740,18 @@ Error:
     en: A folder cannot be pasted into itself or one of its descendants
     zh-CN: 文件夹不能粘贴到自身或其子目录
     zh-HK: 文件夾不能貼上到自身或其子目錄
+  not_a_directory:
+    en: The drop target is not a directory
+    zh-CN: 拖拽落点不是目录
+    zh-HK: 拖曳落點不是目錄
   paste_failed:
     en: "Paste failed: %{error}"
     zh-CN: "粘贴失败：%{error}"
     zh-HK: "貼上失敗：%{error}"
+  ftp_not_supported:
+    en: This FTP operation is not supported
+    zh-CN: FTP 不支持此操作
+    zh-HK: FTP 不支援此操作
   calculate_size_failed:
     en: "Failed to calculate folder size: %{error}"
     zh-CN: "计算文件夹大小失败：%{error}"
@@ -729,6 +850,10 @@ Transfer:
     en: Continue in Background
     zh-CN: 转到后台继续
     zh-HK: 轉到背景繼續
+  view_in_background_tasks:
+    en: Uploads and downloads run in the background. View progress and speed in Background Tasks.
+    zh-CN: 上传和下载已转到后台运行，请前往“后台任务”查看进度和网速。
+    zh-HK: 上傳和下載已轉到背景執行，請前往「後台任務」查看進度和網速。
   cancel_and_close:
     en: Cancel Transfers and Close
     zh-CN: 取消传输并关闭

@@ -15,10 +15,10 @@ use crate::streaming_parser::StreamingSqlParser;
 use one_core::storage::DatabaseType;
 
 /// DDL 关键字列表，用于粗粒度兜底检测
-const DDL_KEYWORDS: &[&str] = &["CREATE", "ALTER", "DROP", "TRUNCATE", "RENAME"];
+const DDL_KEYWORDS: &[&str] = &["CREATE", "ALTER", "DROP", "TRUNCATE", "RENAME", "COMMENT"];
 
 /// DDL 事件类型
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DdlEvent {
     /// 创建表
     CreateTable {
@@ -44,6 +44,16 @@ pub enum DdlEvent {
     DropDatabase { database: String },
     /// 清空表
     TruncateTable {
+        database: String,
+        schema: Option<String>,
+        table: String,
+    },
+    /// 整表数据清空（无 WHERE 子句的 `DELETE FROM <table>`）
+    ///
+    /// 与 [`DdlEvent::TruncateTable`] 等价的数据效果，但属于 DML：
+    /// SQLite/DuckDB 等不支持 TRUNCATE 的数据库生成的清空语句走这里。
+    /// 表结构未变，只触发数据级通知，不做元数据失效。
+    DeleteAllRows {
         database: String,
         schema: Option<String>,
         table: String,
@@ -158,9 +168,9 @@ impl DdlInvalidator {
 
     /// 使用数据库方言解析 SQL 中的所有 DDL 事件（支持多语句）。
     ///
-    /// 先用流式语句切分器线性扫描脚本，只把以 DDL 关键字开头的语句交给
-    /// sqlparser 构建 AST。这样包含超大 INSERT/UPDATE 的混合脚本不会为了缓存
-    /// 失效而再次构建完整 DML AST。
+    /// 先用流式语句切分器线性扫描脚本，只把以 DDL 关键字开头（或疑似整表
+    /// `DELETE`）的语句交给 sqlparser 构建 AST。这样包含超大 INSERT/UPDATE
+    /// 的混合脚本不会为了缓存失效而再次构建完整 AST。
     pub fn parse_ddl_events_for_database(
         sql: &str,
         current_database: &str,
@@ -191,7 +201,8 @@ impl DdlInvalidator {
 
         for statement in parser {
             let statement = statement?;
-            if Self::starts_with_ddl_keyword(&statement) {
+            if Self::starts_with_ddl_keyword(&statement) || Self::is_full_table_delete(&statement)
+            {
                 candidates.push(statement);
             }
         }
@@ -243,6 +254,18 @@ impl DdlInvalidator {
             .any(|keyword| first_word.eq_ignore_ascii_case(keyword))
     }
 
+    /// 廉价预筛：是否疑似「整表清空」的 `DELETE FROM <table>`。
+    ///
+    /// 只有语句整体不含 `WHERE` 字样时才算候选（子串匹配，不做词法分析）：
+    /// - 带 WHERE 的条件删除一定被排除，不会为大体积条件删除构建 AST；
+    /// - 整表 `DELETE` 的字符串字面量里恰好出现 "WHERE" 时会被漏判，
+    ///   代价只是数据页签少一次自动刷新，用户手动刷新即可，可接受。
+    /// 精确判定交给 sqlparser AST（`selection == None`）。
+    fn is_full_table_delete(sql: &str) -> bool {
+        let upper = sql.to_uppercase();
+        upper.trim_start().starts_with("DELETE FROM") && !upper.contains("WHERE")
+    }
+
     fn parse_ddl_candidate(
         sql: &str,
         current_database: &str,
@@ -275,10 +298,11 @@ impl DdlInvalidator {
 
         // 3. 粗粒度兜底：SQL 包含 DDL 关键字但无法精确解析
         if Self::contains_ddl_keywords(sql) {
+            // 按字节硬切会在预算落进汉字内部时让 `&str` panic，日志预览同样要夹边界。
+            let preview = &sql[..sql.floor_char_boundary(100.min(sql.len()))];
             warn!(
                 "SQL contains DDL keywords but could not be parsed precisely, \
-                 falling back to database-level invalidation: {}",
-                &sql[..sql.len().min(100)]
+                 falling back to database-level invalidation: {preview}"
             );
             // 返回一个 CreateDatabase 事件来触发整个数据库级缓存失效
             return vec![DdlEvent::CreateDatabase {
@@ -492,6 +516,33 @@ impl DdlInvalidator {
                 })
             }
 
+            // 无 WHERE 的 `DELETE FROM <table>`：整表数据清空（SQLite/DuckDB
+            // 等不支持 TRUNCATE 的数据库生成的清空语句）。带 WHERE 的条件删除
+            // 不产生任何事件。
+            Statement::Delete(delete) => {
+                let is_unconditional = delete.selection.is_none();
+                let first_table = match &delete.from {
+                    sqlparser::ast::FromTable::WithFromKeyword(tables) => tables.first(),
+                    sqlparser::ast::FromTable::WithoutKeyword(tables) => tables.first(),
+                };
+                let table = first_table.and_then(|table_with_joins| {
+                    match &table_with_joins.relation {
+                        sqlparser::ast::TableFactor::Table { name, .. } => {
+                            Some(Self::extract_object_name_from_ast(name))
+                        }
+                        _ => None,
+                    }
+                });
+                match (is_unconditional, table) {
+                    (true, Some(table)) => Some(DdlEvent::DeleteAllRows {
+                        database: current_database.to_string(),
+                        schema: current_schema.map(|s| s.to_string()),
+                        table,
+                    }),
+                    _ => None,
+                }
+            }
+
             Statement::RenameTable(operations) => {
                 let first = operations.first()?;
                 let old_table = Self::extract_object_name_from_ast(&first.old_name);
@@ -523,8 +574,80 @@ impl DdlInvalidator {
                 })
             }
 
+            // COMMENT ON ... 会写入表注释/列注释，列注释是列元数据的一部分，
+            // 必须让表结构缓存失效，否则对象页签与列元数据会继续返回旧的注释。
+            Statement::Comment {
+                object_type,
+                object_name,
+                ..
+            } => {
+                let parts = Self::object_name_parts(object_name);
+                match object_type {
+                    // COMMENT ON COLUMN <table>.<column> | <schema>.<table>.<column>
+                    sqlparser::ast::CommentObject::Column => {
+                        if parts.len() < 2 {
+                            return None;
+                        }
+                        let table = parts[parts.len() - 2].clone();
+                        let schema = if parts.len() >= 3 {
+                            Some(parts[parts.len() - 3].clone())
+                        } else {
+                            current_schema.map(|s| s.to_string())
+                        };
+                        Some(DdlEvent::AlterTable {
+                            database: current_database.to_string(),
+                            schema,
+                            table,
+                        })
+                    }
+                    // COMMENT ON TABLE <table> | <schema>.<table>
+                    sqlparser::ast::CommentObject::Table => {
+                        let table = parts.last()?.clone();
+                        let schema = if parts.len() >= 2 {
+                            Some(parts[parts.len() - 2].clone())
+                        } else {
+                            current_schema.map(|s| s.to_string())
+                        };
+                        Some(DdlEvent::AlterTable {
+                            database: current_database.to_string(),
+                            schema,
+                            table,
+                        })
+                    }
+                    sqlparser::ast::CommentObject::View
+                    | sqlparser::ast::CommentObject::MaterializedView => {
+                        let view = parts.last()?.clone();
+                        let schema = if parts.len() >= 2 {
+                            Some(parts[parts.len() - 2].clone())
+                        } else {
+                            current_schema.map(|s| s.to_string())
+                        };
+                        Some(DdlEvent::CreateView {
+                            database: current_database.to_string(),
+                            schema,
+                            view,
+                        })
+                    }
+                    // 其它对象类型定位不到具体表 → 退化为整库失效，宁可多失效不可漏失效。
+                    _ => Some(DdlEvent::CreateDatabase {
+                        database: current_database.to_string(),
+                    }),
+                }
+            }
+
             _ => None,
         }
+    }
+
+    /// 从 sqlparser ObjectName 中提取全部标识符段
+    fn object_name_parts(name: &sqlparser::ast::ObjectName) -> Vec<String> {
+        name.0
+            .iter()
+            .filter_map(|part| match part {
+                sqlparser::ast::ObjectNamePart::Identifier(ident) => Some(ident.value.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     /// 从 sqlparser ObjectName 中提取最后一个标识符（对象名）
@@ -546,6 +669,21 @@ impl DdlInvalidator {
     ) -> Option<DdlEvent> {
         let upper = sql.trim().to_uppercase();
         let sql_trimmed = sql.trim();
+
+        // COMMENT ON TABLE / COLUMN
+        // AST 解析失败的方言（例如达梦的三段式列注释）走这里；定位不到表名时退化为整库失效。
+        if upper.starts_with("COMMENT ON") {
+            if let Some((schema, table)) = Self::parse_comment_target(sql_trimmed, current_schema) {
+                return Some(DdlEvent::AlterTable {
+                    database: current_database.to_string(),
+                    schema,
+                    table,
+                });
+            }
+            return Some(DdlEvent::CreateDatabase {
+                database: current_database.to_string(),
+            });
+        }
 
         // CREATE TABLE
         if upper.starts_with("CREATE TABLE") {
@@ -589,6 +727,17 @@ impl DdlInvalidator {
         if upper.starts_with("TRUNCATE") && !upper.starts_with("TRUNCATE TABLE") {
             let table = Self::extract_object_name(sql_trimmed, "TRUNCATE")?;
             return Some(DdlEvent::TruncateTable {
+                database: current_database.to_string(),
+                schema: current_schema.map(|s| s.to_string()),
+                table,
+            });
+        }
+
+        // 无 WHERE 的 DELETE FROM：整表数据清空（与 is_full_table_delete 的
+        // 候选条件保持一致，见该函数注释）。
+        if upper.starts_with("DELETE FROM") && !upper.contains("WHERE") {
+            let table = Self::extract_object_name(sql_trimmed, "DELETE FROM")?;
+            return Some(DdlEvent::DeleteAllRows {
                 database: current_database.to_string(),
                 schema: current_schema.map(|s| s.to_string()),
                 table,
@@ -878,6 +1027,75 @@ impl DdlInvalidator {
         }
     }
 
+    /// 解析 `COMMENT ON <对象类型> <名称> IS ...` 的目标对象。
+    ///
+    /// 返回 `(schema, table)`：列注释取「表.列」之前的部分作为表名，
+    /// 表注释直接取最后一段。定位不到时返回 `None`，由调用方退化为整库失效。
+    fn parse_comment_target(
+        sql: &str,
+        current_schema: Option<&str>,
+    ) -> Option<(Option<String>, String)> {
+        let mut words = sql.split_whitespace();
+        words.next()?; // COMMENT
+        words.next()?; // ON
+        let object_type = words.next()?.to_ascii_uppercase();
+        let raw_name = words.next()?;
+
+        // 逐段拆分标识符，引号内的点号不参与拆分
+        let mut parts: Vec<String> = Vec::new();
+        let mut current = String::new();
+        let mut quote: Option<char> = None;
+        for ch in raw_name.chars() {
+            match quote {
+                Some(q) => {
+                    if ch == q {
+                        quote = None;
+                    } else {
+                        current.push(ch);
+                    }
+                }
+                None => match ch {
+                    '"' | '`' => quote = Some(ch),
+                    '[' => quote = Some(']'),
+                    ']' => {}
+                    '.' => parts.push(std::mem::take(&mut current)),
+                    c => current.push(c),
+                },
+            }
+        }
+        if !current.is_empty() {
+            parts.push(current);
+        }
+        parts.retain(|part| !part.is_empty());
+
+        let (schema, table) = match object_type.as_str() {
+            "COLUMN" => {
+                if parts.len() < 2 {
+                    return None;
+                }
+                let table = parts[parts.len() - 2].clone();
+                let schema = if parts.len() >= 3 {
+                    Some(parts[parts.len() - 3].clone())
+                } else {
+                    current_schema.map(|s| s.to_string())
+                };
+                (schema, table)
+            }
+            "TABLE" => {
+                let table = parts.last()?.clone();
+                let schema = if parts.len() >= 2 {
+                    Some(parts[parts.len() - 2].clone())
+                } else {
+                    current_schema.map(|s| s.to_string())
+                };
+                (schema, table)
+            }
+            _ => return None,
+        };
+
+        Some((schema, table))
+    }
+
     /// 清理标识符（去除引号）
     fn clean_identifier(s: &str) -> String {
         let s = s.trim();
@@ -982,6 +1200,11 @@ impl DdlInvalidator {
                 // 失效视图列表缓存
                 let key = CacheKey::views(connection_id, database, schema.as_deref());
                 cache.invalidate(&key).await;
+                // 部分数据库（例如 MySQL）的表列表会同时返回表和视图。
+                // 创建、替换或删除视图后必须同步失效，否则结构比较可能继续使用旧对象列表。
+                cache
+                    .invalidate_table_list(connection_id, database, schema.as_deref())
+                    .await;
             }
 
             DdlEvent::CreateFunction { database, .. } | DdlEvent::DropFunction { database, .. } => {
@@ -1035,6 +1258,11 @@ impl DdlInvalidator {
                 let key = CacheKey::schemas(connection_id, database);
                 cache.invalidate(&key).await;
             }
+
+            // 整表数据清空不改变表结构与元数据，无需失效任何缓存；
+            // 它只会通过 SchemaInvalidationScope 的 data_only 标记触发
+            // TableDataCleared 数据刷新通知。
+            DdlEvent::DeleteAllRows { .. } => {}
         }
     }
 }
@@ -1042,6 +1270,46 @@ impl DdlInvalidator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metadata_cache::{CacheLevel, MetadataCacheConfig, MetadataEntry};
+
+    fn memory_only_cache() -> Arc<MetadataCacheManager> {
+        let cache_dir = tempfile::tempdir().unwrap().keep();
+        let config = MetadataCacheConfig {
+            enable_file_cache: false,
+            ..MetadataCacheConfig::default()
+        };
+        Arc::new(MetadataCacheManager::with_config(cache_dir, config).unwrap())
+    }
+
+    async fn assert_view_event_invalidates_view_and_table_lists(event: DdlEvent) {
+        let cache = memory_only_cache();
+        let invalidator = DdlInvalidator::new(cache.clone());
+        let tables_key = CacheKey::tables("connection", "database", Some("public"));
+        let views_key = CacheKey::views("connection", "database", Some("public"));
+
+        cache
+            .set(
+                &tables_key,
+                MetadataEntry::Tables(Vec::new()),
+                CacheLevel::Database,
+            )
+            .await;
+        cache
+            .set(
+                &views_key,
+                MetadataEntry::Views(Vec::new()),
+                CacheLevel::Database,
+            )
+            .await;
+
+        assert!(cache.get(&tables_key).await.is_some());
+        assert!(cache.get(&views_key).await.is_some());
+
+        invalidator.invalidate("connection", &event).await;
+
+        assert!(cache.get(&tables_key).await.is_none());
+        assert!(cache.get(&views_key).await.is_none());
+    }
 
     #[test]
     fn test_parse_create_table() {
@@ -1071,6 +1339,65 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_comment_on_column_qualified() {
+        // 达梦表设计器写列注释时生成的三段式语句：必须让该表结构缓存失效，
+        // 否则对象页签/列元数据会继续返回写入前的旧注释。
+        let events = DdlInvalidator::parse_ddl_events(
+            r#"COMMENT ON COLUMN "ai-manager-330-dev"."AI_SKILL_ABILITY_SYNC_RECORD"."ID" IS 'Id'"#,
+            "DAMENG",
+            None,
+        );
+        assert_eq!(events.len(), 1, "events: {events:?}");
+        match &events[0] {
+            DdlEvent::AlterTable {
+                database,
+                schema,
+                table,
+            } => {
+                assert_eq!(database, "DAMENG");
+                assert_eq!(table, "AI_SKILL_ABILITY_SYNC_RECORD");
+                assert_eq!(schema.as_deref(), Some("ai-manager-330-dev"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_parse_comment_on_table_and_column() {
+        let event = DdlInvalidator::parse_ddl_event(
+            "COMMENT ON TABLE users IS '用户表'",
+            "mydb",
+            Some("public"),
+        );
+        assert!(matches!(event, Some(DdlEvent::AlterTable { table, .. }) if table == "users"));
+
+        // 二段式列注释：表名取列名前一段，schema 回退到当前 schema
+        let event = DdlInvalidator::parse_ddl_event(
+            "COMMENT ON COLUMN users.name IS '姓名'",
+            "mydb",
+            Some("public"),
+        );
+        match event {
+            Some(DdlEvent::AlterTable { schema, table, .. }) => {
+                assert_eq!(table, "users");
+                assert_eq!(schema.as_deref(), Some("public"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_comment_statement_is_ddl_candidate() {
+        // COMMENT 必须能被 ddl_candidates 选中，否则根本不进入事件解析
+        assert!(DdlInvalidator::starts_with_ddl_keyword(
+            "COMMENT ON TABLE users IS 'x'"
+        ));
+        let events =
+            DdlInvalidator::parse_ddl_events("COMMENT ON COLUMN users.name IS 'x'", "mydb", None);
+        assert_eq!(events.len(), 1, "events: {events:?}");
+    }
+
+    #[test]
     fn test_parse_drop_table() {
         let event = DdlInvalidator::parse_ddl_event("DROP TABLE IF EXISTS users", "mydb", None);
         assert!(matches!(event, Some(DdlEvent::DropTable { table, .. }) if table == "users"));
@@ -1080,6 +1407,93 @@ mod tests {
     fn test_parse_truncate_table() {
         let event = DdlInvalidator::parse_ddl_event("TRUNCATE TABLE users", "mydb", None);
         assert!(matches!(event, Some(DdlEvent::TruncateTable { table, .. }) if table == "users"));
+    }
+
+    #[test]
+    fn test_parse_full_table_delete() {
+        // 无 WHERE 的 DELETE：与 TRUNCATE 等价的整表清空（SQLite/DuckDB 生成）
+        let event = DdlInvalidator::parse_ddl_event("DELETE FROM users", "mydb", None);
+        assert!(
+            matches!(event, Some(DdlEvent::DeleteAllRows { table, .. }) if table == "users")
+        );
+
+        // schema 限定：表名取最后一段
+        let event = DdlInvalidator::parse_ddl_event("DELETE FROM public.users", "mydb", None);
+        assert!(
+            matches!(event, Some(DdlEvent::DeleteAllRows { table, .. }) if table == "users")
+        );
+
+        // 带引号标识符
+        let event = DdlInvalidator::parse_ddl_event("DELETE FROM `users`", "mydb", None);
+        assert!(
+            matches!(event, Some(DdlEvent::DeleteAllRows { table, .. }) if table == "users")
+        );
+
+        // 大小写不敏感
+        let event = DdlInvalidator::parse_ddl_event("delete from users", "mydb", None);
+        assert!(matches!(event, Some(DdlEvent::DeleteAllRows { .. })));
+
+        // 当前 schema 透传
+        let event = DdlInvalidator::parse_ddl_event("DELETE FROM users", "mydb", Some("public"));
+        assert!(
+            matches!(event, Some(DdlEvent::DeleteAllRows { schema, .. }) if schema == Some("public".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_conditional_delete_is_not_detected() {
+        // 带 WHERE 的条件删除不属于整表清空，不应产生任何事件
+        let event =
+            DdlInvalidator::parse_ddl_event("DELETE FROM users WHERE id = 1", "mydb", None);
+        assert!(event.is_none());
+
+        // 候选预筛必须排除带 WHERE 的删除，避免为大体积条件删除构建 AST
+        assert!(!DdlInvalidator::is_full_table_delete(
+            "DELETE FROM users WHERE id = 1"
+        ));
+        assert!(DdlInvalidator::is_full_table_delete("DELETE FROM users"));
+        assert!(DdlInvalidator::is_full_table_delete("  delete from users"));
+        // ORDER BY 不带 LIMIT 仍是整表删除；带 LIMIT 的部分删除会被预筛放行，
+        // 属于可接受的多刷新一次（见 is_full_table_delete 注释）。
+        assert!(DdlInvalidator::is_full_table_delete(
+            "DELETE FROM users ORDER BY id"
+        ));
+    }
+
+    #[test]
+    fn test_full_table_delete_in_mixed_script() {
+        let sql = "SELECT 1; DELETE FROM users; INSERT INTO logs VALUES (1);";
+        let events = DdlInvalidator::parse_ddl_events(sql, "mydb", None);
+        assert_eq!(events.len(), 1, "events: {events:?}");
+        assert!(matches!(&events[0], DdlEvent::DeleteAllRows { table, .. } if table == "users"));
+    }
+
+    #[tokio::test]
+    async fn delete_all_rows_does_not_invalidate_metadata() {
+        // 数据级事件只触发 TableDataCleared 通知，表结构/表列表缓存必须保留
+        let cache = memory_only_cache();
+        let invalidator = DdlInvalidator::new(cache.clone());
+        let tables_key = CacheKey::tables("connection", "database", Some("public"));
+
+        cache
+            .set(
+                &tables_key,
+                MetadataEntry::Tables(Vec::new()),
+                CacheLevel::Database,
+            )
+            .await;
+        invalidator
+            .invalidate(
+                "connection",
+                &DdlEvent::DeleteAllRows {
+                    database: "database".to_string(),
+                    schema: Some("public".to_string()),
+                    table: "users".to_string(),
+                },
+            )
+            .await;
+
+        assert!(cache.get(&tables_key).await.is_some());
     }
 
     #[test]
@@ -1126,6 +1540,26 @@ mod tests {
             None,
         );
         assert!(matches!(event, Some(DdlEvent::CreateView { view, .. }) if view == "active_users"));
+    }
+
+    #[tokio::test]
+    async fn create_view_invalidates_view_and_table_lists() {
+        assert_view_event_invalidates_view_and_table_lists(DdlEvent::CreateView {
+            database: "database".to_string(),
+            schema: Some("public".to_string()),
+            view: "active_users".to_string(),
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn drop_view_invalidates_view_and_table_lists() {
+        assert_view_event_invalidates_view_and_table_lists(DdlEvent::DropView {
+            database: "database".to_string(),
+            schema: Some("public".to_string()),
+            view: "active_users".to_string(),
+        })
+        .await;
     }
 
     #[test]

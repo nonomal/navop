@@ -1,8 +1,9 @@
 use gpui::{AnyElement, App, IntoElement, Window};
 use gpui_component::{
-    IconName, Sizable, Size,
+    Sizable, Size,
     button::{Button, ButtonVariants},
 };
+use one_assets::IconName;
 
 #[derive(Clone, Debug)]
 pub enum SendButtonEvent {

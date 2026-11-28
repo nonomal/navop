@@ -4,7 +4,7 @@ use crate::connection::RedisConnection;
 use crate::types::{RedisConnectionConfig, RedisError};
 use dashmap::DashMap;
 use gpui::Global;
-use redis_runtime::RedisConnectionFactory;
+use redis_runtime::RedisConnectionImpl;
 use rust_i18n::t;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -17,7 +17,6 @@ type ConnectionMap = DashMap<String, Arc<RwLock<Box<dyn RedisConnection>>>>;
 pub struct GlobalRedisState {
     /// 连接映射：connection_id -> connection
     connections: Arc<ConnectionMap>,
-    factory: Arc<RwLock<RedisConnectionFactory>>,
 }
 
 impl Default for GlobalRedisState {
@@ -30,30 +29,14 @@ impl Global for GlobalRedisState {}
 
 impl GlobalRedisState {
     pub fn new() -> Self {
-        #[cfg(feature = "builtin-redis")]
-        let factory = RedisConnectionFactory::Builtin;
-        #[cfg(not(feature = "builtin-redis"))]
-        let factory = RedisConnectionFactory::Unavailable;
         Self {
             connections: Arc::new(DashMap::new()),
-            factory: Arc::new(RwLock::new(factory)),
         }
-    }
-
-    pub fn new_with_factory(factory: RedisConnectionFactory) -> Self {
-        Self {
-            connections: Arc::new(DashMap::new()),
-            factory: Arc::new(RwLock::new(factory)),
-        }
-    }
-
-    pub async fn set_factory(&self, factory: RedisConnectionFactory) {
-        *self.factory.write().await = factory;
     }
 
     pub async fn test_connection(&self, config: &RedisConnectionConfig) -> Result<(), RedisError> {
-        let factory = self.factory.read().await.clone();
-        let mut connection = factory.create(config.clone()).await?;
+        let mut connection = RedisConnectionImpl::new(config.clone());
+        connection.connect().await?;
         let ping_result = connection.ping().await;
         let disconnect_result = connection.disconnect().await;
         ping_result?;
@@ -72,9 +55,9 @@ impl GlobalRedisState {
             ));
         }
 
-        let factory = self.factory.read().await.clone();
-        let conn = factory.create(config).await?;
-        let conn_arc: Arc<RwLock<Box<dyn RedisConnection>>> = Arc::new(RwLock::new(conn));
+        let mut conn = RedisConnectionImpl::new(config);
+        conn.connect().await?;
+        let conn_arc: Arc<RwLock<Box<dyn RedisConnection>>> = Arc::new(RwLock::new(Box::new(conn)));
         self.connections.insert(connection_id.clone(), conn_arc);
 
         Ok(connection_id)
@@ -152,8 +135,85 @@ impl RedisManager {
             use_tls: params.use_tls,
             timeout: params.connect_timeout.unwrap_or(10),
             mode,
+            cluster_nodes: params.cluster.map(|c| c.nodes).unwrap_or_default(),
             ssh_tunnel: params.ssh_tunnel,
         })
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod empty_db_switch_test_support {
+    use super::*;
+    use one_core::storage::StoredConnection;
+
+    /// 空库切换复现（redis_tree_view 集成测试）用的已连接状态。
+    ///
+    /// 依赖本机 redis-server（127.0.0.1:16379，db2 有一个种子键）；
+    /// 没有服务时返回 Err，调用方跳过测试。
+    pub(crate) fn connected_state_for_empty_db_switch() -> Result<GlobalRedisState, anyhow::Error> {
+        let config = empty_db_switch_config();
+        let state = GlobalRedisState::new();
+        state.blocking_create_connection_for_test(config)?;
+        Ok(state)
+    }
+
+    pub(crate) fn empty_db_switch_stored_connection(name: &str) -> StoredConnection {
+        StoredConnection::new_redis(name.to_string(), empty_db_switch_params(), None)
+    }
+
+    fn empty_db_switch_params() -> one_core::storage::RedisParams {
+        one_core::storage::RedisParams {
+            host: "127.0.0.1".to_string(),
+            port: 16379,
+            password: None,
+            username: None,
+            credential_reference: None,
+            db_index: 0,
+            mode: one_core::storage::RedisMode::Standalone,
+            use_tls: false,
+            connect_timeout: Some(3),
+            sentinel: None,
+            cluster: None,
+            ssh_tunnel: None,
+        }
+    }
+
+    fn empty_db_switch_config() -> RedisConnectionConfig {
+        let mut stored = StoredConnection::new_redis(
+            "empty-db-switch".to_string(),
+            empty_db_switch_params(),
+            None,
+        );
+        stored.id = Some(4201);
+        RedisManager::config_from_stored(&stored).expect("config")
+    }
+
+    impl GlobalRedisState {
+        /// 测试专用：同步建连（独立 tokio runtime，不依赖 GPUI 全局 Tokio）。
+        pub(crate) fn blocking_create_connection_for_test(
+            &self,
+            config: RedisConnectionConfig,
+        ) -> anyhow::Result<()> {
+            let state = self.clone();
+            let join_result = std::thread::spawn(move || {
+                // 自建 current-thread runtime + 超时，避免 redis-server 不在时挂死。
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("test tokio runtime");
+                let timeout = tokio::time::Duration::from_secs(3);
+                runtime.block_on(async move {
+                    tokio::time::timeout(timeout, state.create_connection(config))
+                        .await
+                        .map_err(|_| anyhow::anyhow!("connect redis 16379 timed out"))?
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    Ok::<(), anyhow::Error>(())
+                })
+            })
+            .join()
+            .map_err(|_| anyhow::anyhow!("test thread panicked"))?;
+            join_result
+        }
     }
 }
 
@@ -162,14 +222,13 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn test_connection_uses_the_configured_factory() {
-        let state = GlobalRedisState::new_with_factory(RedisConnectionFactory::Unavailable);
+    async fn create_connection_requires_a_connection_id() {
+        let state = GlobalRedisState::new();
         let error = state
-            .test_connection(&RedisConnectionConfig::default())
+            .create_connection(RedisConnectionConfig::default())
             .await
             .unwrap_err();
 
-        assert!(matches!(error, RedisError::Connection { .. }));
-        assert!(error.to_string().contains("native driver is not installed"));
+        assert!(matches!(error, RedisError::Internal(_)));
     }
 }

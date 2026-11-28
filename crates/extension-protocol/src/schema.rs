@@ -204,6 +204,9 @@ pub struct ObjectInfo {
     pub name: String,
     #[serde(default = "default_object_kind")]
     pub kind: ObjectKind,
+    /// 对象所属 schema/owner,空表示未知或未提供。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub schema: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub comment: String,
     /// 估算行数(table),null 表示未知。
@@ -275,6 +278,9 @@ pub struct ColumnInfo {
     pub scale: Option<i32>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub comment: String,
+    /// 是否自增/标识列（AUTO_INCREMENT / IDENTITY / serial 等）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_auto_increment: bool,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub extra: Value,
 }
@@ -332,6 +338,9 @@ pub struct ForeignKeyInfo {
     pub from_table: String,
     pub from_columns: Vec<String>,
     pub to_table: String,
+    /// Schema containing the referenced table. Omitted for the connection default schema.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_schema: Option<String>,
     pub to_columns: Vec<String>,
     /// `cascade` / `restrict` / `set_null` / `set_default` / `no_action`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -681,6 +690,7 @@ mod tests {
         let o = ObjectInfo {
             name: "users".into(),
             kind: ObjectKind::Table,
+            schema: "public".into(),
             comment: String::new(),
             row_count_estimate: Some(12345),
             size_bytes: Some(9876543),
@@ -690,6 +700,7 @@ mod tests {
         };
         let j = serde_json::to_string(&o).unwrap();
         assert!(j.contains(r#""kind":"table""#));
+        assert!(j.contains(r#""schema":"public""#));
         assert!(j.contains(r#""row_count_estimate":12345"#));
         assert!(!j.contains("updated_at"));
         assert!(!j.contains("comment"));
@@ -705,6 +716,19 @@ mod tests {
         assert_eq!(parsed.name, "users");
         assert_eq!(parsed.kind, ObjectKind::Table);
         assert_eq!(parsed.comment, "legacy table");
+        assert_eq!(parsed.schema, "");
+    }
+
+    #[test]
+    fn object_info_parses_schema_field_from_driver() {
+        // GBase 8s 驱动在 schema/objects 里返回 owner/schema。
+        let parsed: ObjectInfo = serde_json::from_str(
+            r#"{"name":"demo_child","kind":"table","schema":"testuser","comment":"demo表"}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.name, "demo_child");
+        assert_eq!(parsed.schema, "testuser");
+        assert_eq!(parsed.comment, "demo表");
     }
 
     #[test]
@@ -724,6 +748,7 @@ mod tests {
             precision: None,
             scale: None,
             comment: String::new(),
+            is_auto_increment: true,
             extra: serde_json::json!({"kind": "partition"}),
         };
         let j = serde_json::to_string(&c).unwrap();
@@ -732,6 +757,7 @@ mod tests {
         assert_eq!(parsed.name, "id");
         assert!(parsed.is_primary);
         assert!(parsed.is_partition_key);
+        assert!(parsed.is_auto_increment);
         assert_eq!(parsed.extra, serde_json::json!({"kind": "partition"}));
     }
 
@@ -784,6 +810,7 @@ mod tests {
             from_table: "orders".into(),
             from_columns: vec!["user_id".into()],
             to_table: "users".into(),
+            to_schema: Some("audit".into()),
             to_columns: vec!["id".into()],
             on_delete: Some("cascade".into()),
             on_update: None,
@@ -792,6 +819,7 @@ mod tests {
         let j = serde_json::to_string(&fk).unwrap();
         let parsed: ForeignKeyInfo = serde_json::from_str(&j).unwrap();
         assert_eq!(parsed.from_columns, vec!["user_id".to_string()]);
+        assert_eq!(parsed.to_schema.as_deref(), Some("audit"));
         assert_eq!(parsed.on_delete.as_deref(), Some("cascade"));
         assert!(parsed.on_update.is_none());
     }

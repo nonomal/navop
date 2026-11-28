@@ -27,7 +27,8 @@ pub struct TerminalControlRequest {
 pub struct TerminalControlOutput {
     pub action: TerminalControlAction,
     pub sent: bool,
-    pub readiness_before: TerminalControlReadiness,
+    /// 动作发生前的运行态快照。
+    pub readiness_before: Option<TerminalControlReadiness>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +83,23 @@ impl TerminalControlHandle {
         cancellation: CancellationToken,
     ) -> Result<TerminalControlOutput, TerminalControlError> {
         (self.control_fn)(request, cancellation).await
+    }
+}
+
+#[derive(Clone)]
+pub struct TerminalTransferCancelHandle {
+    cancel_fn: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl TerminalTransferCancelHandle {
+    pub fn new(cancel_fn: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self {
+            cancel_fn: Arc::new(cancel_fn),
+        }
+    }
+
+    pub fn cancel(&self) -> bool {
+        (self.cancel_fn)()
     }
 }
 
@@ -224,6 +242,24 @@ pub trait TerminalBackend: Send {
     fn control_handle(&self) -> Option<TerminalControlHandle> {
         None
     }
+
+    fn transfer_cancel_handle(&self) -> Option<TerminalTransferCancelHandle> {
+        None
+    }
+
+    /// 当前终端会话的 X11 状态；非 SSH backend 默认没有该状态。
+    fn x11_status(&self) -> Option<ssh::X11ForwardingStatus> {
+        None
+    }
+
+    /// Request cancellation of the currently active ZMODEM transfer.
+    ///
+    /// The backend only acknowledges that the request was delivered. The actual
+    /// transfer emits its normal terminal event after the protocol has stopped.
+    fn cancel_transfer(&self) -> bool {
+        self.transfer_cancel_handle()
+            .is_some_and(|handle| handle.cancel())
+    }
 }
 
 /// Local terminal configuration
@@ -362,7 +398,7 @@ mod tests {
                 Ok(TerminalControlOutput {
                     action: request.action,
                     sent: true,
-                    readiness_before: TerminalControlReadiness::CommandRunning,
+                    readiness_before: Some(TerminalControlReadiness::CommandRunning),
                 })
             })
         });

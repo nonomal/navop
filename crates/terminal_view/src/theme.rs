@@ -14,10 +14,11 @@
 //! - 在 `muted` 上使用 `foreground` 或 `muted_foreground`
 //! - 在 `accent` 上使用 `accent_foreground`
 
-use gpui::{Hsla, Pixels, SharedString, rgb};
+use gpui::{App, Hsla, Pixels, SharedString, hsla, rgb};
 use gpui_component::Theme;
+use gpui_component::button::ButtonCustomVariant;
 use one_core::settings::{
-    DEFAULT_TERMINAL_THEME, default_grid_font_fallback_families,
+    AppSettings, DEFAULT_TERMINAL_THEME, default_grid_font_fallback_families,
     default_grid_monospace_font_family, is_supported_grid_monospace_font,
     normalize_grid_monospace_font_family,
 };
@@ -26,9 +27,9 @@ use rust_i18n::t;
 /// 使用当前应用主题生成终端配色。
 pub const APPLICATION_THEME_NAME: &str = DEFAULT_TERMINAL_THEME;
 /// 最小字体大小
-pub const MIN_FONT_SIZE: f32 = 8.0;
+pub const MIN_FONT_SIZE: f32 = one_ui::MIN_FONT_SIZE;
 /// 最大字体大小
-pub const MAX_FONT_SIZE: f32 = 32.0;
+pub const MAX_FONT_SIZE: f32 = one_ui::MAX_FONT_SIZE;
 /// 默认行高比例
 pub const DEFAULT_LINE_HEIGHT_SCALE: f32 = 1.4;
 const TERMINAL_CELL_WIDTH_RATIO: f32 = 0.6;
@@ -66,6 +67,18 @@ pub struct TerminalColors {
 impl TerminalColors {
     pub fn from_application_theme(theme: &Theme) -> Self {
         TerminalTheme::from_application_theme(theme).colors()
+    }
+
+    /// 头部/工具栏图标按钮统一样式。
+    ///
+    /// `Button` 渲染时会用变体的前景色覆盖 `Styled::text_color`，
+    /// ghost 变体读全局应用主题，在自定义终端配色下会变成黑色；
+    /// 必须通过 custom variant 显式提供前景色与悬停背景。
+    pub fn icon_button_variant(&self, foreground: Hsla, cx: &App) -> ButtonCustomVariant {
+        ButtonCustomVariant::new(cx)
+            .foreground(foreground)
+            .hover(self.border)
+            .active(self.border)
     }
 }
 
@@ -182,6 +195,22 @@ impl TerminalTheme {
             .unwrap_or_else(|| Self::from_application_theme(application_theme))
     }
 
+    /// 窗口透明度是应用级能力，固定终端主题也必须遵守。
+    ///
+    /// 只调整画布背景 alpha；前景、光标、选区和 ANSI 单元格颜色保持不变。
+    pub fn with_window_opacity(mut self, opacity: f32) -> Self {
+        let opacity = if opacity.is_finite() {
+            opacity.clamp(
+                AppSettings::MIN_WINDOW_OPACITY,
+                AppSettings::MAX_WINDOW_OPACITY,
+            )
+        } else {
+            AppSettings::MAX_WINDOW_OPACITY
+        };
+        self.background = self.background.alpha(opacity);
+        self
+    }
+
     fn presets() -> Vec<Self> {
         vec![
             Self::midnight(),
@@ -227,24 +256,28 @@ impl TerminalTheme {
     pub fn from_application_theme(theme: &Theme) -> Self {
         let is_light = theme.background.l >= 0.5;
         let background = if is_light {
-            Hsla {
-                l: theme
+            hsla(
+                theme.background.h,
+                theme.background.s,
+                theme
                     .background
                     .l
                     .min(LIGHT_TERMINAL_BACKGROUND_MAX_LIGHTNESS),
-                ..theme.background
-            }
+                theme.background.a,
+            )
         } else {
             theme.background
         };
         let foreground = if is_light {
-            Hsla {
-                l: theme
+            hsla(
+                theme.foreground.h,
+                theme.foreground.s,
+                theme
                     .foreground
                     .l
                     .max(LIGHT_TERMINAL_FOREGROUND_MIN_LIGHTNESS),
-                ..theme.foreground
-            }
+                theme.foreground.a,
+            )
         } else {
             theme.foreground
         };
@@ -450,20 +483,20 @@ impl TerminalTheme {
         // 计算 muted 背景色（卡片、列表项等）
         let muted = if is_dark {
             // 深色主题：muted 比背景稍亮
-            Hsla {
-                h: self.background.h,
-                s: self.background.s,
-                l: (self.background.l + 0.06).min(0.25),
-                a: 1.0,
-            }
+            hsla(
+                self.background.h,
+                self.background.s,
+                (self.background.l + 0.06).min(0.25),
+                1.0,
+            )
         } else {
             // 浅色主题：muted 比背景稍暗
-            Hsla {
-                h: self.background.h,
-                s: self.background.s.min(0.1),
-                l: (self.background.l - 0.06).max(0.85),
-                a: 1.0,
-            }
+            hsla(
+                self.background.h,
+                self.background.s.min(0.1),
+                (self.background.l - 0.06).max(0.85),
+                1.0,
+            )
         };
 
         // 计算 muted_foreground（次要文字）
@@ -471,58 +504,58 @@ impl TerminalTheme {
         let muted_foreground = if is_dark {
             // 深色主题：使用中等亮度的灰色
             // 确保在深色背景上可读
-            Hsla {
-                h: self.foreground.h,
-                s: self.foreground.s * 0.3,
-                l: 0.55, // 固定中等亮度，确保在深色背景上可读
-                a: 1.0,
-            }
+            hsla(
+                self.foreground.h,
+                self.foreground.s * 0.3,
+                0.55, // 固定中等亮度，确保在深色背景上可读
+                1.0,
+            )
         } else {
             // 浅色主题：使用较深的灰色
             // 确保在浅色背景上可读
-            Hsla {
-                h: self.foreground.h,
-                s: self.foreground.s * 0.3,
-                l: 0.45, // 固定中等亮度，确保在浅色背景上可读
-                a: 1.0,
-            }
+            hsla(
+                self.foreground.h,
+                self.foreground.s * 0.3,
+                0.45, // 固定中等亮度，确保在浅色背景上可读
+                1.0,
+            )
         };
 
         // 计算边框色
         let border = if is_dark {
-            Hsla {
-                h: self.background.h,
-                s: self.background.s,
-                l: (self.background.l + 0.12).min(0.35),
-                a: 1.0,
-            }
+            hsla(
+                self.background.h,
+                self.background.s,
+                (self.background.l + 0.12).min(0.35),
+                1.0,
+            )
         } else {
-            Hsla {
-                h: self.background.h,
-                s: self.background.s.min(0.1),
-                l: (self.background.l - 0.15).max(0.75),
-                a: 1.0,
-            }
+            hsla(
+                self.background.h,
+                self.background.s.min(0.1),
+                (self.background.l - 0.15).max(0.75),
+                1.0,
+            )
         };
 
         // 计算强调色前景（在 accent 背景上使用的文字颜色）
         // 根据 accent 的亮度决定使用深色还是浅色文字
         let accent_foreground = if self.cursor.l > 0.5 {
             // accent 是亮色，使用深色文字
-            Hsla {
-                h: self.cursor.h,
-                s: self.cursor.s * 0.2,
-                l: 0.1, // 深色文字
-                a: 1.0,
-            }
+            hsla(
+                self.cursor.h,
+                self.cursor.s * 0.2,
+                0.1, // 深色文字
+                1.0,
+            )
         } else {
             // accent 是暗色，使用亮色文字
-            Hsla {
-                h: self.cursor.h,
-                s: self.cursor.s * 0.1,
-                l: 0.95, // 亮色文字
-                a: 1.0,
-            }
+            hsla(
+                self.cursor.h,
+                self.cursor.s * 0.1,
+                0.95, // 亮色文字
+                1.0,
+            )
         };
 
         TerminalColors {
@@ -539,46 +572,7 @@ impl TerminalTheme {
 
 /// 获取可用的等宽字体列表（按操作系统优化排序）。
 pub fn available_monospace_fonts() -> Vec<&'static str> {
-    if cfg!(target_os = "macos") {
-        vec![
-            "Menlo",
-            "Monaco",
-            "SF Mono",
-            "Courier New",
-            "Fira Code",
-            "JetBrains Mono",
-            "Source Code Pro",
-            "Cascadia Code",
-            "Hack",
-            "IBM Plex Mono",
-        ]
-    } else if cfg!(target_os = "windows") {
-        vec![
-            "Consolas",
-            "Cascadia Mono",
-            "Cascadia Code",
-            "Courier New",
-            "Lucida Console",
-            "Fira Code",
-            "JetBrains Mono",
-            "Source Code Pro",
-            "Hack",
-            "IBM Plex Mono",
-        ]
-    } else {
-        vec![
-            "DejaVu Sans Mono",
-            "Ubuntu Mono",
-            "Liberation Mono",
-            "Courier New",
-            "Fira Code",
-            "JetBrains Mono",
-            "Source Code Pro",
-            "Cascadia Code",
-            "Hack",
-            "IBM Plex Mono",
-        ]
-    }
+    one_ui::available_monospace_fonts()
 }
 
 #[cfg(test)]

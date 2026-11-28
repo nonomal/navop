@@ -1,12 +1,12 @@
 # Notes Markdown 笔记
 
-Notes 目前用于打开和编辑本地 Markdown 文件，提供**只读预览**与**源码编辑**两种模式。白板、自由画布以及 HTML、PDF、Word 导出等能力当前不再提供。
+Notes 用于打开和编辑本地 Markdown 文件，提供**只读预览**与**源码编辑**两种模式，并可通过扩展获得 HTML、PDF、Word 导出以及 Mermaid 图、LaTeX 数学公式渲染等能力。白板、自由画布等能力当前不再提供。
 
 ![Markdown 源码编辑器](/images/markdown.png)
 
 ## 打开 Markdown
 
-进入 Notes 后选择有读写权限的本地目录，即可浏览其中的 Markdown 文件。也可以通过操作系统文件关联直接使用 Navop 打开 `.md` 文件。
+进入 Notes 后选择有读写权限的本地资源目录，即可浏览其中的 Markdown 文件。也可以通过操作系统文件关联直接使用 Navop 打开 `.md` 文件。
 
 更换 Notes 目录不会自动移动旧文件。使用云盘、网络盘或 Git 目录时，同步冲突、文件锁和版本合并仍由相应工具处理。
 

@@ -7,11 +7,12 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme, FunctionalIcon, Icon, IconName, Sizable, Size,
-    button::{Button, ButtonVariants},
+    ActiveTheme, Icon, Selectable, Sizable,
+    button::{Button, ButtonCustomVariant, ButtonVariants},
     h_flex,
-    input::{Input, LocalInputStyle},
+    input::Textarea,
 };
+use one_assets::IconName;
 use rust_i18n::t;
 
 const COMMAND_BAR_COLLAPSED_HEIGHT: f32 = 30.0;
@@ -22,6 +23,16 @@ const COMMAND_BAR_RESIZE_GRIP_WIDTH: f32 = 32.0;
 const COMMAND_BAR_RESIZE_GRIP_HOVER_WIDTH: f32 = 48.0;
 const COMMAND_BAR_RESIZE_GRIP_HEIGHT: f32 = 2.0;
 const COMMAND_BAR_POPOVER_GAP: f32 = 8.0;
+
+/// 弹层底边偏移：命令栏主体高度 + 间距。
+pub(super) fn popover_offset_for(collapsed: bool, input_height: f32) -> f32 {
+    let body_height = if collapsed {
+        COMMAND_BAR_COLLAPSED_HEIGHT
+    } else {
+        input_height
+    };
+    body_height + COMMAND_BAR_POPOVER_GAP
+}
 
 #[derive(Clone)]
 struct CommandBarResize {
@@ -38,11 +49,7 @@ impl Render for CommandBarResize {
 
 impl TerminalCommandBar {
     pub(super) fn popover_bottom_offset(&self) -> f32 {
-        if self.collapsed {
-            COMMAND_BAR_COLLAPSED_HEIGHT + COMMAND_BAR_POPOVER_GAP
-        } else {
-            self.input_height + COMMAND_BAR_POPOVER_GAP
-        }
+        popover_offset_for(self.collapsed, self.input_height)
     }
 
     fn render_resize_handle(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -103,77 +110,46 @@ impl TerminalCommandBar {
         cx.notify();
     }
 
+    /// 折叠态这一行就是置顶快捷指令横条：左侧滚动展示 chips，右侧固定
+    /// 「快捷指令」与「展开命令输入」两个图标按钮。没有置顶指令时左侧留空，
+    /// 避免把入口挤到左边。
     fn render_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         h_flex()
             .w_full()
             .h(px(COMMAND_BAR_COLLAPSED_HEIGHT))
             .items_center()
-            .justify_between()
-            .child(self.render_toolbar_context(cx))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(self.colors.muted_foreground)
-                    .child(t!("TerminalCommandBar.keyboard_hint").to_string()),
-            )
-            .into_any_element()
-    }
-
-    fn render_toolbar_context(&self, cx: &mut Context<Self>) -> AnyElement {
-        h_flex()
-            .min_w_0()
             .gap_1()
-            .items_center()
-            .child(self.render_terminal_toggle_button(cx))
-            .child(self.render_quick_command_button(cx))
-            .child(self.render_recording_button(cx))
+            .child(self.render_quick_command_chips(cx))
+            .child(self.render_quick_command_icon_button(cx))
+            .child(self.render_command_input_toggle_button(cx))
             .into_any_element()
     }
 
-    fn render_terminal_toggle_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        Button::new("terminal-command-terminal-toggle")
+    /// 折叠态右侧的快捷指令入口：只显示图标，完整弹层里再做搜索、分组与编辑。
+    fn render_quick_command_icon_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        Button::new("terminal-command-quick")
             .child(
                 h_flex()
                     .items_center()
                     .gap_1()
-                    .child(Icon::new(IconName::SquareTerminal).xsmall())
-                    .child(
-                        Icon::new(if self.collapsed {
-                            IconName::ChevronUp
-                        } else {
-                            IconName::ChevronDown
-                        })
-                        .xsmall()
-                        .flex_shrink_0(),
-                    ),
+                    .child(Icon::new(IconName::QuickCommands).xsmall())
+                    .when(!self.quick_commands.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(self.colors.muted_foreground)
+                                .child(self.quick_commands.len().to_string()),
+                        )
+                    }),
             )
-            .ghost()
+            .custom(
+                ButtonCustomVariant::new(cx)
+                    .foreground(self.colors.foreground)
+                    .hover(self.colors.muted)
+                    .active(self.colors.muted),
+            )
+            .selected(self.quick_commands_open)
             .small()
-            .when(!self.collapsed, |button| button.bg(self.colors.muted))
-            .tooltip(if self.collapsed {
-                t!("TerminalCommandBar.expand").to_string()
-            } else {
-                t!("TerminalCommandBar.collapse").to_string()
-            })
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.toggle_collapsed(window, cx);
-            }))
-            .into_any_element()
-    }
-
-    fn render_quick_command_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        Button::new("terminal-command-quick")
-            .icon(FunctionalIcon::new(IconName::SquareTerminal))
-            .label(format!(
-                "{} · {}",
-                t!("TerminalCommandBar.quick_commands"),
-                self.quick_commands.len()
-            ))
-            .ghost()
-            .small()
-            .when(self.quick_commands_open, |button| {
-                button.bg(self.colors.muted)
-            })
             .tooltip(if self.quick_commands_open {
                 t!("TerminalCommandBar.close_quick_commands").to_string()
             } else {
@@ -185,11 +161,46 @@ impl TerminalCommandBar {
             .into_any_element()
     }
 
+    /// 展开 / 收起命令输入：入口固定在折叠行右侧，展开后同一按钮移到输入框
+    /// 右侧，位置保持一致。
+    fn render_command_input_toggle_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let chevron = if self.collapsed {
+            IconName::ChevronUp
+        } else {
+            IconName::ChevronDown
+        };
+        Button::new("terminal-command-input-toggle")
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_0p5()
+                    .child(Icon::new(IconName::SquareTerminal).xsmall())
+                    .child(Icon::new(chevron).xsmall()),
+            )
+            .custom(
+                ButtonCustomVariant::new(cx)
+                    .foreground(self.colors.foreground)
+                    .hover(self.colors.muted)
+                    .active(self.colors.muted),
+            )
+            .selected(!self.collapsed)
+            .small()
+            .tooltip(if self.collapsed {
+                t!("TerminalCommandBar.expand").to_string()
+            } else {
+                t!("TerminalCommandBar.collapse").to_string()
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_collapsed(window, cx);
+            }))
+            .into_any_element()
+    }
+
     fn render_expanded_actions(&self, cx: &mut Context<Self>) -> AnyElement {
         h_flex()
             .gap_1()
-            .child(self.render_quick_command_button(cx))
-            .child(self.render_recording_button(cx))
+            .child(self.render_quick_command_icon_button(cx))
+            .child(self.render_command_input_toggle_button(cx))
             .into_any_element()
     }
 
@@ -203,26 +214,12 @@ impl TerminalCommandBar {
             .gap_1()
             .py_1()
             .child(
-                div()
-                    .flex_shrink_0()
-                    .child(self.render_terminal_toggle_button(cx)),
-            )
-            .child(
                 div().flex_1().min_w_0().h(px(self.input_height)).child(
-                    Input::new(&self.input_state)
+                    Textarea::new(&self.input_state)
                         .appearance(false)
-                        .vertical_navigation(false)
-                        .local_style(LocalInputStyle {
-                            background: self.colors.background,
-                            foreground: self.colors.foreground,
-                            muted_foreground: self.colors.muted_foreground,
-                            border: self.colors.border,
-                        })
                         .h(px(self.input_height))
                         .w_full()
-                        .text_color(self.colors.foreground)
-                        .caret_color(self.colors.foreground)
-                        .with_size(Size::Medium),
+                        .text_color(self.colors.foreground),
                 ),
             )
             .child(
@@ -255,14 +252,14 @@ impl Render for TerminalCommandBar {
             .on_action(cx.listener(Self::handle_history_next))
             .on_key_down(cx.listener(Self::handle_key_down))
             .when(
-                focused && !self.collapsed && !self.suggestions.is_empty(),
+                focused
+                    && !self.collapsed
+                    && self.suggestion_popup_enabled
+                    && !self.suggestions.is_empty(),
                 |bar| bar.child(self.render_suggestions(cx)),
             )
             .when(self.quick_commands_open, |bar| {
                 bar.child(self.render_quick_commands(cx))
-            })
-            .when(self.recording_controls_open, |bar| {
-                bar.child(self.render_recording_controls(cx))
             })
             .when(self.collapsed, |bar| bar.child(self.render_toolbar(cx)))
             .when(!self.collapsed, |bar| {

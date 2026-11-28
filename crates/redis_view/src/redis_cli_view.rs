@@ -13,14 +13,15 @@ use gpui::{
     App, AppContext as _, AsyncApp, Bounds, ClipboardItem, Context, ElementInputHandler, Entity,
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, FontFallbacks, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, Render, ScrollWheelEvent, SharedString, Styled, Task,
+    ParentElement, Pixels, Point, Render, ScrollEvent, SharedString, Styled, Task,
     UTF16Selection, Window, actions, canvas, div, px, size,
 };
 use gpui_component::{
-    ActiveTheme, BlinkCursor, Icon, IconName, Sizable, Size,
+    ActiveTheme, Icon, Sizable, Size,
     menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
-    scroll::{Scrollbar, ScrollbarHandle, ScrollbarShow},
+    scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode},
 };
+use one_assets::IconName;
 use one_core::gpui_tokio::Tokio;
 use one_core::keybindings::{action_id, rebind_keybindings, shortcuts_for};
 use one_core::tab_container::{TabContent, TabContentEvent};
@@ -29,7 +30,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 actions!(
     redis_cli,
@@ -63,6 +64,76 @@ const DOUBLE_CLICK_THRESHOLD_MS: u128 = 500;
 const REDIS_CLI_CONTENT_PADDING: Pixels = px(12.0);
 const REDIS_CLI_SCROLLBAR_WIDTH: Pixels = px(12.0);
 const REDIS_CLI_SCROLLBAR_RIGHT: Pixels = px(4.0);
+const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
+const CURSOR_BLINK_PAUSE: Duration = Duration::from_millis(300);
+
+struct BlinkCursor {
+    visible: bool,
+    paused: bool,
+    epoch: usize,
+    _task: Task<()>,
+}
+
+impl BlinkCursor {
+    fn new() -> Self {
+        Self {
+            visible: false,
+            paused: false,
+            epoch: 0,
+            _task: Task::ready(()),
+        }
+    }
+
+    fn start(&mut self, cx: &mut Context<Self>) {
+        if self.epoch == 0 {
+            self.epoch = 1;
+            self.blink(self.epoch, cx);
+        }
+    }
+
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        self.epoch = 0;
+        self.visible = false;
+        cx.notify();
+    }
+
+    fn blink(&mut self, epoch: usize, cx: &mut Context<Self>) {
+        if self.paused || epoch != self.epoch {
+            self.visible = true;
+            return;
+        }
+
+        self.visible = !self.visible;
+        cx.notify();
+        self._task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CURSOR_BLINK_INTERVAL).await;
+            if let Some(this) = this.upgrade() {
+                this.update(cx, |this, cx| this.blink(epoch, cx));
+            }
+        });
+    }
+
+    fn visible(&self) -> bool {
+        self.paused || self.visible
+    }
+
+    fn pause(&mut self, cx: &mut Context<Self>) {
+        self.paused = true;
+        self.visible = true;
+        self.epoch = self.epoch.max(1).wrapping_add(1);
+        let epoch = self.epoch;
+        cx.notify();
+        self._task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CURSOR_BLINK_PAUSE).await;
+            if let Some(this) = this.upgrade() {
+                this.update(cx, |this, cx| {
+                    this.paused = false;
+                    this.blink(epoch, cx);
+                });
+            }
+        });
+    }
+}
 
 struct CommandHint {
     name: &'static str,
@@ -195,7 +266,7 @@ struct MouseState {
 
 #[derive(Debug, Clone)]
 struct RedisCliScrollbarMetrics {
-    viewport_size: gpui::Size<Pixels>,
+    viewport_bounds: Bounds<Pixels>,
     line_height: Pixels,
     total_lines: usize,
     scroll_offset: f32,
@@ -204,7 +275,7 @@ struct RedisCliScrollbarMetrics {
 impl Default for RedisCliScrollbarMetrics {
     fn default() -> Self {
         Self {
-            viewport_size: size(px(0.0), px(0.0)),
+            viewport_bounds: Bounds::default(),
             line_height: px(1.0),
             total_lines: 0,
             scroll_offset: 0.0,
@@ -232,6 +303,10 @@ impl RedisCliScrollbarHandle {
 }
 
 impl ScrollbarHandle for RedisCliScrollbarHandle {
+    fn viewport_bounds(&self) -> Bounds<Pixels> {
+        self.metrics.borrow().viewport_bounds
+    }
+
     fn offset(&self) -> Point<Pixels> {
         let metrics = self.metrics.borrow();
         let line_height = metrics.line_height.max(px(1.0));
@@ -243,7 +318,7 @@ impl ScrollbarHandle for RedisCliScrollbarHandle {
             let metrics = self.metrics.borrow();
             (
                 metrics.line_height.max(px(1.0)),
-                metrics.viewport_size.height,
+                metrics.viewport_bounds.size.height,
                 metrics.total_lines,
             )
         };
@@ -268,7 +343,7 @@ impl ScrollbarHandle for RedisCliScrollbarHandle {
         let line_height = metrics.line_height.max(px(1.0));
         let total_lines = metrics.total_lines.max(1);
         size(
-            metrics.viewport_size.width.max(px(1.0)),
+            metrics.viewport_bounds.size.width.max(px(1.0)),
             line_height * total_lines as f32,
         )
     }
@@ -288,7 +363,7 @@ fn init_keybindings(cx: &App) -> Vec<gpui::KeyBinding> {
     keybindings.extend(
         shortcuts_for(cx, action_id::REDIS_CLEAR_OUTPUT, &["ctrl-l"])
             .into_iter()
-            .map(|key| gpui::KeyBinding::new(&key, ClearOutput, Some(REDIS_CLI_CONTEXT))),
+            .map(|key| one_core::keybindings::load_dynamic_keybinding(&key, ClearOutput, Some(REDIS_CLI_CONTEXT), cx)),
     );
     keybindings.extend(
         shortcuts_for(
@@ -297,7 +372,7 @@ fn init_keybindings(cx: &App) -> Vec<gpui::KeyBinding> {
             &[redis_platform_shortcut("cmd-c", "ctrl-c")],
         )
         .into_iter()
-        .map(|key| gpui::KeyBinding::new(&key, Copy, Some(REDIS_CLI_CONTEXT))),
+        .map(|key| one_core::keybindings::load_dynamic_keybinding(&key, Copy, Some(REDIS_CLI_CONTEXT), cx)),
     );
     keybindings.extend(
         shortcuts_for(
@@ -306,7 +381,7 @@ fn init_keybindings(cx: &App) -> Vec<gpui::KeyBinding> {
             &[redis_platform_shortcut("cmd-v", "ctrl-v")],
         )
         .into_iter()
-        .map(|key| gpui::KeyBinding::new(&key, Paste, Some(REDIS_CLI_CONTEXT))),
+        .map(|key| one_core::keybindings::load_dynamic_keybinding(&key, Paste, Some(REDIS_CLI_CONTEXT), cx)),
     );
     keybindings.extend(
         shortcuts_for(
@@ -315,12 +390,12 @@ fn init_keybindings(cx: &App) -> Vec<gpui::KeyBinding> {
             &[redis_platform_shortcut("cmd-a", "ctrl-a")],
         )
         .into_iter()
-        .map(|key| gpui::KeyBinding::new(&key, SelectAll, Some(REDIS_CLI_CONTEXT))),
+        .map(|key| one_core::keybindings::load_dynamic_keybinding(&key, SelectAll, Some(REDIS_CLI_CONTEXT), cx)),
     );
     keybindings.extend(
         shortcuts_for(cx, action_id::REDIS_CLEAR_SELECTION, &["escape"])
             .into_iter()
-            .map(|key| gpui::KeyBinding::new(&key, ClearSelection, Some(REDIS_CLI_CONTEXT))),
+            .map(|key| one_core::keybindings::load_dynamic_keybinding(&key, ClearSelection, Some(REDIS_CLI_CONTEXT), cx)),
     );
     keybindings.extend([
         // 光标移动
@@ -350,7 +425,7 @@ fn init_keybindings(cx: &App) -> Vec<gpui::KeyBinding> {
     keybindings.extend(
         shortcuts_for(cx, action_id::REDIS_COMPLETE_COMMAND, &["tab"])
             .into_iter()
-            .map(|key| gpui::KeyBinding::new(&key, CompleteCommand, Some(REDIS_CLI_CONTEXT))),
+            .map(|key| one_core::keybindings::load_dynamic_keybinding(&key, CompleteCommand, Some(REDIS_CLI_CONTEXT), cx)),
     );
     keybindings
 }
@@ -614,7 +689,7 @@ impl RedisCliView {
 
     fn sync_scrollbar_metrics(&mut self, total_lines: usize, line_height: Pixels) {
         let mut metrics = self.scrollbar_metrics.borrow_mut();
-        metrics.viewport_size = self.terminal_bounds.size;
+        metrics.viewport_bounds = self.terminal_bounds;
         metrics.line_height = line_height;
         metrics.total_lines = total_lines;
         metrics.scroll_offset = self.scroll_offset;
@@ -1372,7 +1447,7 @@ impl RedisCliView {
     /// 处理滚轮事件
     fn handle_scroll(
         &mut self,
-        event: &ScrollWheelEvent,
+        event: &ScrollEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1951,7 +2026,7 @@ impl Render for RedisCliView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
             .flex_1()
             .relative()
-            .on_scroll_wheel(cx.listener(Self::handle_scroll))
+            .on_scroll(cx.listener(Self::handle_scroll))
             .child(
                 // Canvas 用于 IME 输入定位
                 canvas(
@@ -2005,8 +2080,7 @@ impl Render for RedisCliView {
                         .bottom(REDIS_CLI_CONTENT_PADDING)
                         .w(REDIS_CLI_SCROLLBAR_WIDTH)
                         .child(
-                            Scrollbar::vertical(&self.scrollbar_handle)
-                                .scrollbar_show(ScrollbarShow::Always),
+                            Scrollbar::vertical(&self.scrollbar_handle).mode(ScrollbarMode::Always),
                         ),
                 )
             })

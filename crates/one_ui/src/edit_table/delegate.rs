@@ -2,19 +2,19 @@ use std::{collections::HashSet, ops::Range};
 
 use crate::edit_table::filter_panel::{FilterValue, FilterValueKey};
 use crate::edit_table::{Column, ColumnSort, EditTableState, loading::Loading};
+use crate::{DateTimePicker, DateTimePickerState, TimePicker, TimePickerState};
 use gpui::{
-    AnyElement, App, Context, Div, Entity, InteractiveElement as _, IntoElement,
+    AnyElement, App, Context, Div, Entity, Font, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, Stateful, StatefulInteractiveElement, Styled as _,
     Subscription, Window, div, px,
 };
 use gpui_component::date_picker::{DatePicker, DatePickerState};
-use gpui_component::datetime_picker::{DateTimePicker, DateTimePickerState};
-use gpui_component::time_picker::{TimePicker, TimePickerState};
 use gpui_component::{
-    ActiveTheme as _, Icon, IconName, Size, h_flex,
+    ActiveTheme as _, Icon, Size, h_flex,
     input::{Input, InputState},
     menu::PopupMenu,
 };
+use one_assets::IconName;
 
 pub enum CellEditor {
     Input(Entity<InputState>),
@@ -35,6 +35,17 @@ pub enum CellEditor {
     },
 }
 
+/// 单元格显示层已经提供了表格内边距，内联 Input 不能再叠加组件自己的
+/// `input_px` / `input_py`；否则进入编辑态时文字会向右、向下跳一段。
+fn cell_input(input: &Entity<InputState>) -> Input {
+    Input::new(input)
+        .w_full()
+        .h_full()
+        .appearance(false)
+        .px_0()
+        .py_0()
+}
+
 impl CellEditor {
     pub fn render(&self, window: &mut Window, cx: &mut App) -> AnyElement {
         match self {
@@ -47,14 +58,7 @@ impl CellEditor {
                         .w_full()
                         .h(window.line_height())
                         .overflow_hidden()
-                        .child(
-                            Input::new(input)
-                                .w_full()
-                                .h_full()
-                                .text_base()
-                                .appearance(false)
-                                .bare(),
-                        ),
+                        .child(cell_input(input)),
                 )
                 .into_any_element(),
             CellEditor::DatePicker(picker) => DatePicker::new(picker)
@@ -80,13 +84,7 @@ impl CellEditor {
                     .h_full()
                     .items_center()
                     .gap_1()
-                    .child(
-                        Input::new(input)
-                            .flex_1()
-                            .h_full()
-                            .text_base()
-                            .appearance(false),
-                    )
+                    .child(cell_input(input).flex_1())
                     .child(
                         div()
                             .id(SharedString::from("date-picker-popup"))
@@ -128,13 +126,7 @@ impl CellEditor {
                     .h_full()
                     .items_center()
                     .gap_1()
-                    .child(
-                        Input::new(input)
-                            .flex_1()
-                            .h_full()
-                            .text_base()
-                            .appearance(false),
-                    )
+                    .child(cell_input(input).flex_1())
                     .child(
                         div()
                             .id(SharedString::from("date-time-picker-popup"))
@@ -175,13 +167,7 @@ impl CellEditor {
                     .h_full()
                     .items_center()
                     .gap_1()
-                    .child(
-                        Input::new(input)
-                            .flex_1()
-                            .h_full()
-                            .text_base()
-                            .appearance(false),
-                    )
+                    .child(cell_input(input).flex_1())
                     .child(
                         div()
                             .id(SharedString::from("time-picker-popup"))
@@ -313,6 +299,18 @@ pub trait EditTableDelegate: Sized + 'static {
         menu
     }
 
+    /// Context menu for the column header at `col_ix`. The default returns the
+    /// menu unchanged (no header-specific items).
+    fn header_context_menu(
+        &mut self,
+        col_ix: usize,
+        menu: PopupMenu,
+        window: &mut Window,
+        cx: &mut Context<EditTableState<Self>>,
+    ) -> PopupMenu {
+        menu
+    }
+
     fn render_td(
         &mut self,
         row_ix: usize,
@@ -400,6 +398,10 @@ pub trait EditTableDelegate: Sized + 'static {
         None
     }
 
+    fn cell_font(&mut self, _cx: &mut Context<EditTableState<Self>>) -> Option<Font> {
+        None
+    }
+
     fn on_cell_edited(
         &mut self,
         row_ix: usize,
@@ -423,6 +425,7 @@ pub trait EditTableDelegate: Sized + 'static {
         false
     }
 
+    /// 新增一行。返回新行在**视图层**的显示行号（列筛选生效时不等于数据行下标）。
     fn on_row_added(
         &mut self,
         window: &mut Window,
@@ -431,12 +434,29 @@ pub trait EditTableDelegate: Sized + 'static {
         0
     }
 
+    /// 删除一行。`row_ix` 是视图层的显示行号。
     fn on_row_deleted(
         &mut self,
         row_ix: usize,
         window: &mut Window,
         cx: &mut Context<EditTableState<Self>>,
     ) {
+    }
+
+    /// 一次删除多行。`display_row_indices` 是视图层的显示行号。
+    ///
+    /// 默认逐行转交 [`Self::on_row_deleted`]；行集会在删除过程中变化的委托（删掉未保存的
+    /// 新行会真的移除数据行，显示行号与数据行下标的映射随之改变）必须覆盖它，否则整批里
+    /// 后面的显示行号会落到别的行上。
+    fn on_rows_deleted(
+        &mut self,
+        display_row_indices: &[usize],
+        window: &mut Window,
+        cx: &mut Context<EditTableState<Self>>,
+    ) {
+        for &row_ix in display_row_indices {
+            self.on_row_deleted(row_ix, window, cx);
+        }
     }
 
     fn column_filter_enabled(&self, cx: &App) -> bool {
@@ -471,6 +491,22 @@ pub trait EditTableDelegate: Sized + 'static {
     /// 是否支持多选
     fn multi_select_enabled(&self, _cx: &App) -> bool {
         true
+    }
+
+    /// 是否支持表格内查找（Cmd/Ctrl+F）。
+    ///
+    /// 只有知道「显示行」顺序和单元格文本的 delegate 才能正确实现
+    /// 查找，所以默认关闭，由数据表格自行开启。
+    fn find_in_table_enabled(&self, _cx: &App) -> bool {
+        false
+    }
+
+    /// 返回该单元格参与查找的文本（`None` 表示按 SQL NULL 处理）。
+    ///
+    /// 默认取 `get_optional_cell_value`；二进制列等需要显示描述文本的
+    /// delegate 应重写此方法，让查找口径与用户看到的文本一致。
+    fn find_cell_text(&self, row_ix: usize, col_ix: usize, cx: &App) -> Option<String> {
+        self.get_optional_cell_value(row_ix, col_ix, cx)
     }
 
     /// 获取单元格的原始字符串值（用于复制）
@@ -519,5 +555,38 @@ pub trait EditTableDelegate: Sized + 'static {
     /// 获取指定列的名称
     fn get_column_name(&self, col_ix: usize, cx: &App) -> SharedString {
         self.column(col_ix, cx).name.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn inline_cell_inputs_do_not_add_component_padding() {
+        let source = include_str!("delegate.rs").replace("\r\n", "\n");
+        let implementation = source
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .expect("tests 模块起始标记")
+            .0;
+
+        // 单元格本身已经提供左右内边距。Input 组件默认还会再加一层
+        // `input_px`/`input_py`，进入编辑态时文字会整体向右跳约 10px。
+        assert!(implementation.contains("fn cell_input(input: &Entity<InputState>) -> Input"));
+        assert_eq!(
+            1,
+            implementation.matches("Input::new(input)").count(),
+            "所有内联单元格输入框都应经过统一的零内边距构造函数"
+        );
+        assert_eq!(
+            4,
+            implementation.matches("cell_input(input)").count(),
+            "普通、日期、日期时间、时间输入框都必须复用统一构造函数"
+        );
+
+        let helper_start = implementation
+            .find("fn cell_input(")
+            .expect("cell_input 构造函数");
+        let helper = &implementation[helper_start..];
+        assert!(helper.contains(".px_0()"));
+        assert!(helper.contains(".py_0()"));
     }
 }

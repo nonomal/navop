@@ -36,7 +36,14 @@ pub struct NotesView {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) standalone_markdown: bool,
     pub(crate) sidebar_collapsed: bool,
+    /// 目录是否由应用外壳挂载；切换宿主不会重建笔记视图或文档状态。
+    pub external_sidebar: bool,
+    /// 外部目录的折叠请求交给应用外壳处理，避免同一条目录出现两个折叠状态。
+    pub(crate) on_external_sidebar_toggle:
+        Option<std::rc::Rc<dyn Fn(&gpui::Window, &mut gpui::App)>>,
     pub(crate) editor_theme: Option<MarkdownEditorTheme>,
+    /// Cached, collapsible document outline for the active Markdown document.
+    pub(crate) outline: crate::markdown_outline::MarkdownOutlineState,
 }
 
 impl NotesView {
@@ -149,8 +156,33 @@ impl NotesView {
             focus_handle: cx.focus_handle(),
             standalone_markdown,
             sidebar_collapsed: false,
+            external_sidebar: false,
+            on_external_sidebar_toggle: None,
             editor_theme,
+            outline: crate::markdown_outline::MarkdownOutlineState::default(),
         }
+    }
+
+    /// 只切换目录宿主，保留当前选中路径、Markdown 会话和折叠状态。
+    pub fn set_external_sidebar(&mut self, external: bool) {
+        self.external_sidebar = external;
+    }
+
+    /// 页面自己画目录（外壳不接管）时，收起状态仍由顶部开关统一存放。
+    ///
+    /// 收起后只留编辑区，目录树不会销毁，重新展开还是原来那棵树和选中项。
+    pub fn set_sidebar_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
+        if self.sidebar_collapsed != collapsed {
+            self.sidebar_collapsed = collapsed;
+            cx.notify();
+        }
+    }
+
+    pub fn set_external_sidebar_toggle_handler(
+        &mut self,
+        handler: Option<std::rc::Rc<dyn Fn(&gpui::Window, &mut gpui::App)>>,
+    ) {
+        self.on_external_sidebar_toggle = handler;
     }
 
     pub fn set_editor_theme(&mut self, theme: MarkdownEditorTheme, cx: &mut Context<Self>) {
@@ -320,6 +352,123 @@ mod external_markdown_tests {
         }
     }
 
+    struct NotesExternalSidebarTestWindow {
+        notes: Entity<NotesView>,
+    }
+
+    impl Render for NotesExternalSidebarTestWindow {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.notes.update(cx, |notes, cx| {
+                div()
+                    .size_full()
+                    .child(notes.render_external_sidebar(px(260.), cx))
+            })
+        }
+    }
+
+    #[gpui::test]
+    fn external_notes_sidebar_has_no_second_collapse_handle(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::init(cx);
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sidebar-toggle.md");
+        std::fs::write(&path, "# Notes").unwrap();
+        let window = cx.update(|cx| {
+            let window_bounds = Bounds::centered(None, size(px(1000.0), px(600.0)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(window_bounds)),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    let notes = cx.new(|cx| NotesView::new_for_markdown_file(path, window, cx));
+                    notes.update(cx, |notes, _| {
+                        notes.external_sidebar = true;
+                        notes.standalone_markdown = false;
+                    });
+                    let test = cx.new(|_| NotesExternalSidebarTestWindow { notes });
+                    cx.new(|cx| Root::new(test, window, cx))
+                },
+            )
+            .expect("test window opens")
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("notes-sidebar-toggle-boundary").is_none(),
+            "笔记目录不再画第二个折叠把手，统一由顶部按钮控制"
+        );
+    }
+
+    struct NotesPageTestWindow {
+        notes: Entity<NotesView>,
+    }
+
+    impl Render for NotesPageTestWindow {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            self.notes.clone()
+        }
+    }
+
+    #[gpui::test]
+    fn shell_toggle_collapses_and_restores_the_page_sidebar(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::init(cx);
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("shell-toggle.md");
+        std::fs::write(&path, "# Notes").unwrap();
+        let opened: std::rc::Rc<std::cell::RefCell<Option<Entity<NotesView>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let handle = opened.clone();
+        let window = cx.update(|cx| {
+            let window_bounds = Bounds::centered(None, size(px(1000.0), px(600.0)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(window_bounds)),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    let notes = cx.new(|cx| NotesView::new_for_markdown_file(path, window, cx));
+                    notes.update(cx, |notes, _| {
+                        notes.standalone_markdown = false;
+                        notes.external_sidebar = false;
+                    });
+                    *handle.borrow_mut() = Some(notes.clone());
+                    let test = cx.new(|_| NotesPageTestWindow { notes });
+                    cx.new(|cx| Root::new(test, window, cx))
+                },
+            )
+            .expect("test window opens")
+        });
+        let notes = opened.borrow().clone().expect("notes view opened");
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("notes-sidebar").is_some(),
+            "页面自己画目录时，目录面板必须真的挂在树上"
+        );
+
+        notes.update(&mut cx, |notes, cx| notes.set_sidebar_collapsed(true, cx));
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("notes-sidebar").is_none(),
+            "顶部开关收起后目录面板要让位，只留编辑区"
+        );
+
+        notes.update(&mut cx, |notes, cx| notes.set_sidebar_collapsed(false, cx));
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("notes-sidebar").is_some(),
+            "再次展开要恢复同一棵目录树，而不是重新建一个"
+        );
+    }
+
     #[gpui::test]
     fn standalone_markdown_tab_keeps_the_tab_switcher_at_the_window_edge(cx: &mut TestAppContext) {
         cx.update(|cx| {
@@ -377,6 +526,9 @@ mod external_markdown_tests {
         let tab_content = cx.debug_bounds("tab-content").expect("tab content");
         let markdown_editor = cx.debug_bounds("markdown-editor").expect("markdown editor");
         let dropdown = cx.debug_bounds("tab-dropdown-btn").expect("tab dropdown");
+        let background_task = cx
+            .debug_bounds("background-task-entry")
+            .expect("background task entry");
 
         assert_eq!(
             main_slot.right(),
@@ -384,9 +536,14 @@ mod external_markdown_tests {
             "main={main_slot:?}, container={tab_container:?}, bar={tab_bar:?}, content={tab_content:?}, editor={markdown_editor:?}"
         );
         assert_eq!(
-            tab_bar.right(),
             dropdown.right(),
-            "Markdown content must not determine the tab switcher's horizontal position"
+            background_task.left(),
+            "Markdown content must not move the tab switcher away from the trailing tab-bar chrome"
+        );
+        assert_eq!(
+            tab_bar.right(),
+            background_task.right(),
+            "the trailing tab-bar chrome must keep consuming the right edge regardless of content"
         );
     }
 
@@ -481,7 +638,7 @@ mod external_markdown_tests {
         });
         cx.update(|window, cx| {
             view.update(cx, |view, cx| {
-                view.toggle_markdown_mode(document_id.clone(), window, cx);
+                view.set_markdown_mode(&document_id, crate::MarkdownViewMode::Source, window, cx);
             });
         });
         cx.run_until_parked();
@@ -494,6 +651,45 @@ mod external_markdown_tests {
             assert!(!editor.is_dirty());
         });
         assert_eq!(source, std::fs::read_to_string(path).unwrap());
+    }
+
+    #[gpui::test]
+    fn standalone_markdown_binds_editor_to_the_opened_file(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::init(cx);
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("notes-root");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("with-image.md");
+        std::fs::write(&path, "# Notes\n\n![logo](./assets/logo.png)\n").unwrap();
+        let (window, view) = cx.update(|cx| {
+            let mut view = None;
+            let window = cx
+                .open_window(WindowOptions::default(), |window, cx| {
+                    let entity =
+                        cx.new(|cx| NotesView::new_for_markdown_file(path.clone(), window, cx));
+                    view = Some(entity.clone());
+                    cx.new(|cx| Root::new(entity, window, cx))
+                })
+                .unwrap();
+            (window, view.unwrap())
+        });
+        let cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+
+        view.read_with(&cx, |view, cx| {
+            let session = view
+                .markdown_sessions
+                .values()
+                .next()
+                .expect("markdown session must exist");
+            let editor = session.editor.read(cx);
+            // 编辑器必须绑定被打开文件的绝对路径，否则相对路径图片
+            // （如 ![logo](./assets/logo.png)）会退化为按进程 CWD 解析而无法渲染。
+            assert_eq!(Some(path.as_path()), editor.file_path());
+        });
     }
 
     #[gpui::test]
@@ -526,7 +722,7 @@ mod external_markdown_tests {
             .size
             .height;
         let source_toggle = cx
-            .debug_bounds("markdown-source-mode")
+            .debug_bounds("markdown-mode-toggle")
             .expect("source toggle must be visible in preview");
         cx.simulate_click(source_toggle.center(), gpui::Modifiers::default());
         cx.run_until_parked();
@@ -549,8 +745,8 @@ mod external_markdown_tests {
                 .height
         );
         let preview_toggle = cx
-            .debug_bounds("markdown-source-mode")
-            .expect("preview toggle must replace the source toggle");
+            .debug_bounds("markdown-mode-toggle")
+            .expect("preview toggle must be visible in source mode");
         cx.simulate_click(preview_toggle.center(), gpui::Modifiers::default());
         cx.run_until_parked();
 
@@ -563,6 +759,59 @@ mod external_markdown_tests {
                 .unwrap()
                 .state
                 .mode)
+        );
+    }
+
+    #[gpui::test]
+    fn internal_editor_mode_change_syncs_toolbar_toggle(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::init(cx);
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("internal-mode-change.md");
+        std::fs::write(&path, "# Title\n\nBody\n").unwrap();
+        let (window, view) = cx.update(|cx| {
+            let mut view = None;
+            let window = cx
+                .open_window(WindowOptions::default(), |window, cx| {
+                    let entity =
+                        cx.new(|cx| NotesView::new_for_markdown_file(path.clone(), window, cx));
+                    view = Some(entity.clone());
+                    cx.new(|cx| Root::new(entity, window, cx))
+                })
+                .unwrap();
+            (window, view.unwrap())
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+
+        let document_id = view.read_with(&cx, |view, _| view.active_document_id.clone().unwrap());
+        view.update_in(&mut cx, |view, _window, cx| {
+            let session = view.markdown_sessions.get_mut(&document_id).unwrap();
+            session.editor.update(cx, |editor, cx| {
+                assert!(editor.set_view_mode(markdown_editor::ViewMode::Source, cx));
+            });
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            crate::MarkdownViewMode::Source,
+            view.read_with(&cx, |view, _| view
+                .markdown_sessions
+                .get(&document_id)
+                .unwrap()
+                .state
+                .mode)
+        );
+        assert_eq!(
+            crate::MarkdownViewMode::Source,
+            view.read_with(&cx, |view, _| view
+                .tree
+                .markdown_view_modes
+                .get(&document_id)
+                .copied()
+                .unwrap())
         );
     }
 
@@ -762,7 +1011,7 @@ mod external_markdown_tests {
         assert_eq!("wysiwyg edit", std::fs::read_to_string(&path).unwrap());
 
         let source_toggle = cx
-            .debug_bounds("markdown-source-mode")
+            .debug_bounds("markdown-mode-toggle")
             .expect("the clean document must be able to switch to source mode");
         cx.simulate_click(source_toggle.center(), gpui::Modifiers::default());
         cx.run_until_parked();
@@ -859,7 +1108,7 @@ mod external_markdown_tests {
         cx.run_until_parked();
         assert_eq!("# Title\n\nBodyX", std::fs::read_to_string(&path).unwrap());
         view.update_in(&mut cx, |view, window, cx| {
-            view.toggle_markdown_mode(document_id.clone(), window, cx);
+            view.set_markdown_mode(&document_id, crate::MarkdownViewMode::Source, window, cx);
         });
         cx.run_until_parked();
         view.read_with(&cx, |view, cx| {
@@ -1140,8 +1389,8 @@ mod external_markdown_tests {
             visual.run_until_parked();
             let id = view.read_with(&visual, |view, _| view.active_document_id.clone().unwrap());
             view.update_in(&mut visual, |view, window, cx| {
-                view.toggle_markdown_mode(id.clone(), window, cx);
-                view.toggle_markdown_mode(id.clone(), window, cx);
+                view.set_markdown_mode(&id, crate::MarkdownViewMode::Source, window, cx);
+                view.set_markdown_mode(&id, crate::MarkdownViewMode::Wysiwyg, window, cx);
             });
             visual.run_until_parked();
             assert_eq!(source.as_bytes(), std::fs::read(&path).unwrap());
@@ -1173,7 +1422,7 @@ mod external_markdown_tests {
         cx.run_until_parked();
         let id = view.read_with(&cx, |view, _| view.active_document_id.clone().unwrap());
         view.update_in(&mut cx, |view, window, cx| {
-            view.toggle_markdown_mode(id.clone(), window, cx);
+            view.set_markdown_mode(&id, crate::MarkdownViewMode::Source, window, cx);
         });
         cx.run_until_parked();
         let editor = view.read_with(&cx, |view, _| {
@@ -1227,7 +1476,7 @@ mod external_markdown_tests {
         let mut visual = VisualTestContext::from_window(window.into(), cx);
         let id = view.read_with(&visual, |view, _| view.active_document_id.clone().unwrap());
         view.update_in(&mut visual, |view, window, cx| {
-            view.toggle_markdown_mode(id.clone(), window, cx);
+            view.set_markdown_mode(&id, crate::MarkdownViewMode::Source, window, cx);
         });
         visual.run_until_parked();
         std::fs::write(&path, "external _change_").unwrap();
@@ -1250,7 +1499,7 @@ mod external_markdown_tests {
             );
         });
         view.update_in(&mut visual, |view, window, cx| {
-            view.toggle_markdown_mode(id.clone(), window, cx);
+            view.set_markdown_mode(&id, crate::MarkdownViewMode::Wysiwyg, window, cx);
         });
         visual.run_until_parked();
         view.read_with(&visual, |view, cx| {

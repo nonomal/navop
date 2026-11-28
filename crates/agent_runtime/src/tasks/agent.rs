@@ -14,7 +14,7 @@
 use crate::error::RuntimeError;
 use crate::ids::{ToolCallId, TurnId};
 use crate::model::{ModelRequest, ModelResponse, ModelStreamEvent};
-use crate::planner::history_to_messages;
+use crate::planner::{ensure_user_message, history_to_messages, normalize_system_messages};
 use crate::resource::ResourceContext;
 use crate::risk::RiskLevel;
 use crate::runtime::{
@@ -23,7 +23,8 @@ use crate::runtime::{
 };
 use crate::tasks::agent_prompt::build_system_prompt;
 use crate::tasks::agent_tool_validation::{
-    available_tool_names, malformed_tool_call_reason, specs_for_task, tool_is_available,
+    available_tool_names, malformed_tool_call_reason, raw_tool_name_for_display,
+    raw_tool_name_is_empty, specs_for_task, tool_is_available,
 };
 use crate::tasks::context_compaction::{
     ContextCompactionPolicy, compact_session_context_if_needed,
@@ -147,9 +148,21 @@ pub(crate) async fn continue_after_tool_decision(
 async fn run_agent_loop(ctx: AgentLoopContext, cancellation: CancellationToken) -> TaskOutcome {
     let dispatch_ctx = dispatch_context(&ctx.session, &ctx.turn_id, &ctx.resources);
     let max_iterations = ctx.services.agent_max_iterations();
+    let mut previous_unknown_tool_names = Vec::<String>::new();
     for iteration in 0..max_iterations {
         if cancellation.is_cancelled() {
             return TaskOutcome::Cancelled;
+        }
+        // steering：运行中到达的用户输入在下一轮采样前注入历史，模型尽早看到。
+        // 含图片的插话不注入（同轮多批图片会叠加 token / 请求体），留给轮次结束后重开。
+        for input in ctx.session.take_pending_inputs() {
+            let images = input.images();
+            if images.is_empty() {
+                ctx.session
+                    .record_steering_message(input.as_text().to_string());
+            } else {
+                ctx.session.queue_input(input);
+            }
         }
         match compact_session_context_if_needed(
             &ctx.session,
@@ -171,6 +184,14 @@ async fn run_agent_loop(ctx: AgentLoopContext, cancellation: CancellationToken) 
 
         let tool_specs =
             specs_for_task(ctx.task_kind, ctx.tool_mode, &ctx.services, &ctx.resources);
+        // 工具声明进 transcript：重放/审计可还原「当时模型看到了哪些工具」。
+        // 相同快照不重复记；模型侧定义仍由 request.tools 携带。
+        ctx.session.record_tools_declared(
+            tool_specs
+                .iter()
+                .map(|spec| spec.name.as_str().to_string())
+                .collect(),
+        );
         let tools = match tool_specs
             .iter()
             .map(|spec| spec.to_llm_tool())
@@ -186,7 +207,6 @@ async fn run_agent_loop(ctx: AgentLoopContext, cancellation: CancellationToken) 
 
         // 构造请求:system + 历史 + (业务工具 + update_plan)。
         let mut messages = vec![Message::system(build_system_prompt(
-            ctx.task_kind,
             &tool_specs,
             &ctx.resources,
             &ctx.session.skills(),
@@ -194,6 +214,8 @@ async fn run_agent_loop(ctx: AgentLoopContext, cancellation: CancellationToken) 
             ctx.session.current_plan().as_ref(),
         ))];
         messages.extend(history_to_messages(&ctx.session.history_snapshot()));
+        // 压缩可能把本轮用户输入并入摘要，兜底保证请求里仍有 user 消息。
+        let messages = ensure_user_message(normalize_system_messages(messages));
 
         let mut request = ModelRequest::new(messages);
         if !tools.is_empty() {
@@ -251,6 +273,17 @@ async fn run_agent_loop(ctx: AgentLoopContext, cancellation: CancellationToken) 
             };
         }
 
+        if let Some(raw_name) = response
+            .tool_calls
+            .iter()
+            .map(|call| call.function.name.as_str())
+            .find(|name| raw_tool_name_is_empty(name))
+        {
+            return TaskOutcome::Failed {
+                reason: empty_tool_name_failure(raw_name, &tool_specs),
+            };
+        }
+
         // 模型在调用工具前可能附带一段说明:落历史并 finalize 当前流式消息。
         if let Some(text) = response.text.as_ref().filter(|t| !t.is_empty()) {
             ctx.session.record_assistant_message_with_reasoning(
@@ -270,14 +303,25 @@ async fn run_agent_loop(ctx: AgentLoopContext, cancellation: CancellationToken) 
         // mode 要求 assistant tool_calls 消息原样带回对应 reasoning_content。
         let mut executable_calls = Vec::new();
         let mut approval_calls = Vec::new();
+        let mut unknown_tool_names = Vec::new();
         for llm_call in &response.tool_calls {
             log_llm_tool_call("agent_dispatch", llm_call);
             let call_id = llm_tool_call_id(llm_call);
-            let tool_name = ToolName::new(llm_call.function.name.clone());
+            let raw_tool_name = llm_call.function.name.as_str();
+            let tool_name = ToolName::new(raw_tool_name);
             if !tool_is_available(&tool_specs, &tool_name) {
+                if previous_unknown_tool_names
+                    .iter()
+                    .any(|previous| previous == raw_tool_name)
+                {
+                    return TaskOutcome::Failed {
+                        reason: repeated_unknown_tool_failure(raw_tool_name, &tool_specs),
+                    };
+                }
+                unknown_tool_names.push(raw_tool_name.to_string());
                 ctx.session.record_observation(
                     &ctx.turn_id,
-                    unavailable_tool_observation(call_id, tool_name, &tool_specs),
+                    unavailable_tool_observation(call_id, raw_tool_name, tool_name, &tool_specs),
                 );
                 continue;
             }
@@ -301,6 +345,7 @@ async fn run_agent_loop(ctx: AgentLoopContext, cancellation: CancellationToken) 
 
             executable_calls.push(call);
         }
+        previous_unknown_tool_names = unknown_tool_names;
 
         if !approval_calls.is_empty() {
             let first = approval_calls.remove(0);
@@ -539,15 +584,26 @@ async fn sample(
             }
             // 工具调用以 Completed 聚合结果为准,避免重复计数。
             ModelStreamEvent::ToolCall(_) => {}
-            ModelStreamEvent::Completed(resp) => completed = Some(resp),
+            // 计量随到随记(流式 provider 在最终 chunk 报告,通常先于
+            // Completed),UI 不必等轮次结束就能看到占用更新。
+            ModelStreamEvent::Usage(usage) => session.record_token_usage(usage),
+            ModelStreamEvent::Completed(resp) => {
+                if let Some(usage) = resp.usage {
+                    session.record_token_usage(usage);
+                }
+                completed = Some(resp);
+            }
         }
     }
 
-    let tool_calls = completed.map(|r| r.tool_calls).unwrap_or_default();
+    let (tool_calls, usage) = completed
+        .map(|r| (r.tool_calls, r.usage))
+        .unwrap_or_default();
     Ok(Some(AgentSample {
         response: ModelResponse {
             text: (!text.is_empty()).then_some(text),
             tool_calls,
+            usage,
         },
         reasoning,
     }))
@@ -796,6 +852,7 @@ fn handle_update_plan(
 
 fn unavailable_tool_observation(
     call_id: ToolCallId,
+    raw_tool_name: &str,
     tool_name: ToolName,
     tool_specs: &[crate::tools::ToolSpec],
 ) -> ToolObservation {
@@ -804,11 +861,32 @@ fn unavailable_tool_observation(
         tool_name.clone(),
         t!(
             "AgentRuntime.unavailable_tool",
-            tool = tool_name.as_str(),
+            tool = raw_tool_name_for_display(raw_tool_name),
             available = available_tool_names(tool_specs)
         )
         .to_string(),
     )
+}
+
+fn empty_tool_name_failure(raw_tool_name: &str, tool_specs: &[crate::tools::ToolSpec]) -> String {
+    t!(
+        "AgentRuntime.empty_tool_name",
+        tool = raw_tool_name_for_display(raw_tool_name),
+        available = available_tool_names(tool_specs)
+    )
+    .to_string()
+}
+
+fn repeated_unknown_tool_failure(
+    raw_tool_name: &str,
+    tool_specs: &[crate::tools::ToolSpec],
+) -> String {
+    t!(
+        "AgentRuntime.repeated_unknown_tool",
+        tool = raw_tool_name_for_display(raw_tool_name),
+        available = available_tool_names(tool_specs)
+    )
+    .to_string()
 }
 
 /// 从 `llm-connector` 的工具调用取 call id(空则新生成)。

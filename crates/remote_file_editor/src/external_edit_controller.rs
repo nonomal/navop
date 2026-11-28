@@ -11,15 +11,11 @@ use gpui_component::{WindowExt as _, notification::Notification};
 use notify::RecommendedWatcher;
 use one_core::gpui_tokio::Tokio;
 use rust_i18n::t;
-use sftp::{RusshSftpClient, SftpClient};
+use sftp::{RemoteFileClient, SharedRemoteFileClient};
 use smol::Timer;
-use tokio::sync::Mutex;
 
 use crate::external_session::snapshot_from_metadata;
-use crate::{
-    MAX_EDITABLE_FILE_SIZE, RemoteFileSnapshot, RemoteMutationCallback, UploadDecision,
-    decide_upload,
-};
+use crate::{RemoteFileSnapshot, RemoteMutationCallback, UploadDecision, decide_upload};
 
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(750);
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -48,7 +44,7 @@ struct SnapshotCompletion {
 }
 
 pub(crate) struct ExternalEditController {
-    client: Arc<Mutex<RusshSftpClient>>,
+    client: SharedRemoteFileClient,
     remote_path: String,
     local_path: PathBuf,
     snapshot: RemoteFileSnapshot,
@@ -62,7 +58,7 @@ pub(crate) struct ExternalEditController {
 }
 
 pub(crate) struct ExternalEditControllerConfig {
-    pub(crate) client: Arc<Mutex<RusshSftpClient>>,
+    pub(crate) client: SharedRemoteFileClient,
     pub(crate) remote_path: String,
     pub(crate) local_path: PathBuf,
     pub(crate) snapshot: RemoteFileSnapshot,
@@ -235,6 +231,9 @@ impl ExternalEditController {
     }
 
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let max_bytes = one_core::settings::AppSettings::current(cx)
+            .remote_file_editor
+            .max_file_size_bytes();
         let client = self.client.clone();
         let remote_path = self.remote_path.clone();
         let local_path = self.local_path.clone();
@@ -244,9 +243,7 @@ impl ExternalEditController {
                 .stat(&remote_path)
                 .await?
                 .ok_or_else(|| anyhow!("Remote file no longer exists"))?;
-            let bytes = client
-                .read_file(&remote_path, MAX_EDITABLE_FILE_SIZE)
-                .await?;
+            let bytes = client.read_file(&remote_path, max_bytes).await?;
             let local_hash = local_content_hash(&bytes);
             tokio::fs::write(local_path, bytes).await?;
             Ok((snapshot_from_metadata(&metadata), local_hash))
@@ -306,10 +303,7 @@ pub(crate) struct ExternalEditSessionKey {
 }
 
 impl ExternalEditSessionKey {
-    pub(crate) fn new(
-        client: &Arc<Mutex<RusshSftpClient>>,
-        remote_path: impl Into<String>,
-    ) -> Self {
+    pub(crate) fn new(client: &SharedRemoteFileClient, remote_path: impl Into<String>) -> Self {
         Self {
             client_id: Arc::as_ptr(client) as usize,
             remote_path: remote_path.into(),

@@ -69,6 +69,25 @@ fn markdown_documents_use_stable_index_ids() -> Result<()> {
 }
 
 #[test]
+fn reads_and_writes_documents_through_validated_storage_api() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let storage = NotesStorage::open(temp.path().join("notes"))?;
+    storage.create_notebook("Notes", "")?;
+    let document = storage.create_document(Path::new(""), "Runbook")?;
+
+    storage.write_document(&document.relative_path, "# Deploy\n")?;
+    let (descriptor, source) = storage.read_document(&document.relative_path)?;
+
+    assert_eq!(document.relative_path, descriptor.relative_path);
+    assert_eq!("# Deploy\n", source);
+    assert!(
+        storage.read_document(Path::new("../outside.md")).is_err(),
+        "MCP note reads must keep the existing notes-root boundary"
+    );
+    Ok(())
+}
+
+#[test]
 fn scan_discovers_external_markdown_once() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("notes");
@@ -161,5 +180,84 @@ fn scan_ignores_symbolic_links() -> Result<()> {
             .iter()
             .all(|node| node.display_name != "link")
     );
+    Ok(())
+}
+
+#[test]
+fn user_selected_location_stores_content_directly_without_files_dir() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("my-notes");
+    let storage = NotesStorage::open_with_layout(root.clone(), false)?;
+    storage.create_notebook("My Notes", "Local")?;
+    let document = storage.create_document(Path::new(""), "README")?;
+    assert_eq!(Path::new("README.md"), document.relative_path);
+    assert_eq!(
+        document.document_id,
+        storage.descriptor(Path::new("README.md"))?.document_id
+    );
+    assert!(root.join("notebook.json").exists());
+    assert!(root.join("README.md").exists());
+    assert!(!root.join("files").exists());
+    assert!(
+        storage
+            .scan_tree()?
+            .iter()
+            .any(|node| node.display_name == "README")
+    );
+    Ok(())
+}
+
+#[test]
+fn default_location_keeps_files_subdir_layout() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("notes");
+    let storage = NotesStorage::open(root.clone())?;
+    storage.create_notebook("Notes", "")?;
+    storage.create_document(Path::new(""), "README")?;
+    assert!(root.join("files").exists());
+    assert!(root.join("files").join("README.md").exists());
+    assert!(!root.join("files").join("notebook.json").exists());
+    Ok(())
+}
+
+#[test]
+fn legacy_location_config_without_flag_keeps_files_layout() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let config = temp.path().join("config/notes-location.json");
+    let default = temp.path().join("default-notes");
+    let custom = temp.path().join("custom-notes");
+    std::fs::create_dir_all(config.parent().unwrap())?;
+    std::fs::create_dir_all(&custom)?;
+    // Windows paths use backslashes, which must be escaped inside JSON strings;
+    // otherwise `configured_location_from` fails to parse the legacy config.
+    let escaped_root = custom.display().to_string().replace('\\', "\\\\");
+    std::fs::write(&config, format!(r#"{{"root":"{escaped_root}"}}"#))?;
+
+    let (root, use_files_subdir) = NotesStorage::configured_location_from(&config, &default)?;
+    assert_eq!(custom, root);
+    assert!(use_files_subdir);
+    Ok(())
+}
+
+#[test]
+fn saving_location_keeps_files_layout_only_for_legacy_data() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let config = temp.path().join("config/notes-location.json");
+    let default = temp.path().join("default-notes");
+
+    // 目录里已有旧版 files/notebook.json 数据：沿用 files/ 布局
+    let legacy = temp.path().join("legacy-notes");
+    std::fs::create_dir_all(legacy.join("files"))?;
+    std::fs::write(legacy.join("files").join("notebook.json"), "{}")?;
+    NotesStorage::save_configured_root_to(&config, &legacy)?;
+    let (_, use_files_subdir) = NotesStorage::configured_location_from(&config, &default)?;
+    assert!(use_files_subdir);
+
+    // 全新的用户选择目录：直接作为笔记根
+    let fresh = temp.path().join("fresh-notes");
+    std::fs::create_dir_all(&fresh)?;
+    NotesStorage::save_configured_root_to(&config, &fresh)?;
+    let (_, use_files_subdir) = NotesStorage::configured_location_from(&config, &default)?;
+    assert!(!use_files_subdir);
     Ok(())
 }

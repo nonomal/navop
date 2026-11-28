@@ -324,6 +324,7 @@ mod tests {
     fn test_conflict_copy_naming() {
         let resolver = ConflictResolver::default();
         let conn = StoredConnection {
+            ai_access_level: Default::default(),
             id: Some(1),
             credential_revision: Some(1),
             name: "Test Connection".to_string(),
@@ -341,6 +342,7 @@ mod tests {
             updated_at: Some(200),
             team_id: None,
             owner_id: None,
+            preferred_open_mode: None,
         };
 
         let copy = resolver.create_conflict_copy(&conn, "本地");

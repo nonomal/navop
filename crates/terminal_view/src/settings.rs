@@ -43,6 +43,9 @@ pub struct TerminalSettings {
     pub scrollback_lines: usize,
     pub auto_copy: bool,
     pub enable_autocomplete: bool,
+    pub show_suggestion_popup: bool,
+    /// 命令提示 / cd 补全 / 历史搜索下拉弹层的背景不透明度（0.5–1.0）
+    pub suggestion_popup_opacity: f32,
     pub middle_click_paste: bool,
     pub right_click_paste: bool,
     pub paste_image_upload: bool,
@@ -50,6 +53,20 @@ pub struct TerminalSettings {
     pub cursor_blink: bool,
     pub confirm_multiline_paste: bool,
     pub confirm_high_risk_command: bool,
+    pub auto_session_logging: bool,
+    #[serde(default = "default_selection_highlight")]
+    pub selection_highlight: bool,
+    /// 左边距展示每行到达时间
+    #[serde(default)]
+    pub show_line_timestamps: bool,
+    /// 左边距展示行号
+    #[serde(default)]
+    pub show_line_numbers: bool,
+    /// 是否启用 tmux 控制通道集成。
+    pub tmux_integration: bool,
+    /// 自定义 tmux socket 路径；空值表示默认 socket。
+    #[serde(default)]
+    pub tmux_socket: String,
     /// 在 alt-screen TUI(vim/less/man 等)中把鼠标滚轮事件转为方向键发送给 PTY,
     /// 让 vim 等程序不开启鼠标报告也能滚动,同时保留终端原生选区/复制能力。
     #[serde(default = "default_vim_scroll_to_arrow_keys")]
@@ -62,6 +79,10 @@ pub struct TerminalSettings {
 
 fn default_vim_scroll_to_arrow_keys() -> bool {
     true
+}
+
+fn default_selection_highlight() -> bool {
+    AppSettings::default().terminal_selection_highlight
 }
 
 fn default_terminal_font_family() -> String {
@@ -91,6 +112,10 @@ impl TerminalSettings {
             scrollback_lines: app_settings.terminal_scrollback_lines,
             auto_copy: app_settings.terminal_auto_copy,
             enable_autocomplete: app_settings.terminal_enable_autocomplete,
+            show_suggestion_popup: app_settings.terminal_show_suggestion_popup,
+            suggestion_popup_opacity: AppSettings::normalize_terminal_suggestion_popup_opacity(
+                app_settings.terminal_suggestion_popup_opacity,
+            ),
             middle_click_paste: app_settings.terminal_middle_click_paste,
             right_click_paste: app_settings.terminal_right_click_paste,
             paste_image_upload: app_settings.terminal_paste_image_upload,
@@ -98,6 +123,12 @@ impl TerminalSettings {
             cursor_blink: app_settings.terminal_cursor_blink,
             confirm_multiline_paste: app_settings.terminal_confirm_multiline_paste,
             confirm_high_risk_command: app_settings.terminal_confirm_high_risk_command,
+            auto_session_logging: app_settings.terminal_auto_session_logging,
+            selection_highlight: app_settings.terminal_selection_highlight,
+            show_line_timestamps: app_settings.terminal_show_timestamps,
+            show_line_numbers: app_settings.terminal_show_line_numbers,
+            tmux_integration: app_settings.terminal_tmux_integration,
+            tmux_socket: app_settings.terminal_tmux_socket.clone(),
             vim_scroll_to_arrow_keys: local_settings.vim_scroll_to_arrow_keys,
             builtin_highlights_initialized: local_settings.builtin_highlights_initialized,
             custom_highlights: local_settings.custom_highlights.clone(),
@@ -231,6 +262,21 @@ pub fn update_settings<T>(
     Some(next)
 }
 
+/// 从 `App` 侧（例如设置页）修改「vim/TUI 滚轮映射为方向键」。
+///
+/// 这个开关存在本地 settings 文件里而不是 `AppSettings`，所以设置页需要一个
+/// 直接接受 `&mut App` 的入口；终端侧边栏只改当前会话，不动这里。
+pub fn update_vim_scroll_to_arrow_keys(cx: &mut App, enabled: bool) {
+    let Some(global) = cx.try_global::<GlobalTerminalLocalSettings>().cloned() else {
+        return;
+    };
+    global.0.update(cx, |store, cx| {
+        let mut next = store.snapshot();
+        next.vim_scroll_to_arrow_keys = enabled;
+        store.replace(next, cx);
+    });
+}
+
 fn terminal_settings_path() -> anyhow::Result<PathBuf> {
     let config_dir = get_config_dir()?;
     if !config_dir.exists() {
@@ -295,6 +341,8 @@ fn update_app_settings<T>(
         settings.terminal_scrollback_lines = next.scrollback_lines;
         settings.terminal_auto_copy = next.auto_copy;
         settings.terminal_enable_autocomplete = next.enable_autocomplete;
+        settings.terminal_show_suggestion_popup = next.show_suggestion_popup;
+        settings.terminal_suggestion_popup_opacity = next.suggestion_popup_opacity;
         settings.terminal_middle_click_paste = next.middle_click_paste;
         settings.terminal_right_click_paste = next.right_click_paste;
         settings.terminal_paste_image_upload = next.paste_image_upload;
@@ -302,6 +350,12 @@ fn update_app_settings<T>(
         settings.terminal_cursor_blink = next.cursor_blink;
         settings.terminal_confirm_multiline_paste = next.confirm_multiline_paste;
         settings.terminal_confirm_high_risk_command = next.confirm_high_risk_command;
+        settings.terminal_auto_session_logging = next.auto_session_logging;
+        settings.terminal_selection_highlight = next.selection_highlight;
+        settings.terminal_show_timestamps = next.show_line_timestamps;
+        settings.terminal_show_line_numbers = next.show_line_numbers;
+        settings.terminal_tmux_integration = next.tmux_integration;
+        settings.terminal_tmux_socket = next.tmux_socket.clone();
     });
 }
 
@@ -312,6 +366,8 @@ fn terminal_app_fields_equal(left: &TerminalSettings, right: &TerminalSettings) 
         && left.scrollback_lines == right.scrollback_lines
         && left.auto_copy == right.auto_copy
         && left.enable_autocomplete == right.enable_autocomplete
+        && left.show_suggestion_popup == right.show_suggestion_popup
+        && left.suggestion_popup_opacity == right.suggestion_popup_opacity
         && left.middle_click_paste == right.middle_click_paste
         && left.right_click_paste == right.right_click_paste
         && left.paste_image_upload == right.paste_image_upload
@@ -319,6 +375,12 @@ fn terminal_app_fields_equal(left: &TerminalSettings, right: &TerminalSettings) 
         && left.cursor_blink == right.cursor_blink
         && left.confirm_multiline_paste == right.confirm_multiline_paste
         && left.confirm_high_risk_command == right.confirm_high_risk_command
+        && left.auto_session_logging == right.auto_session_logging
+        && left.selection_highlight == right.selection_highlight
+        && left.show_line_timestamps == right.show_line_timestamps
+        && left.show_line_numbers == right.show_line_numbers
+        && left.tmux_integration == right.tmux_integration
+        && left.tmux_socket == right.tmux_socket
 }
 
 #[cfg(test)]
@@ -450,6 +512,54 @@ mod tests {
     }
 
     #[test]
+    fn terminal_settings_reads_tmux_integration_from_app_settings() {
+        let app_settings = AppSettings {
+            terminal_tmux_integration: false,
+            terminal_tmux_socket: "/tmp/navop.sock".to_string(),
+            ..AppSettings::default()
+        };
+
+        let settings =
+            TerminalSettings::from_parts(&app_settings, &TerminalLocalSettings::default());
+
+        assert!(!settings.tmux_integration);
+        assert_eq!(settings.tmux_socket, "/tmp/navop.sock");
+    }
+
+    #[test]
+    fn tmux_socket_participates_in_app_settings_equality() {
+        let left = TerminalSettings::default();
+        let mut right = left.clone();
+        right.tmux_socket = "/tmp/other.sock".to_string();
+
+        assert!(!terminal_app_fields_equal(&left, &right));
+    }
+
+    #[test]
+    fn terminal_settings_reads_suggestion_popup_opacity_from_app_settings() {
+        // issue #73：手改过 settings.json 的越界值必须在进入视图前就被夹回来，
+        // 否则弹层会全透明（读不了）或完全遮挡终端（回到 issue #5）。
+        let app_settings = AppSettings {
+            terminal_suggestion_popup_opacity: 5.0,
+            ..AppSettings::default()
+        };
+
+        let settings =
+            TerminalSettings::from_parts(&app_settings, &TerminalLocalSettings::default());
+
+        assert!((settings.suggestion_popup_opacity - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn terminal_suggestion_popup_opacity_is_an_app_settings_field() {
+        let left = TerminalSettings::default();
+        let mut right = left.clone();
+        right.suggestion_popup_opacity = 0.8;
+
+        assert!(!terminal_app_fields_equal(&left, &right));
+    }
+
+    #[test]
     fn terminal_settings_reads_paste_image_upload_from_app_settings() {
         let app_settings = AppSettings {
             terminal_paste_image_upload: false,
@@ -473,6 +583,28 @@ mod tests {
             TerminalSettings::from_parts(&app_settings, &TerminalLocalSettings::default());
 
         assert_eq!(250_000, settings.scrollback_lines);
+    }
+
+    #[test]
+    fn terminal_settings_reads_automatic_session_logging_from_app_settings() {
+        let app_settings = AppSettings {
+            terminal_auto_session_logging: true,
+            ..AppSettings::default()
+        };
+
+        let settings =
+            TerminalSettings::from_parts(&app_settings, &TerminalLocalSettings::default());
+
+        assert!(settings.auto_session_logging);
+    }
+
+    #[test]
+    fn automatic_session_logging_is_an_app_settings_field() {
+        let left = TerminalSettings::default();
+        let mut right = left.clone();
+        right.auto_session_logging = !left.auto_session_logging;
+
+        assert!(!terminal_app_fields_equal(&left, &right));
     }
 
     #[test]

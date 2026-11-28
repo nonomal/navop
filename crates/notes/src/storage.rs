@@ -19,12 +19,29 @@ const FILES_DIR: &str = "files";
 #[derive(Debug, Clone)]
 pub struct NotesStorage {
     root: PathBuf,
+    /// 内容树是否放在 root 下的 `files/` 子目录。
+    ///
+    /// 默认存储位置保持 `files/` 布局；用户显式选择的自定义目录直接作为
+    /// 笔记根，不再额外创建 `files/` 子目录（见 `storage_location`）。
+    use_files_subdir: bool,
 }
 
 impl NotesStorage {
     pub fn open(root: PathBuf) -> Result<Self> {
+        Self::open_with_layout(root, true)
+    }
+
+    pub fn configured_storage() -> Result<Self> {
+        let (root, use_files_subdir) = Self::configured_location()?;
+        Self::open_with_layout(root, use_files_subdir)
+    }
+
+    pub fn open_with_layout(root: PathBuf, use_files_subdir: bool) -> Result<Self> {
         fs::create_dir_all(&root).with_context(|| format!("create {}", root.display()))?;
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            use_files_subdir,
+        })
     }
 
     pub fn create_notebook(&self, name: &str, description: &str) -> Result<NotebookMetadata> {
@@ -111,6 +128,19 @@ impl NotesStorage {
         })
     }
 
+    pub fn read_document(&self, relative_path: &Path) -> Result<(DocumentDescriptor, String)> {
+        let descriptor = self.descriptor(relative_path)?;
+        let source = fs::read_to_string(&descriptor.absolute_path)
+            .with_context(|| format!("read {}", descriptor.absolute_path.display()))?;
+        Ok((descriptor, source))
+    }
+
+    pub fn write_document(&self, relative_path: &Path, source: &str) -> Result<DocumentDescriptor> {
+        let descriptor = self.descriptor(relative_path)?;
+        write_text_atomic(&descriptor.absolute_path, source)?;
+        Ok(descriptor)
+    }
+
     pub(crate) fn absolute_path(&self, relative_path: &Path) -> Result<PathBuf> {
         if relative_path.as_os_str().is_empty() {
             self.resolve_directory(relative_path)
@@ -174,7 +204,11 @@ impl NotesStorage {
     }
 
     fn files_root(&self) -> PathBuf {
-        self.root.join(FILES_DIR)
+        if self.use_files_subdir {
+            self.root.join(FILES_DIR)
+        } else {
+            self.root.clone()
+        }
     }
 
     fn index_path(&self) -> PathBuf {

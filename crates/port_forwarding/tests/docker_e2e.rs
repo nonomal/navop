@@ -197,11 +197,16 @@ fn docker_exec<const N: usize>(args: [&str; N]) -> Result<Output> {
 fn ssh_connection(port: u16, username: String, password: String) -> StoredConnection {
     let mut connection = StoredConnection::new_ssh(
         "docker ssh".to_string(),
-        SshParams {
+        SshParams { otp: None,
+            remote_file: None,
+            sftp_default_directory: None,
+            disabled_jump_server: None,
+            sftp_account: None,
             host: "127.0.0.1".to_string(),
             port,
             username,
             auth_method: SshAuthMethod::Password { password },
+            credential_reference: None,
             prompt_username: None,
             prompt_password: None,
             keyboard_interactive: None,
@@ -215,10 +220,15 @@ fn ssh_connection(port: u16, username: String, password: String) -> StoredConnec
             disable_shell_integration: None,
             x11_forwarding: None,
             allow_legacy_algorithms: None,
+            forward_agent: None,
+            agent_forward_key: None,
             jump_server: None,
             proxy: None,
             os_id: None,
             icon: None,
+            icon_file_path: None,
+            account_expect: Default::default(),
+            proxy_command: None,
         },
         None,
     );

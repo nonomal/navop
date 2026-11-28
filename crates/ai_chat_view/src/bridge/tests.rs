@@ -1,7 +1,9 @@
 use super::*;
 use agent_runtime::model::{Message, ModelStreamEvent, Tool, ToolChoice, collect_model_stream};
 use agent_runtime::tools::builtin::LoadSkillTool;
-use llm_connector::types::{ChatResponse, Choice, Delta, FunctionCall, StreamingChoice};
+use llm_connector::types::{
+    ChatResponse, Choice, Delta, FunctionCall, ReasoningEffort, StreamingChoice,
+};
 use one_core::llm::StreamingResponse;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -143,6 +145,153 @@ fn empty_tools_map_to_none() {
     let request = ModelRequest::new(vec![Message::user("hi")]);
     let chat_request = client.to_chat_request(request);
     assert!(chat_request.tools.is_none(), "无工具时应映射为 None");
+}
+
+#[test]
+fn gpt6_tool_requests_turn_reasoning_off() {
+    // #487：gpt-6 系列在 /v1/chat/completions 上不接受「推理 + 函数工具」，
+    // 必须在带工具的请求里显式传 reasoning_effort: "none"，否则上游直接 400。
+    let client = LlmModelClient::new(sample_provider_named("openai"), "gpt-6.1-sol");
+    let request = ModelRequest::new(vec![Message::user("hi")]).with_tools(vec![Tool::function(
+        "echo",
+        None,
+        serde_json::json!({}),
+    )]);
+
+    let chat_request = client.to_chat_request(request);
+
+    assert_eq!(
+        Some(ReasoningEffort::None),
+        chat_request.reasoning_effort,
+        "带工具的 gpt-6 请求必须关掉推理"
+    );
+    let body = serde_json::to_value(&chat_request).expect("请求体应可序列化");
+    assert_eq!(
+        Some("none"),
+        body.get("reasoning_effort").and_then(|v| v.as_str()),
+        "序列化后必须是上游认识的字面量 none"
+    );
+    assert!(
+        body.get("tools").is_some_and(|v| !v.is_null()),
+        "工具仍要照常下发，只是关掉推理"
+    );
+}
+
+#[test]
+fn gpt6_plain_chat_keeps_upstream_default_reasoning() {
+    let client = LlmModelClient::new(sample_provider_named("openai"), "gpt-6.1-sol");
+    let request = ModelRequest::new(vec![Message::user("hi")]);
+
+    let chat_request = client.to_chat_request(request);
+
+    assert!(
+        chat_request.reasoning_effort.is_none(),
+        "普通对话保持上游默认推理，不主动注入 none"
+    );
+}
+
+#[test]
+fn non_gpt6_tool_requests_keep_upstream_default_reasoning() {
+    for model in ["gpt-5.5", "deepseek-v4-flash"] {
+        let client = LlmModelClient::new(sample_provider_named("openai"), model);
+        let request = ModelRequest::new(vec![Message::user("hi")])
+            .with_tools(vec![Tool::function("echo", None, serde_json::json!({}))]);
+
+        let chat_request = client.to_chat_request(request);
+
+        assert!(
+            chat_request.reasoning_effort.is_none(),
+            "{model} 不应被注入 reasoning_effort"
+        );
+    }
+}
+
+/// 只声明「是否支持 reasoning_effort」的 provider，用来验证参数下发策略。
+fn effort_provider(supports_reasoning_effort: bool) -> Arc<dyn LlmProvider> {
+    struct EffortProvider {
+        supports_reasoning_effort: bool,
+    }
+    #[async_trait]
+    impl LlmProvider for EffortProvider {
+        async fn chat(&self, _request: &ChatRequest) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+        async fn chat_stream(
+            &self,
+            _request: &ChatRequest,
+        ) -> anyhow::Result<one_core::llm::ChatStream> {
+            Ok(Box::pin(stream::empty()))
+        }
+        async fn models(&self) -> anyhow::Result<Vec<String>> {
+            Ok(vec![])
+        }
+        fn provider_name(&self) -> &str {
+            "effort"
+        }
+        fn supports_reasoning_effort(&self) -> bool {
+            self.supports_reasoning_effort
+        }
+    }
+    Arc::new(EffortProvider {
+        supports_reasoning_effort,
+    })
+}
+
+#[test]
+fn user_reasoning_effort_is_forwarded_for_supporting_providers() {
+    let client = LlmModelClient::new(effort_provider(true), "gpt-5.5")
+        .with_reasoning_effort(ReasoningEffort::High);
+    let request = ModelRequest::new(vec![Message::user("hi")]);
+
+    let chat_request = client.to_chat_request(request);
+
+    assert_eq!(
+        Some(ReasoningEffort::High),
+        chat_request.reasoning_effort,
+        "支持 reasoning_effort 的协议应带上用户选的档位"
+    );
+}
+
+#[test]
+fn user_reasoning_effort_is_dropped_for_unsupporting_protocols() {
+    // 智谱 / Anthropic 之类走 enable_thinking / thinking_budget；硬塞
+    // reasoning_effort 会被 llm-connector 的能力校验直接拒绝。
+    let client = LlmModelClient::new(effort_provider(false), "claude-sonnet")
+        .with_reasoning_effort(ReasoningEffort::High);
+    let request = ModelRequest::new(vec![Message::user("hi")]);
+
+    let chat_request = client.to_chat_request(request);
+
+    assert!(
+        chat_request.reasoning_effort.is_none(),
+        "协议不支持时不下发，交给上游默认"
+    );
+}
+
+#[test]
+fn auto_effort_sends_no_parameter_even_when_supported() {
+    let client = LlmModelClient::new(effort_provider(true), "gpt-5.5");
+    let request = ModelRequest::new(vec![Message::user("hi")]);
+
+    let chat_request = client.to_chat_request(request);
+
+    assert!(
+        chat_request.reasoning_effort.is_none(),
+        "「自动」等于不传该参数"
+    );
+}
+
+#[test]
+fn gpt6_tool_override_beats_user_reasoning_effort() {
+    // #487 的规避优先于用户设置：带工具的 gpt-6 只能 none。
+    let client = LlmModelClient::new(effort_provider(true), "gpt-6.1-sol")
+        .with_reasoning_effort(ReasoningEffort::High);
+    let request = ModelRequest::new(vec![Message::user("hi")])
+        .with_tools(vec![Tool::function("echo", None, serde_json::json!({}))]);
+
+    let chat_request = client.to_chat_request(request);
+
+    assert_eq!(Some(ReasoningEffort::None), chat_request.reasoning_effort);
 }
 
 #[test]
@@ -304,10 +453,16 @@ fn duplicate_default_tool_names_fail_runtime_build_without_panicking() {
 fn duplicate_default_tool_names_propagate_through_provider_builder() {
     let registry = ToolRegistry::new().with_tool(Arc::new(LoadSkillTool));
 
-    let error =
-        build_runtime_from_llm_provider(sample_provider(), "test-model", registry, None, None)
-            .err()
-            .expect("provider runtime builder should propagate duplicate tool errors");
+    let error = build_runtime_from_llm_provider(
+        sample_provider(),
+        "test-model",
+        registry,
+        None,
+        None,
+        None,
+    )
+    .err()
+    .expect("provider runtime builder should propagate duplicate tool errors");
 
     assert!(
         error.to_string().contains("load_skill"),
@@ -406,6 +561,78 @@ fn partial_argument_deltas_preserve_initial_tool_identity() {
     assert_eq!(acc[0].call_type, "function");
     assert_eq!(acc[0].function.name, "connections_test");
     assert_eq!(acc[0].function.arguments, "{\"connection\": \"5\"}");
+}
+
+#[test]
+fn responses_stream_argument_deltas_keep_tool_identity() {
+    // 走真实的 `/responses` 流式映射（issue #609）：参数分片带 `type: "function"`，
+    // 之前会被当成新快照整条覆盖，聚合结果变成空 name + 只剩最后一个参数碎片。
+    use llm_connector::responses_chat::ResponsesChatStreamMapper;
+    use llm_connector::types::ResponsesStreamEvent;
+
+    fn responses_event(event_type: &str, data: serde_json::Value) -> ResponsesStreamEvent {
+        ResponsesStreamEvent {
+            event_type: event_type.to_string(),
+            data: data
+                .as_object()
+                .expect("测试事件 data 必须是对象")
+                .clone()
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    let events = [
+        (
+            "response.created",
+            serde_json::json!({"response": {"id": "resp_1", "object": "response"}}),
+        ),
+        (
+            "response.output_item.added",
+            serde_json::json!({
+                "item": {
+                    "type": "function_call",
+                    "id": "fc_1",
+                    "call_id": "call_1",
+                    "name": "ssh_exec",
+                    "arguments": ""
+                }
+            }),
+        ),
+        (
+            "response.function_call_arguments.delta",
+            serde_json::json!({"item_id": "fc_1", "delta": "{\"command\":"}),
+        ),
+        (
+            "response.function_call_arguments.delta",
+            serde_json::json!({"item_id": "fc_1", "delta": "\"ls\""}),
+        ),
+        (
+            "response.function_call_arguments.delta",
+            serde_json::json!({"item_id": "fc_1", "delta": "}"}),
+        ),
+    ];
+
+    let mut mapper = ResponsesChatStreamMapper::new();
+    let mut acc = Vec::new();
+    for (event_type, data) in events {
+        let chunk = mapper
+            .map_event(&responses_event(event_type, data))
+            .expect("Responses 事件应可映射")
+            .expect("每个事件都应产出分片");
+        merge_stream_tool_calls(&mut acc, &chunk);
+    }
+
+    assert_eq!(acc.len(), 1, "同一 item 的调用应聚合为一条");
+    assert_eq!(acc[0].id, "call_1", "参数分片不能清掉已捕获的 call id");
+    assert_eq!(acc[0].call_type, "function");
+    assert_eq!(
+        acc[0].function.name, "ssh_exec",
+        "参数分片夹带 type 时不能把工具名清空"
+    );
+    assert_eq!(acc[0].function.arguments, "{\"command\":\"ls\"}");
+    serde_json::from_str::<serde_json::Value>(&acc[0].function.arguments)
+        .expect("聚合后的参数必须是完整 JSON");
 }
 
 #[test]

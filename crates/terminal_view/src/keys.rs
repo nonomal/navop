@@ -6,6 +6,7 @@ use std::borrow::Cow;
 
 use alacritty_terminal::term::TermMode;
 use gpui::Keystroke;
+use one_core::storage::TelnetBackspaceCode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeyMods {
@@ -137,7 +138,6 @@ fn plain_special_key(key: &str, mods: KeyMods, mode: &TermMode) -> Option<&'stat
             "tab" => Some("\x09"),
             "escape" => Some("\x1b"),
             "enter" => Some("\x0d"),
-            "backspace" | "back" => Some("\x7f"),
             "home" if app_cursor => Some("\x1bOH"),
             "home" => Some("\x1b[H"),
             "end" if app_cursor => Some("\x1bOF"),
@@ -159,7 +159,6 @@ fn plain_special_key(key: &str, mods: KeyMods, mode: &TermMode) -> Option<&'stat
         KeyMods::Shift => match key {
             "tab" => Some("\x1b[Z"),
             "enter" => Some("\x0a"),
-            "backspace" | "back" => Some("\x7f"),
             "home" if alt_screen => Some("\x1b[1;2H"),
             "end" if alt_screen => Some("\x1b[1;2F"),
             "pageup" if alt_screen => Some("\x1b[5;2~"),
@@ -168,11 +167,9 @@ fn plain_special_key(key: &str, mods: KeyMods, mode: &TermMode) -> Option<&'stat
         },
         KeyMods::Alt => match key {
             "enter" => Some("\x1b\x0d"),
-            "backspace" | "back" => Some("\x1b\x7f"),
             _ => None,
         },
         KeyMods::Ctrl => match key {
-            "backspace" | "back" => Some("\x08"),
             "space" => Some("\x00"),
             _ => None,
         },
@@ -254,6 +251,29 @@ fn alt_meta_sequence(ks: &Keystroke, mods: KeyMods) -> Option<String> {
     Some(format!("\x1b{key}"))
 }
 
+fn backspace_sequence(
+    key: &str,
+    mods: KeyMods,
+    backspace_code: TelnetBackspaceCode,
+) -> Option<&'static str> {
+    if !matches!(key, "backspace" | "back") {
+        return None;
+    }
+
+    match mods {
+        KeyMods::None | KeyMods::Shift => Some(match backspace_code {
+            TelnetBackspaceCode::Backspace => "\x08",
+            TelnetBackspaceCode::Delete => "\x7f",
+        }),
+        KeyMods::Alt => Some(match backspace_code {
+            TelnetBackspaceCode::Backspace => "\x1b\x08",
+            TelnetBackspaceCode::Delete => "\x1b\x7f",
+        }),
+        KeyMods::Ctrl => Some("\x08"),
+        _ => None,
+    }
+}
+
 /// 将按键转换为终端转义序列。
 ///
 /// 对于普通可打印字符返回 `None`，调用方应使用原始字符写入 PTY。
@@ -262,8 +282,27 @@ pub fn to_esc_str(
     term_mode: &TermMode,
     use_alt_as_meta: bool,
 ) -> Option<Cow<'static, str>> {
+    to_esc_str_with_backspace(
+        keystroke,
+        term_mode,
+        use_alt_as_meta,
+        TelnetBackspaceCode::default(),
+    )
+}
+
+/// 将按键转换为终端转义序列，并为退格键应用指定的控制字符。
+pub fn to_esc_str_with_backspace(
+    keystroke: &Keystroke,
+    term_mode: &TermMode,
+    use_alt_as_meta: bool,
+    backspace_code: TelnetBackspaceCode,
+) -> Option<Cow<'static, str>> {
     let key = keystroke.key.as_str();
     let mods = KeyMods::from_keystroke(keystroke);
+
+    if let Some(seq) = backspace_sequence(key, mods, backspace_code) {
+        return Some(Cow::Borrowed(seq));
+    }
 
     if let Some(seq) = plain_special_key(key, mods, term_mode) {
         return Some(Cow::Borrowed(seq));
@@ -288,12 +327,33 @@ pub fn to_esc_str(
     None
 }
 
+/// 普通可打印按键应直接写入 PTY 的字符。
+///
+/// macOS 默认开启按住重音候选（Press-and-Hold）：未被消费的可打印按键会进入
+/// `NSTextInputContext`，长按被系统截获为候选浮窗并抑制自动重复，导致 vim 中
+/// 长按 h/j/k/l 时光标不动。终端必须在 keydown 阶段消费这类按键并停止传播。
+///
+/// 只接受平台换算后的 `key_char`（shift+a -> "A"）；Control/Alt/Command/功能
+/// 修饰键继续由转义序列或输入法处理。输入法激活时可打印键在更早的 IME 分支
+/// 被消费，不会走到这里。
+pub fn direct_input_text(keystroke: &Keystroke) -> Option<&str> {
+    let modifiers = &keystroke.modifiers;
+    if modifiers.control || modifiers.alt || modifiers.platform || modifiers.function {
+        return None;
+    }
+
+    let text = keystroke.key_char.as_deref()?;
+    let printable = !text.is_empty() && text.chars().all(|ch| !ch.is_control());
+    printable.then_some(text)
+}
+
 #[cfg(test)]
 mod tests {
     use alacritty_terminal::term::TermMode;
-    use gpui::Keystroke;
+    use gpui::{Keystroke, Modifiers};
+    use one_core::storage::TelnetBackspaceCode;
 
-    use super::to_esc_str;
+    use super::{direct_input_text, to_esc_str, to_esc_str_with_backspace};
 
     #[test]
     fn app_cursor_arrow_mapping() {
@@ -342,12 +402,31 @@ mod tests {
     }
 
     #[test]
-    fn backspace_emits_del_by_default() {
-        let bs = Keystroke::parse("backspace").unwrap();
+    fn escape_emits_escape_character() {
+        let escape = Keystroke::parse("escape").unwrap();
         assert_eq!(
-            to_esc_str(&bs, &TermMode::NONE, false).unwrap().as_ref(),
-            "\x7f"
+            to_esc_str(&escape, &TermMode::NONE, false)
+                .unwrap()
+                .as_ref(),
+            "\x1b"
         );
+    }
+
+    #[test]
+    fn backspace_emits_del_by_default_for_plain_shift_and_alt() {
+        for (keystroke, expected) in [
+            ("backspace", "\x7f"),
+            ("shift-backspace", "\x7f"),
+            ("alt-backspace", "\x1b\x7f"),
+        ] {
+            let backspace = Keystroke::parse(keystroke).unwrap();
+            assert_eq!(
+                to_esc_str(&backspace, &TermMode::NONE, false)
+                    .unwrap()
+                    .as_ref(),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -355,6 +434,44 @@ mod tests {
         let bs = Keystroke::parse("ctrl-backspace").unwrap();
         assert_eq!(
             to_esc_str(&bs, &TermMode::NONE, false).unwrap().as_ref(),
+            "\x08"
+        );
+    }
+
+    #[test]
+    fn configured_backspace_emits_bs_for_plain_shift_and_alt() {
+        for (keystroke, expected) in [
+            ("backspace", "\x08"),
+            ("shift-backspace", "\x08"),
+            ("alt-backspace", "\x1b\x08"),
+        ] {
+            let backspace = Keystroke::parse(keystroke).unwrap();
+            assert_eq!(
+                to_esc_str_with_backspace(
+                    &backspace,
+                    &TermMode::NONE,
+                    false,
+                    TelnetBackspaceCode::Backspace,
+                )
+                .unwrap()
+                .as_ref(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn configured_backspace_preserves_ctrl_backspace_as_bs() {
+        let backspace = Keystroke::parse("ctrl-backspace").unwrap();
+        assert_eq!(
+            to_esc_str_with_backspace(
+                &backspace,
+                &TermMode::NONE,
+                false,
+                TelnetBackspaceCode::Delete,
+            )
+            .unwrap()
+            .as_ref(),
             "\x08"
         );
     }
@@ -485,6 +602,84 @@ mod tests {
                 .unwrap()
                 .as_ref(),
             "\x1b[1;3D"
+        );
+    }
+
+    fn keystroke(key: &str, key_char: Option<&str>, modifiers: Modifiers) -> Keystroke {
+        Keystroke {
+            modifiers,
+            key: key.to_string(),
+            key_char: key_char.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn direct_input_text_allows_plain_and_shifted_characters() {
+        assert_eq!(
+            direct_input_text(&keystroke("l", Some("l"), Modifiers::default())),
+            Some("l")
+        );
+
+        let shifted = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            direct_input_text(&keystroke("l", Some("L"), shifted)),
+            Some("L")
+        );
+
+        // 平台层会为空格显式提供 key_char；空格不映射转义序列，必须能直通。
+        assert_eq!(
+            direct_input_text(&keystroke("space", Some(" "), Modifiers::default())),
+            Some(" ")
+        );
+
+        // 非美式布局上 key 与 key_char 可以不同，以 key_char 为准。
+        assert_eq!(
+            direct_input_text(&keystroke("a", Some("中"), Modifiers::default())),
+            Some("中")
+        );
+    }
+
+    #[test]
+    fn direct_input_text_rejects_modified_and_control_keys() {
+        for modifiers in [
+            Modifiers {
+                control: true,
+                ..Default::default()
+            },
+            Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+            Modifiers {
+                platform: true,
+                ..Default::default()
+            },
+            Modifiers {
+                function: true,
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                direct_input_text(&keystroke("l", Some("l"), modifiers)),
+                None
+            );
+        }
+
+        // 控制字符与缺失 key_char 的按键继续交给转义序列/文本系统。
+        assert_eq!(
+            direct_input_text(&keystroke("enter", Some("\n"), Modifiers::default())),
+            None
+        );
+        assert_eq!(
+            direct_input_text(&keystroke("l", None, Modifiers::default())),
+            None
+        );
+        assert_eq!(
+            direct_input_text(&keystroke("l", Some(""), Modifiers::default())),
+            None
         );
     }
 }

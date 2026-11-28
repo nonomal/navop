@@ -57,11 +57,18 @@ fn validate_fs_permission(permission: &str) -> Result<ValidatedPermission, Permi
         || windows_env_path_prefix(path).is_some()
         || path.starts_with('/')
         || path == "${task.workspace}"
-        || path == "${user_pick}";
+        || path == "${user_pick}"
+        || path == "${pluginDir}"
+        || path.starts_with("${pluginDir}/");
     if !allowed {
         return invalid(permission, "文件路径必须是绝对路径、~/ 或允许的变量");
     }
-    let risk = if path == "~" {
+    // shell 工具扩展会声明 ${pluginDir} 内读写自身数据；绝对路径写入
+    //（如 /etc/hosts）本身就该在安装审批里以 High 呈现。
+    let in_plugin_dir = path == "${pluginDir}" || path.starts_with("${pluginDir}/");
+    let risk = if permission.starts_with("fs:write:") && !in_plugin_dir {
+        PermissionRisk::High
+    } else if path == "~" {
         PermissionRisk::High
     } else {
         PermissionRisk::Normal
@@ -89,6 +96,19 @@ fn windows_env_path_prefix(path: &str) -> Option<&str> {
 }
 
 fn validate_net_permission(permission: &str) -> Result<ValidatedPermission, PermissionError> {
+    if let Some(path) = permission.strip_prefix("net:unix:") {
+        if path == "/" || path == "*" || path_has_escape(path) {
+            return invalid(permission, "Unix socket 路径不能是根目录、通配符或相对逃逸");
+        }
+        if !path.starts_with('/') && !path.starts_with("~/") {
+            return invalid(permission, "Unix socket 必须使用绝对路径或 ~/ 路径");
+        }
+        return Ok(valid(
+            permission,
+            PermissionKind::Network,
+            PermissionRisk::High,
+        ));
+    }
     let parts = permission.split(':').collect::<Vec<_>>();
     if parts.len() != 4 || !matches!(parts[1], "tcp" | "udp") {
         return invalid(permission, "网络权限必须是 net:tcp:<host>:<port-range>");
@@ -180,15 +200,7 @@ fn validate_db_permission(permission: &str) -> Result<ValidatedPermission, Permi
 }
 
 fn validate_ui_permission(permission: &str) -> Result<ValidatedPermission, PermissionError> {
-    const UI_PERMISSIONS: &[&str] = &[
-        "ui:dialog",
-        "ui:webview",
-        "ui:tab",
-        "ui:progress",
-        "ui:notify",
-        "ui:result_view",
-        "ui:refresh_tree",
-    ];
+    const UI_PERMISSIONS: &[&str] = &["ui:progress", "ui:notify", "ui:refresh_tree"];
     if UI_PERMISSIONS.contains(&permission) {
         return Ok(valid(
             permission,
@@ -249,12 +261,30 @@ fn is_valid_db_scope(scope: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_permission;
+    use super::{PermissionRisk, validate_permission};
 
     #[test]
     fn secret_permission_allows_termius_localkey_scope() {
         let permission = validate_permission("secrets:read:termius.localkey").unwrap();
 
         assert_eq!(permission.raw, "secrets:read:termius.localkey");
+    }
+
+    #[test]
+    fn fs_write_outside_plugin_dir_is_high_risk() {
+        let permission = validate_permission("fs:write:/etc/hosts").unwrap();
+        assert_eq!(permission.risk, PermissionRisk::High);
+    }
+
+    #[test]
+    fn fs_write_inside_plugin_dir_is_normal_risk() {
+        let permission = validate_permission("fs:write:${pluginDir}/data").unwrap();
+        assert_eq!(permission.risk, PermissionRisk::Normal);
+    }
+
+    #[test]
+    fn fs_read_plugin_dir_is_allowed() {
+        let permission = validate_permission("fs:read:${pluginDir}/assets").unwrap();
+        assert_eq!(permission.risk, PermissionRisk::Normal);
     }
 }

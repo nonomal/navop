@@ -9,7 +9,8 @@ use crate::{
     join_remote_path, remote_extract_has_conflict,
 };
 use gpui::{
-    AppContext, ClipboardItem, Context, ParentElement, PathPromptOptions, Styled, Window, div, px,
+    App, AppContext, ClipboardItem, Context, ParentElement, PathPromptOptions, Styled, Window, div,
+    px,
 };
 use gpui_component::{
     WindowExt,
@@ -21,12 +22,21 @@ use gpui_component::{
 };
 use one_core::gpui_tokio::Tokio;
 use rust_i18n::t;
-use sftp::SftpClient;
+use sftp::RemoteFileClient;
 use ssh::SshSessionManager;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 impl SftpView {
+    /// FTP 协议不支持的操作统一在此拦截：已拦截时返回 true 并提示。
+    fn notify_unsupported_for_ftp(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.remote_file_ftp.is_some() {
+            window.push_notification(Notification::error(t!("Error.ftp_not_supported")), cx);
+            return true;
+        }
+        false
+    }
+
     fn handle_left_remote_context_menu_event(
         &mut self,
         event: &FileListPanelEvent,
@@ -99,6 +109,40 @@ impl SftpView {
         }
     }
 
+    /// 选择本地目录并下载远端选中项（issue #608 的「下载到…」入口）。
+    pub(super) fn download_selected_to_directory(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sftp_client.is_none() {
+            return;
+        }
+        if self.remote_panel.read(cx).selected_items(cx).is_empty() {
+            return;
+        }
+
+        let view = cx.entity().clone();
+        let future = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            multiple: false,
+            directories: true,
+            prompt: Some(t!("File.download_to_directory_prompt").to_string().into()),
+        });
+
+        window
+            .spawn(cx, async move |cx| {
+                if let Ok(Ok(Some(mut paths))) = future.await
+                    && let Some(directory) = paths.pop()
+                {
+                    let _ = view.update_in(cx, |this, window, cx| {
+                        this.download_selected_into(directory, window, cx);
+                    });
+                }
+            })
+            .detach();
+    }
+
     fn select_and_upload_files_to(
         &mut self,
         remote_path: String,
@@ -167,12 +211,7 @@ impl SftpView {
 }
 
 fn is_valid_entry_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains('\0')
+    sftp::is_valid_remote_entry_name(name)
 }
 
 /// 右键菜单处理 trait
@@ -265,7 +304,7 @@ pub trait ContextMenuHandler {
     fn extract_archive(
         &mut self,
         name: String,
-        full_path: String,
+        _full_path: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) where
@@ -274,7 +313,7 @@ pub trait ContextMenuHandler {
     fn show_extract_conflict_dialog(
         &mut self,
         name: String,
-        full_path: String,
+        _full_path: String,
         overwrite_command: String,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -284,7 +323,7 @@ pub trait ContextMenuHandler {
     fn start_extract_archive(
         &mut self,
         name: String,
-        full_path: String,
+        _full_path: String,
         command: String,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -536,10 +575,11 @@ impl ContextMenuHandler for SftpView {
                 .confirm()
                 .button_props(
                     DialogButtonProps::default()
+                        .show_cancel(true)
                         .ok_text(t!("Common.create").to_string())
                         .cancel_text(t!("Common.cancel").to_string()),
                 )
-                .on_ok(move |_, window, cx| {
+                .on_ok(move |_, window, cx: &mut App| {
                     let file_name = input_for_callback.read(cx).text().to_string();
                     if file_name.is_empty() {
                         return false;
@@ -665,10 +705,11 @@ impl ContextMenuHandler for SftpView {
                 .confirm()
                 .button_props(
                     DialogButtonProps::default()
+                        .show_cancel(true)
                         .ok_text(t!("Common.rename").to_string())
                         .cancel_text(t!("Common.cancel").to_string()),
                 )
-                .on_ok(move |_, window, cx| {
+                .on_ok(move |_, window, cx: &mut App| {
                     let new_name = input_for_callback.read(cx).text().to_string();
                     if new_name.is_empty() {
                         return false;
@@ -781,6 +822,10 @@ impl ContextMenuHandler for SftpView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // FTP 不提供 chmod 能力，不展示该入口。
+        if self.notify_unsupported_for_ftp(window, cx) {
+            return;
+        }
         let input =
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("Placeholder.permission")));
         let view = cx.entity().downgrade();
@@ -809,10 +854,11 @@ impl ContextMenuHandler for SftpView {
                 .confirm()
                 .button_props(
                     DialogButtonProps::default()
+                        .show_cancel(true)
                         .ok_text(t!("Common.modify").to_string())
                         .cancel_text(t!("Common.cancel").to_string()),
                 )
-                .on_ok(move |_, window, cx| {
+                .on_ok(move |_, window, cx: &mut App| {
                     let perm_str = input_for_callback.read(cx).text().to_string();
                     if perm_str.is_empty() {
                         return false;
@@ -879,13 +925,17 @@ impl ContextMenuHandler for SftpView {
         });
     }
 
-    fn open_in_terminal(&self, side: PanelSide, _window: &mut Window, cx: &mut Context<Self>) {
+    fn open_in_terminal(&self, side: PanelSide, window: &mut Window, cx: &mut Context<Self>) {
         match side {
             PanelSide::Local => {
                 let path = self.local_current_path.to_string_lossy().to_string();
                 cx.emit(SftpViewEvent::OpenLocalTerminal { working_dir: path });
             }
             PanelSide::Remote => {
+                // FTP 没有可复用的 SSH 通道，远程终端仅对 SFTP 模式开放。
+                if self.notify_unsupported_for_ftp(window, cx) {
+                    return;
+                }
                 // 打开 SSH 终端连接到远程服务器
                 cx.emit(SftpViewEvent::OpenSshTerminal {
                     connection: self.stored_connection.clone(),
@@ -956,6 +1006,7 @@ impl ContextMenuHandler for SftpView {
                 });
             }
         }
+        cx.notify();
     }
 
     fn select_and_upload_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -991,6 +1042,9 @@ impl ContextMenuHandler for SftpView {
             return;
         };
 
+        if self.notify_unsupported_for_ftp(window, cx) {
+            return;
+        }
         let session_manager = Arc::new(SshSessionManager::new(self.sftp_config.clone()));
         let view = cx.entity().clone();
         let task = Tokio::spawn(cx, async move {
@@ -1112,7 +1166,7 @@ impl ContextMenuHandler for SftpView {
     fn start_extract_archive(
         &mut self,
         name: String,
-        full_path: String,
+        _full_path: String,
         command: String,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1122,12 +1176,20 @@ impl ContextMenuHandler for SftpView {
             return;
         }
 
-        self.active_extract = Some(ActiveExtract {
-            name: name.clone(),
-            path: full_path.clone(),
-        });
+        let background_task = self.register_non_cancellable_background_task(
+            "sftp-extract",
+            format!("{} · {name}", t!("Extract.running")),
+            cx,
+        );
+        self.active_extract = Some(ActiveExtract { background_task });
         cx.notify();
 
+        if self.notify_unsupported_for_ftp(window, cx) {
+            return;
+        }
+        if self.notify_unsupported_for_ftp(window, cx) {
+            return;
+        }
         let session_manager = Arc::new(SshSessionManager::new(self.sftp_config.clone()));
         let view = cx.entity().clone();
         let task = Tokio::spawn(cx, async move {
@@ -1138,7 +1200,9 @@ impl ContextMenuHandler for SftpView {
             .spawn(cx, async move |cx| match task.await {
                 Ok(Ok(_)) => {
                     let _ = view.update_in(cx, |this, window, cx| {
-                        this.active_extract = None;
+                        if let Some(extract) = this.active_extract.take() {
+                            extract.background_task.succeed(None, cx);
+                        }
                         window.push_notification(
                             Notification::success(t!("Notification.extract_success")),
                             cx,
@@ -1149,14 +1213,18 @@ impl ContextMenuHandler for SftpView {
                 Ok(Err(error)) => {
                     let message = t!("Error.extract_failed", error = error).to_string();
                     let _ = view.update_in(cx, |this, window, cx| {
-                        this.active_extract = None;
+                        if let Some(extract) = this.active_extract.take() {
+                            extract.background_task.fail(message.clone(), cx);
+                        }
                         window.push_notification(Notification::error(message), cx);
                     });
                 }
                 Err(error) => {
                     let message = t!("Error.extract_failed", error = error).to_string();
                     let _ = view.update_in(cx, |this, window, cx| {
-                        this.active_extract = None;
+                        if let Some(extract) = this.active_extract.take() {
+                            extract.background_task.fail(message.clone(), cx);
+                        }
                         window.push_notification(Notification::error(message), cx);
                     });
                 }

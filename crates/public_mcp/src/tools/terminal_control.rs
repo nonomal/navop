@@ -83,7 +83,7 @@ fn control_schema() -> Value {
             "action": {
                 "type": "string",
                 "enum": ["interrupt"],
-                "description": "Explicit terminal control action."
+                "description": "Explicit terminal control action. `interrupt` sends Ctrl-C only when the visible terminal is in a known foreground-running state."
             }
         },
         "required": ["target", "action"]

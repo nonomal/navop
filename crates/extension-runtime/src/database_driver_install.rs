@@ -1,32 +1,53 @@
-use gpui::{AppContext, AsyncApp, Context, PromptLevel, WeakEntity, Window};
-use gpui_component::{WindowExt, notification::Notification};
-use one_core::gpui_tokio::Tokio;
+use gpui::{App, Context, Window};
+use gpui_component::WindowExt as _;
 use one_core::storage::{DatabaseType, DbConnectionConfig, StoredConnection, Workspace};
 use one_core::tab_container::TabOpenMode;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 
-use crate::database_driver_install_progress::{
-    DriverInstallProgressSnapshot, DriverInstallProgressView, driver_install_progress_callback,
-    mark_driver_install_finished, open_driver_install_progress_dialog,
-    watch_driver_install_progress,
-};
 use crate::extension::ExtensionKind;
 use crate::extension::{ExtensionRegistry, ExtensionSummary};
 use crate::extension_downloader::{
-    DownloadProgressCallback, MarketplaceEntry,
-    download_marketplace_entry_to_staging_with_progress, fetch_default_manifest_url,
-    fetch_manifest_url, install_from_staging_generic, install_marketplace_entry_generic,
+    DownloadProgressCallback, MarketplaceEntry, fetch_default_manifest_url, fetch_manifest_url,
+    install_marketplace_entry_generic, install_marketplace_entry_with_progress,
+};
+use crate::install_flow::{
+    notify_error, run_install_with_progress_prompt, run_install_with_progress_prompt_app,
 };
 const DUCKDB_DRIVER_ID: &str = "duckdb";
+/// TDengine IPC 驱动扩展 id(navop-extensions,driver_id "tdengine")
+const TDENGINE_DRIVER_ID: &str = "tdengine";
+/// ClickHouse IPC 驱动扩展 id(navop-extensions,driver_id "clickhouse")
+const CLICKHOUSE_DRIVER_ID: &str = "clickhouse";
+/// OceanBase IPC 驱动扩展 id(navop-extensions,driver_id "oceanbase")
+const OCEANBASE_DRIVER_ID: &str = "oceanbase";
+/// OceanBase 驱动 0.1.12 起 u64 cell 才按宿主契约发 JSON 数字
+/// (navop-extensions#9)。更早版本对无符号列发十进制文本,宿主在反序列化层
+/// 会直接判类型不匹配(invalid type: string "4", expected u64),整表读取失败。
+const OCEANBASE_MIN_DRIVER_VERSION: &str = "0.1.12";
+
+/// 外部驱动的最低可用版本(驱动 id -> 最低版本)。
+/// 低于该版本时宿主不再放行连接,而是引导用户从扩展市场更新驱动。
+const EXTERNAL_DRIVER_MINIMUM_VERSIONS: &[(&str, &str)] =
+    &[(OCEANBASE_DRIVER_ID, OCEANBASE_MIN_DRIVER_VERSION)];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DriverRequirement {
     NotRequired,
-    Required { driver_id: String },
-    InvalidConfig { message: String },
+    Required {
+        driver_id: String,
+        minimum_version: Option<String>,
+    },
+    InvalidConfig {
+        message: String,
+    },
+}
+
+/// 查询外部驱动的最低可用版本;未声明的驱动不做版本门。
+fn external_driver_minimum_version(driver_id: &str) -> Option<String> {
+    EXTERNAL_DRIVER_MINIMUM_VERSIONS
+        .iter()
+        .find(|(id, _)| *id == driver_id)
+        .map(|(_, version)| (*version).to_string())
 }
 
 /// Generic sidecar requirement shared by every native driver API.
@@ -152,6 +173,18 @@ pub fn required_driver_for_config(config: &DbConnectionConfig) -> DriverRequirem
     match &config.database_type {
         DatabaseType::DuckDB => DriverRequirement::Required {
             driver_id: DUCKDB_DRIVER_ID.to_string(),
+            minimum_version: None,
+        },
+        // TDengine 连接(历史存储的 DatabaseType::TDengine)按外部驱动守卫:
+        // 未安装 tdengine 驱动时引导用户从扩展市场安装,与 DuckDB 同策略。
+        DatabaseType::TDengine => DriverRequirement::Required {
+            driver_id: TDENGINE_DRIVER_ID.to_string(),
+            minimum_version: None,
+        },
+        // ClickHouse 同理:原生插件已移除,未安装 clickhouse 驱动时引导安装。
+        DatabaseType::ClickHouse => DriverRequirement::Required {
+            driver_id: CLICKHOUSE_DRIVER_ID.to_string(),
+            minimum_version: None,
         },
         DatabaseType::External { .. } => required_external_driver(config),
         _ => DriverRequirement::NotRequired,
@@ -204,14 +237,29 @@ pub fn open_database_connection_with_driver_guard<T>(
             home.open_database_connection(&connection, workspace, mode, window, cx)
         }
         DriverRequirement::InvalidConfig { message } => notify_error(window, cx, message),
-        DriverRequirement::Required { driver_id } => {
-            if db::ipc::IpcDriverRegistry::load_default()
+        DriverRequirement::Required {
+            driver_id,
+            minimum_version,
+        } => {
+            // 已装但低于最低版本的驱动同样需要走安装/更新流程:旧版本带着已知的
+            // 契约缺陷,放行只会把类型不匹配错误丢给用户。
+            let installed_meets_requirement = db::ipc::IpcDriverRegistry::load_default()
                 .find(&driver_id)
-                .is_some()
-            {
+                .is_some_and(|driver| {
+                    driver_version_meets_minimum(&driver.version, minimum_version.as_deref())
+                });
+            if installed_meets_requirement {
                 home.open_database_connection(&connection, workspace, mode, window, cx);
             } else {
-                prompt_install_driver(connection, workspace, driver_id, mode, window, cx);
+                prompt_install_driver(
+                    connection,
+                    workspace,
+                    driver_id,
+                    minimum_version,
+                    mode,
+                    window,
+                    cx,
+                );
             }
         }
     }
@@ -257,6 +305,7 @@ fn prompt_install_driver<T>(
     connection: StoredConnection,
     workspace: Option<Workspace>,
     driver_id: String,
+    minimum_version: Option<String>,
     mode: TabOpenMode,
     window: &mut Window,
     cx: &mut Context<T>,
@@ -267,7 +316,7 @@ fn prompt_install_driver<T>(
     prompt_install_driver_with_completion(
         "database".to_string(),
         driver_id.clone(),
-        None,
+        minimum_version,
         connection_name,
         window,
         cx,
@@ -330,88 +379,109 @@ fn prompt_install_driver_with_completion<T, F>(
         notify_error(window, cx, format!("扩展系统未初始化，无法安装 {api} 驱动"));
         return;
     }
-
     let requirement_message = minimum_version
         .as_deref()
         .map(|version| format!("（最低版本 {version}）"))
         .unwrap_or_default();
-    let answer = window.prompt(
-        PromptLevel::Warning,
+    let install_driver_id = driver_id.clone();
+    let install_minimum_version = minimum_version.clone();
+    run_install_with_progress_prompt(
+        window,
+        cx,
+        (driver_id.clone(), connection_name.clone()),
         "需要安装或更新驱动",
-        Some(&format!(
+        format!(
             "连接「{}」需要安装或更新「{}」{} 驱动{}。",
             connection_name, driver_id, api, requirement_message
-        )),
+        ),
         &["下载并安装/更新", "取消"],
-        cx,
-    );
-    let http_client = cx.http_client();
-    let window_handle = window.window_handle();
-    let progress_view = cx.new(|_| DriverInstallProgressView::new(&driver_id, &connection_name));
-    let progress_view_weak = progress_view.downgrade();
-    let progress_snapshot = Arc::new(Mutex::new(DriverInstallProgressSnapshot::default()));
-    let progress_finished = Arc::new(AtomicBool::new(false));
-    watch_driver_install_progress(
-        progress_view_weak.clone(),
-        Arc::clone(&progress_snapshot),
-        Arc::clone(&progress_finished),
-        cx,
-    );
-
-    cx.spawn(async move |this: WeakEntity<T>, cx: &mut AsyncApp| {
-        if answer.await.ok() != Some(0) {
-            progress_finished.store(true, Ordering::Relaxed);
-            return;
-        }
-        open_install_progress_dialog(window_handle, progress_view, cx);
-        let install_driver_id = driver_id.clone();
-        let install_minimum_version = minimum_version.clone();
-        let progress_callback = driver_install_progress_callback(progress_snapshot);
-        let task = Tokio::spawn(cx, async move {
+        move |http_client, progress_callback| {
             install_database_driver_from_marketplace(
                 http_client,
-                &install_driver_id,
-                install_minimum_version.as_deref(),
+                install_driver_id,
+                install_minimum_version,
                 progress_callback,
             )
-            .await
-        });
-        let outcome = match task.await {
-            Ok(Ok(_summary)) => Ok(()),
-            Ok(Err(error)) => Err(format!("{error:?}")),
-            Err(error) => Err(format!("任务执行失败: {error}")),
-        };
-        progress_finished.store(true, Ordering::Relaxed);
-        finish_install_and_open(
-            window_handle,
-            this,
-            api,
-            driver_id,
-            progress_view_weak,
-            outcome,
-            on_success,
-            cx,
-        );
-    })
-    .detach();
+        },
+        on_success,
+        format!("已安装 {driver_id} {api} 驱动"),
+        format!("安装 {api} 驱动失败"),
+    );
 }
 
 async fn install_database_driver_from_marketplace(
     http_client: Arc<dyn gpui::http_client::HttpClient>,
-    driver_id: &str,
-    minimum_version: Option<&str>,
+    driver_id: String,
+    minimum_version: Option<String>,
     on_progress: DownloadProgressCallback,
 ) -> anyhow::Result<ExtensionSummary> {
     let manifest = fetch_default_manifest_url(http_client.clone()).await?;
     let entries = manifest.into_entries();
-    let entry =
-        find_database_driver_entry_for_requirement(&entries, driver_id, minimum_version)?.clone();
-    let staging =
-        download_marketplace_entry_to_staging_with_progress(http_client, &entry, on_progress)
-            .await?;
-    let result = install_staged_database_driver(&staging);
-    let _ = std::fs::remove_dir_all(&staging);
-    result
+    let entry = find_database_driver_entry_for_requirement(
+        &entries,
+        &driver_id,
+        minimum_version.as_deref(),
+    )?
+    .clone();
+    let summary = install_marketplace_entry_with_progress(
+        http_client,
+        &entry,
+        ExtensionKind::DatabaseDriver,
+        on_progress,
+    )
+    .await?;
+    db::ipc::IpcDriverRegistry::refresh_global_registry();
+    Ok(summary)
+}
+
+/// 数据库驱动是否已安装且满足最低版本要求。
+pub fn database_driver_meets_requirement(driver_id: &str, minimum_version: Option<&str>) -> bool {
+    db::ipc::IpcDriverRegistry::load_default()
+        .find(driver_id)
+        .is_some_and(|driver| driver_version_meets_minimum(&driver.version, minimum_version))
+}
+
+/// `&mut App` 版本的驱动安装提示，供没有宿主实体上下文的独立产品使用。
+///
+/// 安装成功后会弹出成功通知，但不会自动重开连接；调用方应提示用户再次打开。
+pub fn prompt_install_database_driver_app(
+    cx: &mut App,
+    window: &mut Window,
+    driver_id: String,
+    connection_name: String,
+) {
+    if ExtensionRegistry::global().is_none() {
+        window.push_notification(
+            gpui_component::notification::Notification::error(
+                "扩展系统未初始化，无法安装数据库驱动",
+            ),
+            cx,
+        );
+        return;
+    }
+    let install_driver_id = driver_id.clone();
+    run_install_with_progress_prompt_app(
+        window,
+        cx,
+        (driver_id.clone(), connection_name.clone()),
+        "需要安装或更新驱动",
+        format!(
+            "连接「{}」需要安装或更新「{}」database 驱动。",
+            connection_name, driver_id
+        ),
+        &["下载并安装/更新", "取消"],
+        move |http_client, progress_callback| {
+            install_database_driver_from_marketplace(
+                http_client,
+                install_driver_id,
+                None,
+                progress_callback,
+            )
+        },
+        |_, _| {},
+        format!("已安装 {driver_id} database 驱动，请重新打开连接"),
+        format!("安装 {driver_id} database 驱动失败"),
+    );
 }
 
 pub(crate) fn find_database_driver_entry_for_requirement<'a>(
@@ -440,60 +510,6 @@ fn display_driver_version(version: &str) -> &str {
     }
 }
 
-fn install_staged_database_driver(staging: &std::path::Path) -> anyhow::Result<ExtensionSummary> {
-    let registry =
-        ExtensionRegistry::global().ok_or_else(|| anyhow::anyhow!("扩展系统未初始化"))?;
-    let registry = registry
-        .read()
-        .map_err(|error| anyhow::anyhow!("registry lock poisoned: {error}"))?;
-    install_from_staging_generic(staging, &registry, Some(ExtensionKind::DatabaseDriver))
-}
-
-fn open_install_progress_dialog(
-    window_handle: gpui::AnyWindowHandle,
-    progress_view: gpui::Entity<DriverInstallProgressView>,
-    cx: &mut AsyncApp,
-) {
-    let _ = cx.update_window(window_handle, |_, window, cx| {
-        open_driver_install_progress_dialog(progress_view, window, cx);
-    });
-}
-
-fn finish_install_and_open<T: 'static>(
-    window_handle: gpui::AnyWindowHandle,
-    target: WeakEntity<T>,
-    api: String,
-    driver_id: String,
-    progress_view: gpui::WeakEntity<DriverInstallProgressView>,
-    outcome: Result<(), String>,
-    on_success: impl FnOnce(&mut T, &mut Window, &mut Context<T>) + 'static,
-    cx: &mut AsyncApp,
-) {
-    if outcome.is_ok() {
-        mark_driver_install_finished(&progress_view, cx);
-    }
-    let _ = cx.update_window(window_handle, |_, window, cx| {
-        window.close_dialog(cx);
-        if let Some(target) = target.upgrade() {
-            target.update(cx, |target, cx| match outcome {
-                Ok(()) => {
-                    notify_success(window, cx, format!("已安装 {driver_id} {api} 驱动"));
-                    on_success(target, window, cx);
-                }
-                Err(error) => notify_error(window, cx, format!("安装 {api} 驱动失败: {error}")),
-            });
-        }
-    });
-}
-
-fn notify_error<T>(window: &mut Window, cx: &mut Context<T>, message: impl Into<String>) {
-    window.push_notification(Notification::error(message.into()), cx);
-}
-
-fn notify_success<T>(window: &mut Window, cx: &mut Context<T>, message: impl Into<String>) {
-    window.push_notification(Notification::success(message.into()), cx);
-}
-
 fn required_external_driver(config: &DbConnectionConfig) -> DriverRequirement {
     let driver_id = config
         .database_type
@@ -506,6 +522,7 @@ fn required_external_driver(config: &DbConnectionConfig) -> DriverRequirement {
         };
     }
     DriverRequirement::Required {
+        minimum_version: external_driver_minimum_version(driver_id),
         driver_id: driver_id.to_string(),
     }
 }

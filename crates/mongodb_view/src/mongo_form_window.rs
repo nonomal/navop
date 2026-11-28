@@ -5,40 +5,52 @@ use connection_form::team::{
     refresh_teams_tooltip, resolve_team_assignment, selected_team_id, team_label,
     team_management_enabled,
 };
+use connection_form::{
+    SshTunnelForm, SshTunnelFormConfig, SshTunnelFormValue,
+    credential::{
+        CredentialCapabilities, CredentialPickerConfig, CredentialPickerEvent,
+        CredentialReferencePicker, create_credential_picker, resolve_connection_for_runtime,
+    },
+};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
+    div, px,
 };
 use gpui_component::{
-    ActiveTheme, Disableable, IconName, IndexPath, Sizable, Size,
+    ActiveTheme, Disableable, IndexPath, Sizable, Size, WindowExt,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
     input::{Input, InputState},
-    radio::Radio,
+    notification::Notification,
     scroll::ScrollableElement,
     select::{Select, SelectItem, SelectState},
     tab::{Tab, TabBar},
     v_flex,
 };
+use one_assets::IconName;
 use one_core::cloud_sync::TeamOption;
 use one_core::connection_notifier::{ConnectionDataEvent, get_notifier};
 use one_core::gpui_tokio::Tokio;
 use one_core::storage::traits::Repository;
 use one_core::storage::{
-    ConnectionType, MongoDBParams, MongoDriverVariant, MongoSshTunnelConfig, StoredConnection,
-    Workspace,
+    MongoDBParams, MongoDriverVariant, MongoSshTunnelConfig, StoredConnection, Workspace,
 };
 use rust_i18n::t;
+use tool_runtime::AiAccessLevel;
 use tracing::error;
 
 use crate::GlobalMongoState;
 
-/// MongoDB 表单窗口配置
+/// MongoDB 表单窗口配置。`Clone` 见 `one_core::popup_window::open_reusable_popup_window`。
+#[derive(Clone)]
 pub struct MongoFormWindowConfig {
     pub editing_connection: Option<StoredConnection>,
     pub initial_connection: Option<StoredConnection>,
+    /// 新建连接向导打开时指定的目标分组：仅新建（非编辑、非复制）时预选，用户仍可修改。
+    pub initial_workspace_id: Option<i64>,
     pub on_saved: Option<MongoFormSavedCallback>,
     pub workspaces: Vec<Workspace>,
     pub teams: Vec<TeamOption>,
@@ -83,46 +95,6 @@ impl WorkspaceSelectItem {
 }
 
 impl SelectItem for WorkspaceSelectItem {
-    type Value = Option<i64>;
-
-    fn title(&self) -> SharedString {
-        self.name.clone().into()
-    }
-
-    fn value(&self) -> &Self::Value {
-        &self.id
-    }
-}
-
-#[derive(Clone, Default, PartialEq)]
-struct SshConnectionSelectItem {
-    id: Option<i64>,
-    name: String,
-}
-
-impl SshConnectionSelectItem {
-    fn none() -> Self {
-        Self {
-            id: None,
-            name: t!("ConnectionForm.ssh_connection_manual").to_string(),
-        }
-    }
-
-    fn from_connection(connection: &StoredConnection) -> Self {
-        let host = connection.to_ssh_params().ok().map(|params| params.host);
-        let name = match host.as_deref().filter(|host| !host.trim().is_empty()) {
-            Some(host) => format!("{} ({})", connection.name, host),
-            None => connection.name.clone(),
-        };
-
-        Self {
-            id: connection.id,
-            name,
-        }
-    }
-}
-
-impl SelectItem for SshConnectionSelectItem {
     type Value = Option<i64>;
 
     fn title(&self) -> SharedString {
@@ -188,6 +160,7 @@ pub struct MongoFormWindow {
     database_input: Entity<InputState>,
     username_input: Entity<InputState>,
     password_input: Entity<InputState>,
+    credential_picker: Entity<CredentialReferencePicker>,
     authentication_source_input: Entity<InputState>,
     replica_set_input: Entity<InputState>,
     read_preference_input: Entity<InputState>,
@@ -198,29 +171,23 @@ pub struct MongoFormWindow {
     use_srv_record: bool,
     direct_connection: bool,
     use_tls: bool,
-    ssh_connections: Vec<StoredConnection>,
-    ssh_connection_select: Entity<SelectState<Vec<SshConnectionSelectItem>>>,
-    ssh_tunnel_enabled: bool,
-    ssh_host_input: Entity<InputState>,
-    ssh_port_input: Entity<InputState>,
-    ssh_username_input: Entity<InputState>,
-    ssh_auth_type: String,
-    ssh_password_input: Entity<InputState>,
-    ssh_private_key_path_input: Entity<InputState>,
-    ssh_private_key_content_input: Entity<InputState>,
-    ssh_private_key_passphrase_input: Entity<InputState>,
-    ssh_target_host_input: Entity<InputState>,
-    ssh_target_port_input: Entity<InputState>,
-    ssh_timeout_input: Entity<InputState>,
+    ssh_tunnel_form: Entity<SshTunnelForm>,
 
     workspace_select: Entity<SelectState<Vec<WorkspaceSelectItem>>>,
     team_select: Entity<SelectState<Vec<TeamSelectItem>>>,
     remark_input: Entity<InputState>,
     sync_enabled: bool,
 
+    /// 连接级 AI 访问策略（issue #437）：允许 / 只读 / 禁止。
+    ///
+    /// 级别保存在 `StoredConnection::ai_access_level` 上，随连接一起保存与同步；
+    /// 选项布局由 `connection_form::ai_access` 的通用组件统一渲染。
+    ai_access_level: Entity<AiAccessLevel>,
+
     is_testing: bool,
     test_result: Option<Result<(), String>>,
     on_saved: Option<MongoFormSavedCallback>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl MongoFormWindow {
@@ -405,12 +372,18 @@ impl MongoFormWindow {
             items
         };
 
-        let workspace_select = cx.new(|cx| {
-            let mut state = SelectState::new(workspace_items, None, window, cx);
-            if let Some(selected) = connection_to_load
+        // 编辑 / 复制连接回填原分组；纯新建时用新建向导传入的目标分组预选（用户仍可改）。
+        let selected_workspace_id = if connection_to_load.is_some() {
+            connection_to_load
                 .as_ref()
                 .and_then(|connection| connection.workspace_id)
-            {
+        } else {
+            config.initial_workspace_id
+        };
+
+        let workspace_select = cx.new(|cx| {
+            let mut state = SelectState::new(workspace_items, None, window, cx);
+            if let Some(selected) = selected_workspace_id {
                 state.set_selected_value(&Some(selected), window, cx);
             }
             state
@@ -425,6 +398,12 @@ impl MongoFormWindow {
             .as_ref()
             .map(|connection| connection.sync_enabled)
             .unwrap_or(true);
+
+        // 新建连接默认「允许」；编辑已有连接时从连接字段回填。
+        let mut ai_access_level = AiAccessLevel::Allowed;
+        if let Some(connection) = connection_to_load.as_ref() {
+            ai_access_level = connection_form::ai_access::stored_level(connection.id, cx);
+        }
 
         let use_srv_record = existing_parameters
             .as_ref()
@@ -452,118 +431,51 @@ impl MongoFormWindow {
         let existing_ssh = existing_parameters
             .as_ref()
             .and_then(|p| p.ssh_tunnel.as_ref());
-        let mut ssh_items = vec![SshConnectionSelectItem::none()];
-        let ssh_connections: Vec<StoredConnection> = config
-            .ssh_connections
-            .into_iter()
-            .filter(|connection| connection.connection_type == ConnectionType::SshSftp)
-            .collect();
-        ssh_items.extend(
-            ssh_connections
-                .iter()
-                .map(SshConnectionSelectItem::from_connection),
-        );
-        let selected_ssh_connection_id = existing_ssh.and_then(|ssh| ssh.connection_id);
-        let ssh_connection_select = cx.new(|cx| {
-            let mut state = SelectState::new(ssh_items, Some(Default::default()), window, cx);
-            if let Some(id) = selected_ssh_connection_id {
-                state.set_selected_value(&Some(id), window, cx);
-            }
-            state
-        });
-
-        let ssh_host_input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).placeholder("jump.example.com");
-            if let Some(ssh) = existing_ssh {
-                state.set_value(ssh.host.clone(), window, cx);
-            }
-            state
-        });
-
-        let ssh_port_input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).placeholder("22");
-            state.set_value(
-                existing_ssh.map(|ssh| ssh.port).unwrap_or(22).to_string(),
+        let ssh_tunnel_form = cx.new(|cx| {
+            SshTunnelForm::new(
+                SshTunnelFormConfig::new(
+                    "mongo-ssh",
+                    t!("ConnectionForm.target_host_placeholder"),
+                    "27017",
+                    t!("MongoForm.ssh_timeout_label"),
+                    "30",
+                ),
+                config.ssh_connections.clone(),
+                existing_ssh.map(|ssh| SshTunnelFormValue {
+                    enabled: ssh.enabled,
+                    connection_id: ssh.connection_id,
+                    host: ssh.host.clone(),
+                    port: ssh.port,
+                    username: ssh.username.clone(),
+                    auth_type: ssh.auth_type.clone(),
+                    password: ssh.password.clone(),
+                    private_key_path: ssh.private_key_path.clone(),
+                    private_key_content: ssh.private_key_content.clone(),
+                    private_key_passphrase: ssh.private_key_passphrase.clone(),
+                    target_host: ssh.target_host.clone(),
+                    target_port: ssh.target_port,
+                    timeout: ssh.timeout,
+                }),
                 window,
                 cx,
-            );
-            state
+            )
         });
 
-        let ssh_username_input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).placeholder("root");
-            if let Some(ssh) = existing_ssh {
-                state.set_value(ssh.username.clone(), window, cx);
-            }
-            state
-        });
-
-        let ssh_password_input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx)
-                .placeholder(t!("ConnectionForm.enter_password").to_string())
-                .masked(true);
-            if let Some(ssh) = existing_ssh.and_then(|ssh| ssh.password.as_ref()) {
-                state.set_value(ssh.clone(), window, cx);
-            }
-            state
-        });
-
-        let ssh_private_key_path_input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).placeholder("~/.ssh/id_rsa");
-            if let Some(path) = existing_ssh.and_then(|ssh| ssh.private_key_path.as_ref()) {
-                state.set_value(path.clone(), window, cx);
-            }
-            state
-        });
-
-        let ssh_private_key_content_input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx)
-                .placeholder(t!("ConnectionForm.ssh_private_key_content_placeholder"))
-                .auto_grow(5, 14);
-            if let Some(private_key) = existing_ssh.and_then(|ssh| ssh.private_key_content.as_ref())
-            {
-                state.set_value(private_key.clone(), window, cx);
-            }
-            state
-        });
-
-        let ssh_private_key_passphrase_input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx)
-                .placeholder(t!("ConnectionForm.enter_passphrase").to_string())
-                .masked(true);
-            if let Some(passphrase) =
-                existing_ssh.and_then(|ssh| ssh.private_key_passphrase.as_ref())
-            {
-                state.set_value(passphrase.clone(), window, cx);
-            }
-            state
-        });
-
-        let ssh_target_host_input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx)
-                .placeholder(t!("ConnectionForm.target_host_placeholder").to_string());
-            if let Some(host) = existing_ssh.and_then(|ssh| ssh.target_host.as_ref()) {
-                state.set_value(host.clone(), window, cx);
-            }
-            state
-        });
-
-        let ssh_target_port_input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).placeholder("27017");
-            if let Some(port) = existing_ssh.and_then(|ssh| ssh.target_port) {
-                state.set_value(port.to_string(), window, cx);
-            }
-            state
-        });
-
-        let ssh_timeout_input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).placeholder("30");
-            if let Some(timeout) = existing_ssh.and_then(|ssh| ssh.timeout) {
-                state.set_value(timeout.to_string(), window, cx);
-            }
-            state
-        });
-
+        let credential_picker = create_credential_picker(
+            CredentialPickerConfig::new("mongo-credential", CredentialCapabilities::login())
+                .reference(
+                    existing_parameters
+                        .as_ref()
+                        .and_then(|parameters| parameters.credential_reference.clone()),
+                ),
+            window,
+            cx,
+        );
+        let subscriptions = vec![
+            cx.subscribe(&credential_picker, |_, _, _: &CredentialPickerEvent, cx| {
+                cx.notify()
+            }),
+        ];
         Self {
             focus_handle: cx.focus_handle(),
             is_editing,
@@ -578,6 +490,7 @@ impl MongoFormWindow {
             database_input,
             username_input,
             password_input,
+            credential_picker,
             authentication_source_input,
             replica_set_input,
             read_preference_input,
@@ -587,29 +500,16 @@ impl MongoFormWindow {
             use_srv_record,
             direct_connection,
             use_tls,
-            ssh_connections,
-            ssh_connection_select,
-            ssh_tunnel_enabled: existing_ssh.is_some_and(|ssh| ssh.enabled),
-            ssh_host_input,
-            ssh_port_input,
-            ssh_username_input,
-            ssh_auth_type: existing_ssh
-                .map(|ssh| ssh.auth_type.clone())
-                .unwrap_or_else(|| "password".to_string()),
-            ssh_password_input,
-            ssh_private_key_path_input,
-            ssh_private_key_content_input,
-            ssh_private_key_passphrase_input,
-            ssh_target_host_input,
-            ssh_target_port_input,
-            ssh_timeout_input,
+            ssh_tunnel_form,
             workspace_select,
             team_select,
             remark_input,
             sync_enabled,
+            ai_access_level: cx.new(|_| ai_access_level),
             is_testing: false,
             test_result: None,
             on_saved: config.on_saved,
+            _subscriptions: subscriptions,
         }
     }
 
@@ -629,73 +529,28 @@ impl MongoFormWindow {
         refresh_team_options(&self.team_select, window, cx);
     }
 
-    fn selected_ssh_connection(&self, cx: &App) -> Option<&StoredConnection> {
-        let selected_id = self
-            .ssh_connection_select
-            .read(cx)
-            .selected_value()
-            .cloned()
-            .flatten()?;
-        self.ssh_connections
-            .iter()
-            .find(|connection| connection.id == Some(selected_id))
-    }
-
-    fn optional_input_value(input: &Entity<InputState>, cx: &App) -> Option<String> {
-        let value = input.read(cx).text().to_string().trim().to_string();
-        if value.is_empty() { None } else { Some(value) }
-    }
-
-    fn optional_input_u16(input: &Entity<InputState>, cx: &App) -> Option<u16> {
-        input.read(cx).text().to_string().trim().parse::<u16>().ok()
-    }
-
-    fn optional_input_u64(input: &Entity<InputState>, cx: &App) -> Option<u64> {
-        input.read(cx).text().to_string().trim().parse::<u64>().ok()
-    }
-
     fn build_ssh_tunnel_config(&self, cx: &App) -> Option<MongoSshTunnelConfig> {
-        if !self.ssh_tunnel_enabled {
+        let value = self.ssh_tunnel_form.read(cx).value(cx);
+        if !value.enabled {
             return None;
         }
 
         Some(MongoSshTunnelConfig {
             enabled: true,
-            connection_id: self
-                .ssh_connection_select
-                .read(cx)
-                .selected_value()
-                .cloned()
-                .flatten(),
-            host: self
-                .ssh_host_input
-                .read(cx)
-                .text()
-                .to_string()
-                .trim()
-                .to_string(),
-            port: Self::optional_input_u16(&self.ssh_port_input, cx).unwrap_or(22),
-            username: self
-                .ssh_username_input
-                .read(cx)
-                .text()
-                .to_string()
-                .trim()
-                .to_string(),
-            auth_type: self.ssh_auth_type.clone(),
-            password: Self::optional_input_value(&self.ssh_password_input, cx),
-            private_key_path: Self::optional_input_value(&self.ssh_private_key_path_input, cx),
-            private_key_content: Self::optional_input_value(
-                &self.ssh_private_key_content_input,
-                cx,
-            ),
-            private_key_passphrase: Self::optional_input_value(
-                &self.ssh_private_key_passphrase_input,
-                cx,
-            ),
-            target_host: Self::optional_input_value(&self.ssh_target_host_input, cx),
-            target_port: Self::optional_input_u16(&self.ssh_target_port_input, cx),
-            timeout: Self::optional_input_u64(&self.ssh_timeout_input, cx),
+            connection_id: value.connection_id,
+            host: value.host,
+            port: value.port,
+            username: value.username,
+            auth_type: value.auth_type,
+            password: value.password,
+            private_key_path: value.private_key_path,
+            private_key_content: value.private_key_content,
+            private_key_passphrase: value.private_key_passphrase,
+            target_host: value.target_host,
+            target_port: value.target_port,
+            timeout: value.timeout,
+            jump: None,
+            proxy: None,
         })
     }
 
@@ -802,6 +657,7 @@ impl MongoFormWindow {
             database,
             username,
             password,
+            credential_reference: self.credential_picker.read(cx).selected_reference(),
             auth_source,
             replica_set,
             read_preference,
@@ -813,11 +669,6 @@ impl MongoFormWindow {
             ssh_tunnel: None,
         };
         params.ssh_tunnel = self.build_ssh_tunnel_config(cx);
-        if let Some(ssh_connection) = self.selected_ssh_connection(cx) {
-            params
-                .apply_referenced_ssh_tunnel(ssh_connection)
-                .map_err(|error| error.to_string())?;
-        }
 
         Ok(params)
     }
@@ -838,6 +689,23 @@ impl MongoFormWindow {
             t!("MongoForm.default_name").to_string()
         } else {
             name
+        };
+        let parameters = match resolve_connection_for_runtime(
+            StoredConnection::new_mongodb(test_name.clone(), parameters, None),
+            cx,
+        )
+        .and_then(|connection| {
+            connection
+                .to_mongodb_params()
+                .map_err(|error| error.to_string())
+        }) {
+            Ok(parameters) => parameters,
+            Err(error) => {
+                self.is_testing = false;
+                self.test_result = Some(Err(error));
+                cx.notify();
+                return;
+            }
         };
 
         self.is_testing = true;
@@ -899,6 +767,7 @@ impl MongoFormWindow {
             if value.is_empty() { None } else { Some(value) }
         };
         let sync_enabled = self.sync_enabled;
+        let ai_access_level = *self.ai_access_level.read(cx);
         let is_editing = self.is_editing;
         let editing_id = self.editing_id;
         let editing_cloud_id = self.editing_cloud_id.clone();
@@ -909,8 +778,10 @@ impl MongoFormWindow {
             .global::<one_core::storage::GlobalStorageState>()
             .storage
             .clone();
+        // 保存落地之后还要回到这个窗口：切「已保存」状态、并重试一次关窗（见下面）。
+        let window_handle = window.window_handle();
 
-        cx.spawn(async move |_this, cx| {
+        cx.spawn(async move |this, cx| {
             let result = Tokio::spawn_result(cx, async move {
                 let repo = storage
                     .get::<one_core::storage::ConnectionRepository>()
@@ -930,12 +801,39 @@ impl MongoFormWindow {
                 } else {
                     repo.insert(&mut connection)?;
                 }
-                Ok::<StoredConnection, anyhow::Error>(connection)
+
+                // 「AI 访问」级别已经在 `connection.ai_access_level` 上，随连接一起落库；
+                // 这里再显式写一次，兼容升级前把策略存在独立表里的旧数据迁移场景。
+                // 策略写失败不算连接保存失败（连接已经写进去了），把错误带出去交给表单显示，
+                // 不能让「限制没生效」被静默吞掉。
+                let connection_id = connection
+                    .id
+                    .ok_or_else(|| anyhow::anyhow!("connection id missing after save"))?;
+                let ai_access_error =
+                    connection_form::ai_access::write_level(&repo, connection_id, ai_access_level)
+                        .err();
+
+                Ok::<(StoredConnection, Option<String>), anyhow::Error>((
+                    connection,
+                    ai_access_error,
+                ))
             })
             .await;
 
             match result {
-                Ok(saved_conn) => {
+                Ok((saved_conn, ai_access_error)) => {
+                    // 保存已经落地：把表单切到「已保存」，并**再关一次窗**。
+                    // 前面那次关窗是同步发生的，窗口正常已经消失；只有隐藏失败时它会留在屏幕上
+                    // （关闭漏斗返回 `Retained`）—— 那一次拿不到保存结果，所以提示要从这里发：
+                    // 到这个点才知道「已保存」，也只有到这里下一次保存才会变成更新而不是新建。
+                    //
+                    // 「AI 访问」策略写失败时不关窗：把窗口留下来，让用户在表单里看到错误行。
+                    _ = cx.update_window(window_handle, |_, window, cx| {
+                        let _ = this.update(cx, |form, cx| form.mark_saved(&saved_conn, cx));
+                        if ai_access_error.is_none() {
+                            let _ = one_core::window_close::close_window_after_save(window, cx);
+                        }
+                    });
                     let _ = cx.update(|cx| {
                         if let Some(notifier) = get_notifier(cx) {
                             let event = if is_editing {
@@ -955,6 +853,20 @@ impl MongoFormWindow {
                             on_saved(saved_conn, cx);
                         }
                     });
+
+                    if let Some(ai_access_error) = ai_access_error {
+                        // 连接本身已经保存成功，只有「AI 访问」策略没写进去。这条失败必须可见：
+                        // 保存发生在窗口关闭之后，表单里的错误行只有窗口被保留时才看得到，
+                        // 所以除了错误行还要在活动窗口上弹一条通知，并把原文记进日志。
+                        let message =
+                            connection_form::ai_access::ai_access_save_failed(&ai_access_error);
+                        error!("{message}");
+                        let _ = this.update(cx, |form, cx| {
+                            form.test_result = Some(Err(message.clone()));
+                            cx.notify();
+                        });
+                        let _ = cx.update(|cx| notify_error_on_active_window(message, cx));
+                    }
                 }
                 Err(error) => {
                     error!(
@@ -966,7 +878,23 @@ impl MongoFormWindow {
         })
         .detach();
 
-        window.remove_window();
+        // 同步先关一次：保存还没落地，这里没什么可告诉用户的（提示和「已保存」状态都在保存
+        // 完成后补上）。保留这一步是为了不让窗口在保存期间一直开着 —— 那样连点两次「保存」
+        // 会并发插两条。
+        let _ = one_core::window_close::close_window_for_reuse(window, cx);
+    }
+
+    /// 保存已经落地：把表单切到「已保存」（编辑）状态。
+    ///
+    /// 不能依赖「窗口反正会消失」来结束这轮操作：关闭漏斗返回 `Retained` 时窗口会留在
+    /// 屏幕上（隐藏失败），没有这一步用户再点一次「保存」会按「新建」再插一条连接。
+    pub(super) fn mark_saved(&mut self, saved: &StoredConnection, cx: &mut Context<Self>) {
+        self.is_editing = true;
+        self.editing_id = saved.id;
+        self.editing_cloud_id = saved.cloud_id.clone();
+        self.editing_last_synced_at = saved.last_synced_at;
+        self.editing_owner_id = saved.owner_id.clone();
+        cx.notify();
     }
 
     fn render_form_row(&self, label: &str, child: impl IntoElement) -> impl IntoElement {
@@ -984,6 +912,12 @@ impl MongoFormWindow {
     }
 
     fn render_basic_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let credential_is_manual = self
+            .credential_picker
+            .read(cx)
+            .selected_reference()
+            .is_none();
+
         v_flex()
             .gap_2()
             .child(self.render_form_row(
@@ -1006,14 +940,17 @@ impl MongoFormWindow {
                 t!("MongoForm.database_label").as_ref(),
                 Input::new(&self.database_input),
             ))
-            .child(self.render_form_row(
-                t!("MongoForm.username_label").as_ref(),
-                Input::new(&self.username_input),
-            ))
-            .child(self.render_form_row(
-                t!("MongoForm.password_label").as_ref(),
-                Input::new(&self.password_input).mask_toggle(),
-            ))
+            .child(self.render_form_row("钥匙串", self.credential_picker.clone()))
+            .when(credential_is_manual, |form| {
+                form.child(self.render_form_row(
+                    t!("MongoForm.username_label").as_ref(),
+                    Input::new(&self.username_input),
+                ))
+                .child(self.render_form_row(
+                    t!("MongoForm.password_label").as_ref(),
+                    Input::new(&self.password_input).mask_toggle(),
+                ))
+            })
             .child(self.render_form_row(
                 t!("MongoForm.auth_source_label").as_ref(),
                 Input::new(&self.authentication_source_input),
@@ -1067,6 +1004,12 @@ impl MongoFormWindow {
                     ),
                 )
             })
+            // 连接级 AI 访问策略（issue #437）：布局与选项由通用组件统一渲染。
+            // 云同步被隐藏时这一项也照样显示 —— 它管的是 AI 能不能操作这个连接，与云端无关。
+            .child(self.render_form_row(
+                &connection_form::ai_access::ai_access_label(),
+                connection_form::ai_access::ai_access_selector(&self.ai_access_level, cx),
+            ))
     }
 
     fn render_cluster_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1128,139 +1071,6 @@ impl MongoFormWindow {
             ))
     }
 
-    fn render_ssh_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let using_ssh_reference = self
-            .ssh_connection_select
-            .read(cx)
-            .selected_value()
-            .is_some_and(|value| value.is_some());
-        let auth_type = match self.ssh_auth_type.as_str() {
-            "private_key_material" => "private_key_content",
-            value => value,
-        };
-
-        v_flex()
-            .gap_2()
-            .child(
-                self.render_form_row(
-                    &t!("ConnectionForm.ssh_tunnel_enabled"),
-                    Checkbox::new("mongo-ssh-tunnel-enabled")
-                        .checked(self.ssh_tunnel_enabled)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.ssh_tunnel_enabled = !this.ssh_tunnel_enabled;
-                            cx.notify();
-                        })),
-                ),
-            )
-            .when(self.ssh_tunnel_enabled, |this| {
-                this.child(self.render_form_row(
-                    &t!("ConnectionForm.ssh_connection_id"),
-                    Select::new(&self.ssh_connection_select).w_full(),
-                ))
-                .when(!using_ssh_reference, |this| {
-                    this.child(self.render_form_row(
-                        &t!("ConnectionForm.ssh_host"),
-                        Input::new(&self.ssh_host_input),
-                    ))
-                    .child(self.render_form_row(
-                        &t!("ConnectionForm.ssh_port"),
-                        Input::new(&self.ssh_port_input),
-                    ))
-                    .child(self.render_form_row(
-                        &t!("ConnectionForm.ssh_username"),
-                        Input::new(&self.ssh_username_input),
-                    ))
-                    .child(
-                        self.render_form_row(
-                            &t!("ConnectionForm.ssh_auth_type"),
-                            h_flex()
-                                .flex_wrap()
-                                .gap_4()
-                                .child(
-                                    Radio::new("mongo-ssh-auth-password")
-                                        .label(t!("ConnectionForm.ssh_auth_password").to_string())
-                                        .checked(auth_type == "password")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.ssh_auth_type = "password".to_string();
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Radio::new("mongo-ssh-auth-private-key")
-                                        .label(
-                                            t!("ConnectionForm.ssh_auth_private_key").to_string(),
-                                        )
-                                        .checked(auth_type == "private_key")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.ssh_auth_type = "private_key".to_string();
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Radio::new("mongo-ssh-auth-private-key-content")
-                                        .label(
-                                            t!("ConnectionForm.ssh_auth_private_key_content")
-                                                .to_string(),
-                                        )
-                                        .checked(auth_type == "private_key_content")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.ssh_auth_type = "private_key_content".to_string();
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Radio::new("mongo-ssh-auth-agent")
-                                        .label(t!("ConnectionForm.ssh_auth_agent").to_string())
-                                        .checked(auth_type == "agent")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.ssh_auth_type = "agent".to_string();
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
-                    )
-                    .when(auth_type == "password", |this| {
-                        this.child(self.render_form_row(
-                            &t!("ConnectionForm.ssh_password"),
-                            Input::new(&self.ssh_password_input).mask_toggle(),
-                        ))
-                    })
-                    .when(auth_type == "private_key", |this| {
-                        this.child(self.render_form_row(
-                            &t!("ConnectionForm.ssh_private_key_path"),
-                            Input::new(&self.ssh_private_key_path_input),
-                        ))
-                        .child(self.render_form_row(
-                            &t!("ConnectionForm.ssh_private_key_passphrase"),
-                            Input::new(&self.ssh_private_key_passphrase_input).mask_toggle(),
-                        ))
-                    })
-                    .when(auth_type == "private_key_content", |this| {
-                        this.child(self.render_form_row(
-                            &t!("ConnectionForm.ssh_private_key_content"),
-                            Input::new(&self.ssh_private_key_content_input),
-                        ))
-                        .child(self.render_form_row(
-                            &t!("ConnectionForm.ssh_private_key_passphrase"),
-                            Input::new(&self.ssh_private_key_passphrase_input).mask_toggle(),
-                        ))
-                    })
-                })
-                .child(self.render_form_row(
-                    &t!("ConnectionForm.ssh_target_host"),
-                    Input::new(&self.ssh_target_host_input),
-                ))
-                .child(self.render_form_row(
-                    &t!("ConnectionForm.ssh_target_port"),
-                    Input::new(&self.ssh_target_port_input),
-                ))
-                .child(self.render_form_row(
-                    &t!("MongoForm.ssh_timeout_label"),
-                    Input::new(&self.ssh_timeout_input),
-                ))
-            })
-    }
-
     fn render_remark_tab(&self) -> impl IntoElement {
         v_flex().gap_2().child(self.render_form_row(
             t!("MongoForm.remark_label").as_ref(),
@@ -1272,6 +1082,18 @@ impl MongoFormWindow {
 impl Focusable for MongoFormWindow {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+/// 在活动窗口上弹一条错误通知；没有活动窗口时静默忽略。
+///
+/// 保存是异步完成的，等知道结果时连接表单窗口已经关掉了 —— 表单里的错误行用户看不到，
+/// 所以「AI 访问」策略写失败必须用通知再报一次，不能只写日志。
+fn notify_error_on_active_window(message: String, cx: &mut App) {
+    if let Some(window_handle) = cx.active_window() {
+        let _ = cx.update_window(window_handle, |_, window, cx| {
+            window.push_notification(Notification::error(message), cx);
+        });
     }
 }
 
@@ -1290,6 +1112,7 @@ mod tests {
                 database: Some("app".to_string()),
                 username: None,
                 password: None,
+                credential_reference: None,
                 auth_source: None,
                 replica_set: None,
                 read_preference: None,
@@ -1307,6 +1130,7 @@ mod tests {
     #[test]
     fn initial_connection_prefills_without_edit_mode() {
         let config = MongoFormWindowConfig {
+            initial_workspace_id: None,
             editing_connection: None,
             initial_connection: Some(mongo_connection("imported mongo")),
             on_saved: None,
@@ -1327,6 +1151,7 @@ mod tests {
     #[test]
     fn editing_connection_takes_precedence_over_initial_connection() {
         let config = MongoFormWindowConfig {
+            initial_workspace_id: None,
             editing_connection: Some(mongo_connection("existing mongo")),
             initial_connection: Some(mongo_connection("imported mongo")),
             on_saved: None,
@@ -1405,7 +1230,7 @@ impl Render for MongoFormWindow {
                         0 => self.render_basic_tab(cx).into_any_element(),
                         1 => self.render_cluster_tab(cx).into_any_element(),
                         2 => self.render_advanced_tab(cx).into_any_element(),
-                        3 => self.render_ssh_tab(cx).into_any_element(),
+                        3 => self.ssh_tunnel_form.clone().into_any_element(),
                         4 => self.render_remark_tab().into_any_element(),
                         _ => div().into_any_element(),
                     }),
@@ -1423,8 +1248,8 @@ impl Render for MongoFormWindow {
                         Button::new("cancel")
                             .small()
                             .label(t!("Common.cancel").to_string())
-                            .on_click(|_, window, _cx| {
-                                window.remove_window();
+                            .on_click(|_, window, cx| {
+                                let _ = one_core::window_close::close_window_for_reuse(window, cx);
                             }),
                     )
                     .child(

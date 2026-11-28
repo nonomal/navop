@@ -1,150 +1,75 @@
 use super::*;
 
 #[test]
-fn pending_host_key_confirmation_suppresses_connection_overlay() {
-    for connection_state in [
-        ConnectionState::Disconnected { error: None },
-        ConnectionState::Connecting,
-    ] {
-        assert!(!should_show_connection_overlay(&connection_state, true));
-    }
-}
-
-#[test]
-fn connection_overlay_returns_after_host_key_confirmation_finishes() {
-    for connection_state in [
-        ConnectionState::Disconnected { error: None },
-        ConnectionState::Connecting,
-    ] {
-        assert!(should_show_connection_overlay(&connection_state, false));
-    }
-    assert!(!should_show_connection_overlay(
-        &ConnectionState::Connected,
-        false
-    ));
-}
-
-#[test]
-fn disconnected_terminal_uses_a_non_blocking_status_banner() {
-    assert_eq!(
-        Some(ConnectionStatusPresentation::Banner),
-        connection_status_presentation(
-            &ConnectionState::Disconnected { error: None },
-            false,
-            false,
-            false,
-        )
-    );
-    assert_eq!(
-        Some(ConnectionStatusPresentation::Banner),
-        connection_status_presentation(&ConnectionState::Connecting, false, false, false)
-    );
-}
-
-#[test]
-fn ssh_credentials_and_mfa_keep_the_blocking_connection_dialog() {
-    assert_eq!(
-        Some(ConnectionStatusPresentation::Dialog),
-        connection_status_presentation(&ConnectionState::Connecting, false, true, false)
-    );
-    assert_eq!(
-        Some(ConnectionStatusPresentation::Dialog),
-        connection_status_presentation(&ConnectionState::Connecting, false, false, true)
-    );
-    assert_eq!(
-        Some(ConnectionStatusPresentation::Dialog),
-        connection_status_presentation(&ConnectionState::Connecting, false, true, true)
-    );
-}
-
-#[test]
-fn host_key_confirmation_and_connected_state_hide_connection_status() {
-    assert_eq!(
-        None,
-        connection_status_presentation(
-            &ConnectionState::Disconnected { error: None },
-            true,
-            true,
-            true,
-        )
-    );
-    assert_eq!(
-        None,
-        connection_status_presentation(&ConnectionState::Connected, false, true, true)
-    );
-}
-
-#[test]
-fn connection_status_rendering_does_not_restore_the_full_screen_backdrop() {
-    let source = include_str!("../connection_overlay.rs");
-
-    assert!(source.contains("render_connection_banner"));
-    assert!(source.contains("render_connection_dialog"));
-    assert!(
-        !source.contains(".bg(Hsla {"),
-        "ordinary reconnect feedback must not cover the terminal with a dark backdrop"
-    );
-}
-
-#[test]
-fn connection_error_banner_shows_scrollable_multiline_details() {
-    let source = include_str!("../connection_overlay.rs");
-    let error_block = source
-        .split(".when_some(error_msg")
-        .nth(1)
-        .expect("connection overlay should render an error block");
-
-    assert!(
-        error_block.contains(".whitespace_normal()"),
-        "SSH error details should wrap instead of staying on one line"
-    );
-    assert!(
-        error_block.contains(".overflow_scrollbar()"),
-        "long SSH error details, including unbroken tokens, should remain inspectable"
-    );
-    assert!(
-        error_block.contains(".max_h(px("),
-        "the scrollable SSH error area should have a bounded height"
-    );
-    assert!(
-        !error_block.contains(".truncate()"),
-        "SSH error details must not be visually truncated"
-    );
-}
-
-#[test]
-fn reconnect_success_reports_that_a_new_remote_shell_was_opened() {
+fn connection_status_renders_inline_notices_instead_of_overlays() {
+    let render_surface = include_str!("../render_surface.rs");
     let terminal_events = include_str!("../terminal_events.rs");
+
+    assert!(
+        !render_surface.contains("render_connection_banner")
+            && !render_surface.contains("render_connection_dialog"),
+        "connection status must not render floating overlay cards anymore"
+    );
+    assert!(terminal_events.contains("fn emit_connection_status_notice"));
+    assert!(terminal_events.contains("inject_system_message"));
+}
+
+#[test]
+fn disconnected_notice_invites_enter_to_reconnect() {
     let locales = include_str!("../../../locales/terminal_view.yml");
 
-    assert!(terminal_events.contains("SshSession.reconnected_new_shell"));
-    assert!(locales.contains("reconnected_new_shell:"));
-    assert!(locales.contains("已重新连接并打开新的远端 Shell"));
+    assert!(locales.contains("press_enter_to_reconnect:"));
+    assert!(locales.contains("按 Enter 重新连接。"));
 }
 
 #[test]
-fn reconnect_follow_up_is_only_armed_after_an_ssh_reconnect_starts() {
-    assert_eq!(
-        (false, false),
-        reconnect_follow_up_state(false, TerminalConnectionKind::Ssh)
+fn credential_capture_intercepts_input_before_the_pty_write_path() {
+    let text_input = include_str!("../text_input.rs");
+    let clipboard = include_str!("../clipboard.rs");
+
+    assert!(text_input.contains("if self.credential_capture.is_some()"));
+    assert!(text_input.contains("handle_credential_capture_key_event"));
+    assert!(text_input.contains("fn try_reconnect_on_enter"));
+    assert!(clipboard.contains("if self.credential_capture.is_some()"));
+}
+
+#[test]
+fn dialog_based_credential_input_plumbing_is_removed() {
+    let view_source = include_str!("../../view.rs");
+    let terminal_events = include_str!("../terminal_events.rs");
+
+    assert!(!view_source.contains("ssh_mfa_inputs"));
+    assert!(!view_source.contains("credential_inputs"));
+    assert!(
+        !terminal_events.contains("sync_credential_inputs")
+            && !terminal_events.contains("sync_ssh_mfa_inputs"),
+        "dialog input-entity sync must be gone; capture mode replaces it"
     );
-    assert_eq!(
-        (true, false),
-        reconnect_follow_up_state(true, TerminalConnectionKind::Serial)
+}
+
+#[test]
+fn reconnect_outcome_stays_inline_in_the_terminal_grid() {
+    let terminal_events = include_str!("../terminal_events.rs");
+    let preferences = include_str!("../preferences.rs");
+
+    assert!(
+        !terminal_events.contains("push_notification"),
+        "connection lifecycle feedback must stay inline in the terminal grid"
     );
-    assert_eq!(
-        (true, true),
-        reconnect_follow_up_state(true, TerminalConnectionKind::Ssh)
+    assert!(
+        !preferences.contains("reconnect_follow_up_state")
+            && !preferences.contains("push_notification"),
+        "reconnect failures must be reported inline in English, not via floating notifications"
     );
 }
 
 #[test]
 fn initial_connecting_status_does_not_claim_that_it_is_reconnecting() {
-    let overlay = include_str!("../connection_overlay.rs");
+    let capture = include_str!("../credential_capture.rs");
     let locales = include_str!("../../../locales/terminal_view.yml");
 
-    assert!(overlay.contains("SshSession.connecting_preserves_terminal"));
-    assert!(overlay.contains("SshSession.reconnecting_preserves_terminal"));
+    assert!(capture.contains("SshSession.connecting"));
+    assert!(capture.contains("locale = \"en\""));
     assert!(locales.contains("connecting_preserves_terminal:"));
 }
 
@@ -336,7 +261,12 @@ fn terminal_render_owns_internal_tool_dock_regions() {
     assert!(render_source.contains("terminal-tool-dock-bottom"));
     assert!(render_source.contains("terminal-tool-dock-toolbar"));
     assert!(render_source.contains(".child(self.sidebar_toolbar.clone())"));
-    assert!(render_source.contains("right_tool_region_width(&layout, sidebar_size)"));
+    // 右栏宽度必须按“合并后的边”算：只被扩展面板占用时也要留出面板宽度。
+    assert!(
+        render_source
+            .contains("let has_right = layout.has_right() || extension_layout.has_right();")
+    );
+    assert!(render_source.contains("sidebar_size + TOOLBAR_WIDTH"));
 }
 
 #[test]
@@ -422,18 +352,31 @@ fn terminal_command_bar_is_only_rendered_for_live_terminal_input() {
 }
 
 #[test]
-fn terminal_recording_controls_live_in_the_command_bar() {
-    let command_bar_source = include_str!("../command_bar/recording_render.rs");
+fn terminal_recording_controls_live_in_the_pane_tool() {
+    let recording_source = include_str!("../recording_controls.rs");
+    let pane_tool_source = include_str!("../../workspace/pane_tool.rs");
     let command_bar_layout_source = include_str!("../command_bar/render.rs");
     let footer_source = include_str!("../recording_playback_render.rs");
 
-    assert!(command_bar_layout_source.contains("render_recording_button"));
-    assert!(command_bar_layout_source.contains("render_recording_controls"));
-    assert!(command_bar_source.contains("terminal-command-recording\""));
-    assert!(command_bar_source.contains("terminal-command-recording-start"));
-    assert!(command_bar_source.contains("terminal-command-recording-pause"));
-    assert!(command_bar_source.contains("terminal-command-recording-resume"));
-    assert!(command_bar_source.contains("terminal-command-recording-stop"));
+    assert!(pane_tool_source.contains("render_recording_button"));
+    assert!(pane_tool_source.contains("recording_tool_visible"));
+    assert!(
+        pane_tool_source.contains("terminal_show_pane_toolbar"),
+        "pane floating toolbar must honor the settings switch"
+    );
+    assert!(!command_bar_layout_source.contains("render_recording_button"));
+    assert!(!command_bar_layout_source.contains("render_recording_controls"));
+    for button_id in [
+        "terminal-pane-recording-start",
+        "terminal-pane-recording-pause",
+        "terminal-pane-recording-resume",
+        "terminal-pane-recording-stop",
+    ] {
+        assert!(
+            recording_source.contains(button_id),
+            "录制弹层按钮应挂在 pane 悬浮工具条下：`{button_id}`"
+        );
+    }
     assert!(!footer_source.contains("self.render_recording_footer(cx)"));
 }
 
@@ -461,6 +404,22 @@ fn terminal_command_bar_sits_with_primary_content_and_playback_keeps_its_footer(
     assert!(command_bar < primary_content);
     assert!(primary_content < playback_footer);
     assert!(playback_footer < bottom_tool);
+}
+
+#[test]
+fn zmodem_progress_uses_only_the_global_background_task_panel() {
+    let view_source = include_str!("../../view.rs");
+    let render_source = include_str!("../render_layout.rs");
+    let event_source = include_str!("../terminal_events.rs");
+    let background_task_source = include_str!("../background_tasks.rs");
+
+    assert!(!view_source.contains("mod zmodem_progress;"));
+    assert!(!render_source.contains("render_zmodem_progress"));
+    assert!(event_source.contains("self.sync_zmodem_background_task(None, cx);"));
+    assert!(event_source.contains("self.sync_zmodem_background_task(Some(progress.clone()), cx);"));
+    assert!(event_source.contains("self.finish_zmodem_background_task("));
+    assert!(event_source.contains("progress.clone(),"));
+    assert!(background_task_source.contains(r#"BackgroundTaskSpec::new("zmodem-transfer""#));
 }
 
 #[test]
@@ -528,11 +487,11 @@ fn clipped_terminal_surface_uses_the_visible_width_for_grid_columns() {
         Bounds::new(Point::new(px(12.0), px(12.0)), size(px(800.0), px(380.0)))
     );
     assert_eq!(
-        terminal_grid_size(viewport_bounds.size, px(10.0), px(20.0)),
+        terminal_grid_size(viewport_bounds.size, px(0.0), px(10.0), px(20.0)),
         (80, 19)
     );
     assert_eq!(
-        terminal_grid_size(surface_bounds.size, px(10.0), px(20.0)),
+        terminal_grid_size(surface_bounds.size, px(0.0), px(10.0), px(20.0)),
         (100, 21),
         "the unclipped surface would tell the PTY to wrap twenty columns too late"
     );
@@ -553,14 +512,17 @@ fn terminal_viewport_bounds_preserves_the_grid_origin_when_clipped() {
     let empty = terminal_viewport_bounds(surface_bounds, disjoint_mask);
     assert_eq!(empty.origin, surface_bounds.origin);
     assert_eq!(empty.size, size(px(0.0), px(0.0)));
-    assert_eq!(terminal_grid_size(empty.size, px(10.0), px(20.0)), (1, 1));
+    assert_eq!(
+        terminal_grid_size(empty.size, px(0.0), px(10.0), px(20.0)),
+        (1, 1)
+    );
 }
 
 #[test]
 fn command_bar_recording_controls_are_pane_private_and_use_safe_terminal_apis() {
     let view_source = include_str!("../../view.rs");
     let recording_source = include_str!("../recording_footer.rs");
-    let command_bar_source = include_str!("../command_bar/recording_render.rs");
+    let recording_controls_source = include_str!("../recording_controls.rs");
     let event_source = include_str!("../command_bar_events.rs");
     let render_source = include_str!("../render_layout.rs");
 
@@ -579,14 +541,21 @@ fn command_bar_recording_controls_are_pane_private_and_use_safe_terminal_apis() 
     assert!(recording_source.contains(".pause_recording()"));
     assert!(recording_source.contains(".resume_recording()"));
     assert!(recording_source.contains(".stop_recording()"));
-    assert!(command_bar_source.contains("TerminalCommandBarEvent::StartRecording"));
-    assert!(command_bar_source.contains("TerminalCommandBarEvent::PauseRecording"));
-    assert!(command_bar_source.contains("TerminalCommandBarEvent::ResumeRecording"));
-    assert!(command_bar_source.contains("TerminalCommandBarEvent::StopRecording"));
-    assert!(event_source.contains("self.request_recording_start(cx)"));
-    assert!(event_source.contains("self.request_recording_pause(cx)"));
-    assert!(event_source.contains("self.request_recording_resume(cx)"));
-    assert!(event_source.contains("self.request_recording_stop(cx)"));
+    for direct_call in [
+        "this.request_recording_start(cx)",
+        "this.request_recording_pause(cx)",
+        "this.request_recording_resume(cx)",
+        "this.request_recording_stop(cx)",
+    ] {
+        assert!(
+            recording_controls_source.contains(direct_call),
+            "录制按钮应直接调用终端 API，不再绕命令栏事件：`{direct_call}`"
+        );
+    }
+    assert!(!event_source.contains("TerminalCommandBarEvent::StartRecording"));
+    assert!(!event_source.contains("TerminalCommandBarEvent::PauseRecording"));
+    assert!(!event_source.contains("TerminalCommandBarEvent::ResumeRecording"));
+    assert!(!event_source.contains("TerminalCommandBarEvent::StopRecording"));
 
     for action_handler in [
         ".on_action(cx.listener(Self::start_recording_action))",
@@ -599,14 +568,14 @@ fn command_bar_recording_controls_are_pane_private_and_use_safe_terminal_apis() 
 }
 
 #[test]
-fn command_bar_discloses_output_only_capture_and_visible_failures() {
-    let command_bar_source = include_str!("../command_bar/recording_render.rs");
+fn recording_popover_discloses_output_only_capture_and_visible_failures() {
+    let recording_source = include_str!("../recording_controls.rs");
 
-    assert!(command_bar_source.contains("TerminalRecording.output_only"));
-    assert!(command_bar_source.contains("TerminalRecording.input_included"));
-    assert!(command_bar_source.contains("recording_snapshot_failure(&snapshot)"));
-    assert!(command_bar_source.contains("recording_control_error"));
-    assert!(command_bar_source.contains("cx.theme().danger"));
+    assert!(recording_source.contains("TerminalRecording.output_only"));
+    assert!(recording_source.contains("TerminalRecording.input_included"));
+    assert!(recording_source.contains("recording_snapshot_failure(&snapshot)"));
+    assert!(recording_source.contains("recording_control_error"));
+    assert!(recording_source.contains("cx.theme().danger"));
 }
 
 #[test]
@@ -765,10 +734,22 @@ fn terminal_command_bar_keeps_oxideterm_keyboard_and_overlay_contracts() {
     for key in ["\"tab\"", "\"escape\""] {
         assert!(interaction_source.contains(key));
     }
-    assert!(
-        render_source.contains(".vertical_navigation(false)"),
-        "command input must delegate Up/Down instead of consuming them as cursor movement"
-    );
+    // The externalized gpui-component Input no longer exposes `vertical_navigation`;
+    // Up/Down are delegated to history navigation through MoveUp/MoveDown actions
+    // bound on the bar below. handle_key_down must therefore never consume the
+    // arrow keys as cursor movement.
+    let key_down_body = interaction_source
+        .split("fn handle_key_down")
+        .nth(1)
+        .and_then(|source| source.split("fn input_has_focus").next())
+        .expect("handle_key_down body");
+    for key in ["\"arrowup\"", "\"arrowdown\""] {
+        assert!(
+            !key_down_body.contains(key),
+            "command input must delegate Up/Down to history navigation instead of consuming them \
+             as cursor movement"
+        );
+    }
     assert!(render_source.contains(".on_action(cx.listener(Self::handle_history_previous))"));
     assert!(render_source.contains(".on_action(cx.listener(Self::handle_history_next))"));
     assert!(interaction_source.contains("fn handle_history_previous"));
@@ -788,7 +769,6 @@ fn terminal_command_bar_keeps_oxideterm_keyboard_and_overlay_contracts() {
         .expect("refresh suggestions implementation should exist");
     assert!(refresh.contains("build_command_suggestions"));
     assert!(refresh.contains("command_inline_suffix"));
-    assert!(refresh.contains("set_inline_completion_text"));
     assert!(!refresh.contains("reset_overlays"));
     assert!(render_source.contains("toggle_collapsed"));
     assert!(interaction_source.contains("TerminalCommandBarEvent::FocusTerminal"));
@@ -796,7 +776,48 @@ fn terminal_command_bar_keeps_oxideterm_keyboard_and_overlay_contracts() {
     assert!(interaction_source.contains("collapsed: true"));
     assert!(render_source.contains("COMMAND_BAR_INPUT_MIN_HEIGHT: f32 = 80.0"));
     assert!(render_source.contains("fn popover_bottom_offset(&self) -> f32"));
-    assert!(render_source.contains("self.input_height + COMMAND_BAR_POPOVER_GAP"));
+    assert!(
+        render_source.contains("popover_offset_for(self.collapsed, self.input_height)"),
+        "弹层偏移必须按命令栏主体高度计算（折叠行即快捷指令栏，不再额外占高）"
+    );
+    assert!(render_source.contains("body_height + COMMAND_BAR_POPOVER_GAP"));
+    // 折叠态不能展示输入框按键提示（输入框此时不可见，用户会误以为是终端自身的提示）；
+    // 展开态的按键说明由输入框 placeholder 承担，不另起一行，避免与 placeholder 重复。
+    let toolbar = render_source
+        .split("fn render_toolbar")
+        .nth(1)
+        .and_then(|source| source.split("fn render_quick_command_icon_button").next())
+        .expect("collapsed toolbar should exist");
+    assert!(toolbar.contains("self.render_quick_command_chips(cx)"));
+    let chips_position = toolbar
+        .find("self.render_quick_command_chips(cx)")
+        .expect("pinned chips should render in the collapsed row");
+    let quick_position = toolbar
+        .find("self.render_quick_command_icon_button(cx)")
+        .expect("quick-command entry should sit on the right side");
+    let toggle_position = toolbar
+        .find("self.render_command_input_toggle_button(cx)")
+        .expect("command-input toggle should sit on the right side");
+    assert!(chips_position < quick_position);
+    assert!(quick_position < toggle_position);
+    assert!(!render_source.contains("TerminalCommandBar.collapsed_hint"));
+    assert!(!render_source.contains("TerminalCommandBar.keyboard_hint"));
+    assert!(!render_source.contains("render_expanded_hint"));
+    let command_bar_locale = include_str!("../../../locales/terminal_view.yml")
+        .split("\nTerminalCommandBar:")
+        .nth(1)
+        .expect("command bar locale section should exist");
+    let placeholder = command_bar_locale
+        .split("  placeholder:")
+        .nth(1)
+        .and_then(|source| source.split("  search_quick_commands:").next())
+        .expect("command bar placeholder should exist");
+    for key in ["↑/↓", "Tab", "Enter", "Shift+Enter"] {
+        assert!(
+            placeholder.contains(key),
+            "expanded-state key hint must live in the command bar placeholder"
+        );
+    }
     assert!(render_source.contains("struct CommandBarResize {"));
     assert!(render_source.contains("entity_id: EntityId"));
     assert!(render_source.contains("initial_height: f32"));
@@ -814,7 +835,7 @@ fn terminal_command_bar_keeps_oxideterm_keyboard_and_overlay_contracts() {
         "hover must not change the command-bar grip height or cause a geometry jump"
     );
     assert!(render_source.contains("cx.theme().drag_border"));
-    assert!(render_source.contains("Input::new(&self.input_state)"));
+    assert!(render_source.contains("Textarea::new(&self.input_state)"));
     assert!(!render_source.contains(".h_full()"));
     assert!(render_source.contains(".h(px(self.input_height))"));
     assert!(render_source.contains("drag.initial_height + delta"));
@@ -823,26 +844,29 @@ fn terminal_command_bar_keeps_oxideterm_keyboard_and_overlay_contracts() {
     assert!(render_source.contains("initial_y - event.event.position.y"));
     assert!(!render_source.contains("event.bounds.center().y"));
     assert!(render_source.contains("if drag.entity_id != cx.entity_id()"));
-    assert!(render_source.contains("with_size(Size::Medium)"));
+    assert!(
+        include_str!("../command_bar/quick_render_list.rs").contains("with_size(Size::Medium)"),
+        "the quick-command empty state icon must stay Medium-sized"
+    );
     let expanded_row = render_source
         .split("fn render_input_row")
         .nth(1)
         .and_then(|source| source.split("impl Render for TerminalCommandBar").next())
         .expect("expanded command input row should exist");
-    let terminal_toggle = render_source
-        .split("fn render_terminal_toggle_button")
+    let input_toggle = render_source
+        .split("fn render_command_input_toggle_button")
         .nth(1)
         .and_then(|source| source.split("fn render_quick_command_button").next())
-        .expect("terminal toggle button should exist");
-    assert!(terminal_toggle.contains("terminal-command-terminal-toggle"));
-    assert!(terminal_toggle.contains("IconName::SquareTerminal"));
-    assert!(terminal_toggle.contains("IconName::ChevronUp"));
-    assert!(terminal_toggle.contains("IconName::ChevronDown"));
-    assert!(!terminal_toggle.contains("self.target_label(cx)"));
-    assert!(terminal_toggle.contains("when(!self.collapsed"));
+        .expect("command input toggle button should exist");
+    assert!(input_toggle.contains("terminal-command-input-toggle"));
+    assert!(input_toggle.contains("IconName::SquareTerminal"));
+    assert!(input_toggle.contains("IconName::ChevronUp"));
+    assert!(input_toggle.contains("IconName::ChevronDown"));
+    assert!(!input_toggle.contains("self.target_label(cx)"));
+    assert!(input_toggle.contains(".selected(!self.collapsed)"));
     assert!(render_source.contains("this.toggle_collapsed(window, cx)"));
     assert!(expanded_row.contains("self.render_expanded_actions(cx)"));
-    assert!(expanded_row.contains("self.render_terminal_toggle_button(cx)"));
+    assert!(!expanded_row.contains("self.render_command_input_toggle_button(cx)"));
     assert!(!expanded_row.contains("IconName::ChevronRight"));
     assert!(!render_source.contains("terminal-command-collapse-toggle-expanded"));
     assert!(!render_source.contains("terminal-command-collapse-toggle\""));
@@ -852,18 +876,14 @@ fn terminal_command_bar_keeps_oxideterm_keyboard_and_overlay_contracts() {
     assert!(expanded_row.contains(".flex_shrink_0()"));
     assert!(!expanded_row.contains(".absolute()"));
     assert!(!render_source.contains("COMMAND_BAR_ACTIONS_WIDTH"));
-    let terminal_toggle_position = expanded_row
-        .find("self.render_terminal_toggle_button(cx)")
-        .expect("terminal toggle should render in the expanded row");
     let input_position = expanded_row
-        .find("Input::new(&self.input_state)")
+        .find("Textarea::new(&self.input_state)")
         .expect("command input should render in the expanded row");
     let actions_position = expanded_row
         .find("self.render_expanded_actions(cx)")
         .expect("expanded actions should render in the expanded row");
-    assert!(terminal_toggle_position < input_position);
     assert!(input_position < actions_position);
-    assert!(render_source.contains("child(self.render_quick_command_button(cx))"));
+    assert!(render_source.contains("child(self.render_quick_command_icon_button(cx))"));
     assert!(render_source.contains("when(self.quick_commands_open"));
     let choose_quick_command = quick_interaction_source
         .split("pub(super) fn choose_command")
@@ -892,7 +912,7 @@ fn terminal_command_bar_keeps_oxideterm_keyboard_and_overlay_contracts() {
     assert!(quick_source.contains("group_quick_commands"));
     assert!(quick_source.contains("bottom(px(self.popover_bottom_offset()))"));
     assert!(quick_source.contains("relative(0.96)"));
-    assert!(!quick_source.contains("on_scroll_wheel"));
+    assert!(!quick_source.contains("on_scroll"));
     assert!(!quick_source.contains("on_mouse_down(MouseButton::Left"));
     assert!(quick_source.contains("on_mouse_down_out"));
     assert!(quick_source.contains("window.defer(cx"));
@@ -911,19 +931,19 @@ fn terminal_command_bar_keeps_oxideterm_keyboard_and_overlay_contracts() {
             .contains("vertical_scrollbar(&self.quick_group_scroll_handle)")
     );
 
-    let recording_source = include_str!("../command_bar/recording_render.rs");
-    let command_bar_state_source = include_str!("../command_bar/mod.rs");
-    assert!(command_bar_state_source.contains("recording_controls_open: bool"));
-    assert!(render_source.contains("self.render_recording_button(cx)"));
-    assert!(render_source.contains("when(self.recording_controls_open"));
-    assert!(recording_source.contains("terminal-command-recording\""));
-    assert!(recording_source.contains("TerminalRecording.control"));
+    let recording_source = include_str!("../recording_controls.rs");
+    let view_source = include_str!("../../view.rs");
+    let pane_tool_source = include_str!("../../workspace/pane_tool.rs");
+    let pane_render_source = include_str!("../../workspace/render.rs");
+    assert!(view_source.contains("recording_controls_open: bool"));
+    assert!(pane_tool_source.contains("self.render_recording_button(pane_id, pane, cx)"));
+    assert!(pane_render_source.contains("recording_controls_open()"));
+    assert!(pane_render_source.contains("render_recording_popover(cx)"));
+    assert!(recording_source.contains("RECORDING_POPOVER_WIDTH"));
+    assert!(recording_source.contains("state.status.label()"));
     assert!(recording_source.contains("toggle_recording_controls"));
-    assert!(recording_source.contains("render_recording_controls"));
-    assert!(recording_source.contains("bottom(px(self.popover_bottom_offset()))"));
     assert!(recording_source.contains("relative(0.96)"));
     assert!(recording_source.contains("on_mouse_down_out"));
-    assert!(recording_source.contains("window.defer(cx"));
 }
 
 #[test]
@@ -960,4 +980,51 @@ fn terminal_render_uses_cached_font_metrics() {
 
     assert!(metric_source.contains("fn refresh_terminal_font_metrics("));
     assert!(!render_setup.contains("cx.text_system().all_font_names()"));
+}
+
+/// 内嵌 dock 的拖动换算同样必须使用 dock 根元素的真实 bounds,
+/// 不能用 `window.bounds()`(嵌入面板时原点/尺寸都不是 dock 的)。
+#[test]
+fn embedded_sidebar_resize_uses_dock_bounds_not_window_bounds() {
+    let render_layout = include_str!("../render_layout.rs");
+    let resize_event_handler = include_str!("../resize_event_handler.rs");
+
+    assert!(
+        render_layout.contains(".on_prepaint(move |bounds, _, cx|"),
+        "tool dock root must capture its own bounds via on_prepaint"
+    );
+    assert!(
+        render_layout.contains("view.view_bounds = bounds"),
+        "tool dock root prepaint must write view_bounds"
+    );
+    assert!(
+        !resize_event_handler.contains("window.bounds()"),
+        "resize event handler must not derive view bounds from the window"
+    );
+}
+
+#[test]
+fn workspace_mode_renders_extension_panels_in_free_edges() {
+    let layout = include_str!("../../workspace/layout.rs");
+
+    // 工作区分屏里扩展面板要跟内嵌模式同一套「内建优先、扩展补空边」规则，
+    // 否则把终端弹成独立窗格后扩展面板会静默消失。
+    assert!(layout.contains("extension_layout.left.clone()"));
+    assert!(layout.contains("extension_layout.right.clone()"));
+    assert!(layout.contains("extension_layout.bottom.clone()"));
+    assert!(layout.contains("self.render_extension_tool_panel("));
+    assert!(layout.contains("layout.right.is_some() || extension_layout.right.is_some()"));
+}
+
+#[test]
+fn extension_panel_frame_is_shared_by_both_render_modes() {
+    let frame = include_str!("../../sidebar/tool_dock.rs");
+    assert!(frame.contains("pub(crate) fn render_extension_tool_panel_frame"));
+    assert!(frame.contains("sidebar.move_extension_panel(&id, target, cx)"));
+    assert!(frame.contains("sidebar.close_extension_panel(&remove_id, cx)"));
+
+    assert!(include_str!("../tool_dock.rs").contains("render_extension_tool_panel_frame"));
+    assert!(
+        include_str!("../../workspace/render.rs").contains("render_extension_tool_panel_frame")
+    );
 }

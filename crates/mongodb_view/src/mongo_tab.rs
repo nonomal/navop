@@ -8,9 +8,8 @@ use gpui::{
     InteractiveElement, IntoElement, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
     Render, SharedString, Style, Styled, Subscription, Task, Window, div, px,
 };
-use gpui_component::{
-    ActiveTheme, BrandIcon, ElementExt as _, Icon, IconName, IconSize, Sizable, h_flex,
-};
+use gpui_component::{ActiveTheme, ElementExt as _, Icon, Sizable, h_flex};
+use one_assets::IconName;
 use one_core::gpui_tokio::Tokio;
 use one_core::sidebar_contribution::{
     SidebarContribution, SidebarPanelChrome, SidebarPanelId, SidebarPanelPolicy, SidebarPanelSize,
@@ -18,6 +17,7 @@ use one_core::sidebar_contribution::{
 };
 use one_core::storage::{ActiveConnections, StoredConnection, Workspace};
 use one_core::tab_container::{TabContainer, TabContent, TabContentEvent, TabItem};
+use one_ui::IconSize;
 use one_ui::resize_handle::{HandlePlacement, ResizePanel, resize_handle};
 use tracing::warn;
 
@@ -109,7 +109,8 @@ impl MongoTabView {
         cx: &mut Context<Self>,
     ) -> Self {
         let tree_view = cx.new(|cx| MongoTreeView::new_with_connections(&connections, window, cx));
-        let tab_container = cx.new(|cx| TabContainer::new(window, cx));
+        let tab_container =
+            cx.new(|cx| TabContainer::new(window, cx).with_background_task_panel(false));
         let collection_view = cx.new(|cx| CollectionView::new(window, cx));
         let sidebar =
             cx.new(|cx| MongoSidebar::new(connections.clone(), active_connection_id, window, cx));
@@ -180,6 +181,18 @@ impl MongoTabView {
     pub fn with_external_sidebar(mut self) -> Self {
         self.sidebar_render_mode = MongoSidebarRenderMode::External;
         self
+    }
+
+    pub fn set_external_sidebar(&mut self, external: bool, cx: &mut Context<Self>) {
+        let mode = if external {
+            MongoSidebarRenderMode::External
+        } else {
+            MongoSidebarRenderMode::Embedded
+        };
+        if self.sidebar_render_mode != mode {
+            self.sidebar_render_mode = mode;
+            cx.notify();
+        }
     }
 
     fn active_connection(&self) -> Option<&StoredConnection> {
@@ -278,6 +291,10 @@ impl Focusable for MongoTabView {
 impl EventEmitter<TabContentEvent> for MongoTabView {}
 
 impl TabContent for MongoTabView {
+    fn set_external_primary_sidebar(&mut self, external: bool, cx: &mut Context<Self>) {
+        self.set_external_sidebar(external, cx);
+    }
+
     fn content_key(&self) -> &'static str {
         "MongoDB"
     }
@@ -302,9 +319,9 @@ impl TabContent for MongoTabView {
             )
         } else {
             Some(
-                BrandIcon::new(IconName::MongoDB)
+                Icon::new(IconName::MongoDB)
                     .with_size(IconSize::Medium)
-                    .into_icon(),
+                    .color(),
             )
         }
     }

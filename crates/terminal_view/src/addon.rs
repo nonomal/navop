@@ -13,6 +13,7 @@ use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex, mpsc};
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -26,7 +27,7 @@ const CWD_ENTRY_CACHE_LIMIT: usize = 2_000;
 // ============================================================================
 
 /// Cell decoration type - defines how to decorate terminal cells
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum CellDecoration {
     /// Background color decoration
     Background {
@@ -64,7 +65,7 @@ impl CellDecoration {
 }
 
 /// Decoration span - defines where a decoration applies
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DecorationSpan {
     pub line: usize,             // Screen line number
     pub col_range: Range<usize>, // Column range
@@ -125,12 +126,26 @@ pub struct HoverUpdate {
     pub exclusive: bool,
 }
 
+/// 终端 damage 提示：告诉 addon 本帧哪些屏幕行发生了变化。
+///
+/// 行号是视口（屏幕）行索引，与 `RenderCache` 增量重建使用的坐标一致；
+/// 滚动、resize 等整屏变化统一上报 [`TerminalDamageHint::Full`]。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TerminalDamageHint {
+    /// 全部可见行都可能已变化。
+    Full,
+    /// 只有这些屏幕行发生了变化。
+    Partial(Vec<usize>),
+}
+
 pub struct TerminalAddonFrameContext<'a> {
     pub term: &'a Term<GpuiEventProxy>,
     pub visible_lines: Range<usize>,
     pub display_offset: usize,
     pub is_local: bool,
     pub base_dir: Option<&'a Path>,
+    /// 本帧 damage 快照；由渲染层在分发前统一采集（不消费、不复位 damage）。
+    pub damage: TerminalDamageHint,
 }
 
 // ============================================================================
@@ -327,9 +342,15 @@ impl AddonManager {
 
         for id in &self.load_order {
             if let Some(addon) = self.addons.get_mut(id) {
+                if exclusive_id.is_some() {
+                    // 前序独占 addon（如 WebLinksAddon）已命中，直接短路后续 addon，
+                    // 避免 FilePathAddon 在 UI 线程对 URL 子串做无效的文件系统探测。
+                    changed |= addon.clear_hover();
+                    continue;
+                }
                 let update = addon.on_mouse_move(context);
                 changed |= update.changed;
-                if update.hovered && update.exclusive && exclusive_id.is_none() {
+                if update.hovered && update.exclusive {
                     exclusive_id = Some(*id);
                 }
             }
@@ -338,7 +359,7 @@ impl AddonManager {
         if let Some(exclusive_id) = exclusive_id {
             for id in &self.load_order {
                 if *id == exclusive_id {
-                    continue;
+                    break;
                 }
                 if let Some(addon) = self.addons.get_mut(id) {
                     changed |= addon.clear_hover();
@@ -599,12 +620,102 @@ impl TerminalAddon for WebLinksAddon {
     }
 }
 
+/// 日志与终端搜索的匹配选项。普通搜索默认按字面文本、忽略大小写。
+///
+/// `whole_word` 只在字面模式生效：正则模式下边界由用户自己写（搜索条也会
+/// 把 `W` 置灰），这里不会悄悄改写用户的正则。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TerminalSearchOptions {
+    pub(crate) match_case: bool,
+    pub(crate) whole_word: bool,
+    pub(crate) regex: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TerminalSearchToggle {
+    MatchCase,
+    WholeWord,
+    Regex,
+}
+
+impl TerminalSearchOptions {
+    pub(crate) fn is_on(self, toggle: TerminalSearchToggle) -> bool {
+        match toggle {
+            TerminalSearchToggle::MatchCase => self.match_case,
+            TerminalSearchToggle::WholeWord => self.whole_word,
+            TerminalSearchToggle::Regex => self.regex,
+        }
+    }
+
+    pub(crate) fn toggled(self, toggle: TerminalSearchToggle) -> Self {
+        let mut next = self;
+        match toggle {
+            TerminalSearchToggle::MatchCase => next.match_case = !self.match_case,
+            TerminalSearchToggle::WholeWord => next.whole_word = !self.whole_word,
+            TerminalSearchToggle::Regex => next.regex = !self.regex,
+        }
+        next
+    }
+}
+
+/// 字面搜索的正则源码：转义后按需补整词边界。
+///
+/// 终端搜索走 alacritty 的字节级 regex（unicode 关闭），`(?-u:\b)` 只认
+/// ASCII 词字符。因此边界只在「模式首/尾确实是 ASCII 词字符」的那一侧添加：
+/// 无条件包裹会让 `中文`、`-flag` 这类模式永远匹配不到。
+fn literal_search_source(pattern: &str, escaped: String, whole_word: bool) -> String {
+    fn is_ascii_word(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || byte == b'_'
+    }
+
+    if !whole_word {
+        return escaped;
+    }
+    let left = pattern
+        .as_bytes()
+        .first()
+        .is_some_and(|byte| is_ascii_word(*byte));
+    let right = pattern
+        .as_bytes()
+        .last()
+        .is_some_and(|byte| is_ascii_word(*byte));
+    match (left, right) {
+        (true, true) => format!(r"(?-u:\b)(?:{escaped})(?-u:\b)"),
+        (true, false) => format!(r"(?-u:\b)(?:{escaped})"),
+        (false, true) => format!(r"(?:{escaped})(?-u:\b)"),
+        (false, false) => escaped,
+    }
+}
+
+fn compile_terminal_search_pattern(
+    pattern: &str,
+    options: TerminalSearchOptions,
+) -> Result<Option<RegexSearch>, regex::Error> {
+    if pattern.is_empty() {
+        return Ok(None);
+    }
+    let source = if options.regex {
+        pattern.to_string()
+    } else {
+        literal_search_source(pattern, regex::escape(pattern), options.whole_word)
+    };
+    let source = if options.match_case {
+        format!("(?-i){source}")
+    } else {
+        format!("(?i){source}")
+    };
+    RegexSearch::new(&source)
+        .map(Some)
+        .map_err(|error| regex::Error::Syntax(error.to_string()))
+}
+
 /// Search Addon - Text search functionality
 pub struct SearchAddon {
     regex: Option<RegexSearch>,
     current_match: Option<RangeInclusive<AlacPoint>>,
     visible_decorations: Vec<DecorationSpan>,
     pattern: String,
+    options: TerminalSearchOptions,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -617,6 +728,7 @@ pub(crate) struct TerminalSearchRequest {
     pub(crate) regex: RegexSearch,
     pub(crate) current_match: Option<RangeInclusive<AlacPoint>>,
     pub(crate) pattern: String,
+    pub(crate) options: TerminalSearchOptions,
 }
 
 pub(crate) fn find_terminal_search_match(
@@ -658,25 +770,38 @@ impl SearchAddon {
             current_match: None,
             visible_decorations: Vec::new(),
             pattern: String::new(),
+            options: TerminalSearchOptions::default(),
         }
     }
 
     /// Set search pattern
     pub fn set_pattern(&mut self, pattern: &str) -> Result<(), regex::Error> {
-        if pattern.is_empty() {
-            self.regex = None;
-            self.current_match = None;
-            self.visible_decorations.clear();
-            self.pattern.clear();
-            return Ok(());
-        }
+        self.pattern = pattern.to_string();
+        self.rebuild()
+    }
 
-        let regex = RegexSearch::new(pattern).map_err(|e| regex::Error::Syntax(e.to_string()))?;
-        self.regex = Some(regex);
+    pub(crate) fn set_options(
+        &mut self,
+        options: TerminalSearchOptions,
+    ) -> Result<(), regex::Error> {
+        self.options = options;
+        self.rebuild()
+    }
+
+    fn rebuild(&mut self) -> Result<(), regex::Error> {
+        self.regex = None;
         self.current_match = None;
         self.visible_decorations.clear();
-        self.pattern = pattern.to_string();
+        self.regex = compile_terminal_search_pattern(&self.pattern, self.options)?;
         Ok(())
+    }
+
+    pub(crate) fn options(&self) -> TerminalSearchOptions {
+        self.options
+    }
+
+    pub(crate) fn has_invalid_regex(&self) -> bool {
+        self.options.regex && !self.pattern.is_empty() && self.regex.is_none()
     }
 
     /// Get current pattern
@@ -694,16 +819,21 @@ impl SearchAddon {
             regex: self.regex.clone()?,
             current_match: self.current_match.clone(),
             pattern: self.pattern.clone(),
+            options: self.options,
         })
     }
 
     pub(crate) fn apply_search_result(
         &mut self,
         pattern: &str,
+        options: TerminalSearchOptions,
         previous_match: &Option<RangeInclusive<AlacPoint>>,
         result: Option<RangeInclusive<AlacPoint>>,
     ) -> bool {
-        if self.pattern != pattern || &self.current_match != previous_match {
+        if self.pattern != pattern
+            || self.options != options
+            || &self.current_match != previous_match
+        {
             return false;
         }
         let Some(result) = result else {
@@ -906,6 +1036,11 @@ fn search_match_decorations(
 pub struct CustomHighlightAddon {
     compiled_rules: Vec<CompiledHighlightRule>,
     cached_matches: Vec<CustomHighlightMatch>,
+    /// 上一帧的视口几何 (display_offset, columns, screen_lines)；
+    /// 几何变化时行内容整体移位，必须全量重扫。
+    last_geometry: Option<(usize, usize, usize)>,
+    /// 诊断/测试用：累计重扫的屏幕行数。
+    scanned_lines: u64,
 }
 
 impl CustomHighlightAddon {
@@ -913,12 +1048,16 @@ impl CustomHighlightAddon {
         Self {
             compiled_rules: Vec::new(),
             cached_matches: Vec::new(),
+            last_geometry: None,
+            scanned_lines: 0,
         }
     }
 
     pub fn set_rules(&mut self, rules: &[TerminalHighlightRule]) {
         self.compiled_rules = compile_custom_highlight_rules(rules);
         self.cached_matches.clear();
+        // 规则变化后所有行的缓存匹配都不可信，下一帧强制全量重扫。
+        self.last_geometry = None;
     }
 
     fn detect_matches_in_line(&self, line_text: &str, line: usize) -> Vec<CustomHighlightMatch> {
@@ -975,41 +1114,66 @@ impl TerminalAddon for CustomHighlightAddon {
         "custom_highlights"
     }
 
+    /// 增量扫描：只重扫本帧 damage 覆盖的屏幕行，其余行沿用缓存匹配。
+    ///
+    /// 之前的实现每帧清空并重扫全部可见行（逐 cell 拼串 + 全部规则正则），
+    /// 在内置高亮规则常驻命中的情况下，每次重绘都是一次全网格扫描。
     fn on_frame(&mut self, context: &TerminalAddonFrameContext) {
-        self.cached_matches.clear();
         if self.compiled_rules.is_empty() {
+            self.cached_matches.clear();
+            self.last_geometry = None;
             return;
         }
 
         let term = context.term;
-        let content = term.renderable_content();
-        let display_offset = content.display_offset;
-        let mut seen_lines = std::collections::HashSet::new();
+        let display_offset = context.display_offset;
+        let columns = term.columns();
+        let screen_lines = term.screen_lines();
+        let geometry = (display_offset, columns, screen_lines);
+        let geometry_changed = self.last_geometry != Some(geometry);
+        self.last_geometry = Some(geometry);
 
-        for cell in content.display_iter {
-            let screen_line = cell.point.line.0 + display_offset as i32;
-            if screen_line < 0 {
-                continue;
+        let scan_lines: Vec<usize> = match (&context.damage, geometry_changed) {
+            (TerminalDamageHint::Full, _) | (_, true) => (0..screen_lines).collect(),
+            (TerminalDamageHint::Partial(damaged), false) => {
+                let mut dirty: Vec<usize> = damaged
+                    .iter()
+                    .copied()
+                    .filter(|line| context.visible_lines.contains(line))
+                    .collect();
+                dirty.sort_unstable();
+                dirty.dedup();
+                dirty
             }
-            let line_idx = screen_line as usize;
+        };
 
-            if !context.visible_lines.contains(&line_idx) || seen_lines.contains(&line_idx) {
-                continue;
-            }
-            seen_lines.insert(line_idx);
+        // 几何收缩时清理越界行的旧匹配。
+        self.cached_matches
+            .retain(|matched| matched.line < screen_lines);
 
+        if scan_lines.is_empty() {
+            return;
+        }
+
+        let scan_set: HashSet<usize> = scan_lines.iter().copied().collect();
+        self.cached_matches
+            .retain(|matched| !scan_set.contains(&matched.line));
+        self.scanned_lines += scan_lines.len() as u64;
+
+        let mut new_matches = Vec::new();
+        for line_idx in scan_lines {
+            let grid_line = Line(line_idx as i32 - display_offset as i32);
             let grid = term.grid();
             let mut line_text = String::new();
-            for col in 0..term.columns() {
-                let cell = &grid[cell.point.line][Column(col)];
+            for col in 0..columns {
+                let cell = &grid[grid_line][Column(col)];
                 if cell.c != '\0' {
                     line_text.push(cell.c);
                 }
             }
-
-            self.cached_matches
-                .extend(self.detect_matches_in_line(&line_text, line_idx));
+            new_matches.extend(self.detect_matches_in_line(&line_text, line_idx));
         }
+        self.cached_matches.extend(new_matches);
     }
 
     fn provide_decorations(
@@ -1052,11 +1216,20 @@ pub struct HoveredPath {
     pub col_range: Range<usize>,
 }
 
+/// 在途的目录扫描任务：后台线程读目录项，结果经 channel 回收。
+#[derive(Clone, Debug)]
+struct PendingDirEntries {
+    base_dir: PathBuf,
+    receiver: Arc<StdMutex<mpsc::Receiver<HashSet<String>>>>,
+}
+
 #[derive(Clone, Debug, Default)]
 struct CwdEntryCache {
     base_dir: Option<PathBuf>,
     entries: HashSet<String>,
     loaded_at: Option<Instant>,
+    /// 正在后台扫描的目录；期间 `contains` 沿用旧缓存，不阻塞调用方。
+    pending: Option<PendingDirEntries>,
 }
 
 impl CwdEntryCache {
@@ -1064,6 +1237,7 @@ impl CwdEntryCache {
         if self.should_refresh(base_dir) {
             self.refresh(base_dir);
         }
+        self.poll_pending();
         self.entries.contains(name)
     }
 
@@ -1075,23 +1249,114 @@ impl CwdEntryCache {
             .is_none_or(|loaded_at| loaded_at.elapsed() > CWD_ENTRY_CACHE_TTL)
     }
 
+    /// 刷新缓存：首次填充同步读取（悬停首发即命中），TTL 过期刷新走后台线程。
+    ///
+    /// 后台化只解决 UI 线程卡顿：目录切换后首次悬停同样同步读取，代价一次
+    /// `read_dir`（上限 [`CWD_ENTRY_CACHE_LIMIT`]），只在 TTL 到期后的刷新路径上
+    /// 才让出 UI 线程、旧缓存先垫着。
     fn refresh(&mut self, base_dir: &Path) {
-        let mut next = HashSet::new();
-        if let Ok(entries) = std::fs::read_dir(base_dir) {
-            for (index, entry) in entries.flatten().enumerate() {
-                if index >= CWD_ENTRY_CACHE_LIMIT {
-                    next.clear();
-                    break;
-                }
-                if let Ok(name) = entry.file_name().into_string() {
-                    next.insert(name);
-                }
+        if self.base_dir.is_none() {
+            self.load_sync(base_dir);
+            return;
+        }
+
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.base_dir == base_dir)
+        {
+            // 同一目录已在途，等 poll_pending 回收结果即可。
+            return;
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let scan_dir = base_dir.to_path_buf();
+        let spawn_result = std::thread::Builder::new()
+            .name("cwd-entry-scan".into())
+            .spawn(move || tx.send(read_dir_names(&scan_dir)));
+
+        match spawn_result {
+            Ok(_) => {
+                self.base_dir = Some(base_dir.to_path_buf());
+                self.pending = Some(PendingDirEntries {
+                    base_dir: base_dir.to_path_buf(),
+                    receiver: Arc::new(StdMutex::new(rx)),
+                });
+            }
+            Err(error) => {
+                // 线程创建失败时退化为同步读取，保证功能不缺席。
+                tracing::warn!("cwd 目录扫描线程创建失败，退化为同步读取: {error}");
+                self.load_sync(base_dir);
             }
         }
+    }
+
+    /// 同步读取目录项并立即填充缓存。
+    fn load_sync(&mut self, base_dir: &Path) {
         self.base_dir = Some(base_dir.to_path_buf());
-        self.entries = next;
+        self.entries = read_dir_names(base_dir);
         self.loaded_at = Some(Instant::now());
     }
+
+    /// 回收已完成的在途扫描结果；目录已切换时丢弃过期结果。
+    fn poll_pending(&mut self) {
+        let Some(pending) = &self.pending else {
+            return;
+        };
+        let received = pending.receiver.lock().ok().and_then(|receiver| {
+            match receiver.try_recv() {
+                Ok(entries) => Some(entries),
+                // 扫描线程异常退出：按空目录处理，避免 pending 永久卡住。
+                Err(mpsc::TryRecvError::Disconnected) => Some(HashSet::new()),
+                Err(mpsc::TryRecvError::Empty) => None,
+            }
+        });
+        let Some(entries) = received else {
+            return;
+        };
+        if self.base_dir.as_deref() == Some(pending.base_dir.as_path()) {
+            self.entries = entries;
+            self.loaded_at = Some(Instant::now());
+        }
+        self.pending = None;
+    }
+
+    /// 阻塞等待在途扫描完成；仅供测试使用。
+    #[cfg(test)]
+    fn wait_for_pending_for_tests(&mut self) {
+        let Some(pending) = &self.pending else {
+            return;
+        };
+        let received = pending
+            .receiver
+            .lock()
+            .ok()
+            .and_then(|receiver| receiver.recv().ok());
+        if let Some(entries) = received {
+            if self.base_dir.as_deref() == Some(pending.base_dir.as_path()) {
+                self.entries = entries;
+                self.loaded_at = Some(Instant::now());
+            }
+        }
+        self.pending = None;
+    }
+}
+
+/// 读取目录项名称；条目数达到上限时返回空集合（视为不可信，不做 cwd 高亮）。
+fn read_dir_names(base_dir: &Path) -> HashSet<String> {
+    let mut names = HashSet::new();
+    if let Ok(entries) = std::fs::read_dir(base_dir) {
+        for (index, entry) in entries.flatten().enumerate() {
+            if index >= CWD_ENTRY_CACHE_LIMIT {
+                names.clear();
+                break;
+            }
+            if let Ok(name) = entry.file_name().into_string() {
+                names.insert(name);
+            }
+        }
+    }
+    names
 }
 
 impl FilePathAddon {
@@ -1169,12 +1434,15 @@ impl FilePathAddon {
         }
 
         let candidate = mat.as_str();
-        if candidate.starts_with("file://") {
+        if is_within_url_scheme(line_text, mat.start(), candidate) {
             return false;
         }
 
         let (path_part, _line_number, _column_number) = split_path_line_column(candidate);
         let cleaned_path = trim_trailing_punctuation(&path_part);
+        if is_unc_network_path(&cleaned_path) {
+            return false;
+        }
         let path_end_col = start_col + cleaned_path.chars().count();
         if column >= path_end_col {
             return false;
@@ -1339,6 +1607,9 @@ pub fn register_default_addons(manager: &mut AddonManager) {
     manager.load(Box::new(FilePathAddon::new()));
     manager.load(Box::new(SearchAddon::new()));
     manager.load(Box::new(CustomHighlightAddon::new()));
+    manager.load(Box::new(
+        crate::selection_highlight_addon::SelectionHighlightAddon::new(),
+    ));
 }
 
 fn split_path_line_column(candidate: &str) -> (String, Option<u32>, Option<u32>) {
@@ -1428,8 +1699,37 @@ fn is_cwd_entry_token_char(char: char) -> bool {
         )
 }
 
+/// 判断路径是否为 Windows SMB/UNC 网络共享路径（`//host/share` 或 `\\host\share`）。
+///
+/// 在 Windows 上对 UNC 路径同步调用 `Path::exists()` 会触发 `CreateFileW` 网络探测，
+/// 主机不可达或非 SMB 域名（例如从 URL 误截出的 `//github.com/...`）会直接阻塞 UI 线程。
+fn is_unc_network_path(path: &str) -> bool {
+    path.starts_with("//") || path.starts_with(r"\\")
+}
+
+/// 判断正则命中片段是否处于 URL scheme（如 `https://...`、`ssh://...`、`file://...`）内部。
+fn is_within_url_scheme(line_text: &str, match_start: usize, candidate: &str) -> bool {
+    if candidate.contains("://") {
+        return true;
+    }
+
+    let prefix = &line_text[..match_start];
+    if prefix.ends_with(':') && candidate.starts_with("//") {
+        return true;
+    }
+
+    let token_start = prefix
+        .rfind(|ch: char| {
+            ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | '(' | '[' | '{')
+        })
+        .map(|idx| idx + prefix[idx..].chars().next().map_or(1, char::len_utf8))
+        .unwrap_or(0);
+    let token_prefix = &prefix[token_start..];
+    token_prefix.contains("://")
+}
+
 fn resolve_path(raw_path: &str, base_dir: Option<&Path>) -> Option<PathBuf> {
-    if raw_path.is_empty() {
+    if raw_path.is_empty() || is_unc_network_path(raw_path) {
         return None;
     }
 
@@ -1485,7 +1785,8 @@ fn file_path_to_url(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AddonManager, FilePathAddon, SearchAddon, TerminalAddon, TerminalAddonFrameContext,
+        AddonManager, CustomHighlightAddon, CwdEntryCache, FilePathAddon, SearchAddon,
+        TerminalAddon, TerminalAddonFrameContext, TerminalDamageHint, TerminalSearchOptions,
         compile_custom_highlight_rules, register_default_addons,
     };
     use crate::settings::TerminalHighlightRule;
@@ -1579,6 +1880,7 @@ mod tests {
             display_offset: term.grid().display_offset(),
             is_local: false,
             base_dir: None,
+            damage: TerminalDamageHint::Full,
         });
 
         let decorations =
@@ -1602,6 +1904,7 @@ mod tests {
             display_offset: term.grid().display_offset(),
             is_local: false,
             base_dir: None,
+            damage: TerminalDamageHint::Full,
         });
 
         let priorities = addon
@@ -1611,6 +1914,302 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(vec![90, 90, 100], priorities);
+    }
+
+    #[test]
+    fn custom_highlight_rescans_only_damaged_lines() {
+        let term = test_term_with_content(b"ERROR: a\r\nplain\r\nERROR: b");
+        let mut addon = CustomHighlightAddon::new();
+        addon.set_rules(&[TerminalHighlightRule {
+            id: "rule-1".into(),
+            enabled: true,
+            pattern: "ERROR".into(),
+            foreground: Some("#ff0000".into()),
+            background: None,
+            priority: 10,
+            note: String::new(),
+        }]);
+
+        let frame_context = |damage| TerminalAddonFrameContext {
+            term: &term,
+            visible_lines: 0..term.screen_lines(),
+            display_offset: term.grid().display_offset(),
+            is_local: false,
+            base_dir: None,
+            damage,
+        };
+
+        // 首帧 Full：全量扫描，两行各命中一次。
+        addon.on_frame(&frame_context(TerminalDamageHint::Full));
+        assert_eq!(2, addon.cached_matches.len());
+        let scanned_after_full = addon.scanned_lines;
+
+        // 中间行受损：不重扫两行命中行，缓存匹配保留。
+        addon.on_frame(&frame_context(TerminalDamageHint::Partial(vec![1])));
+        assert_eq!(2, addon.cached_matches.len());
+        assert_eq!(scanned_after_full + 1, addon.scanned_lines);
+
+        // 命中行受损：重扫该行并重新产出匹配。
+        addon.on_frame(&frame_context(TerminalDamageHint::Partial(vec![0])));
+        assert_eq!(2, addon.cached_matches.len());
+        assert!(addon.cached_matches.iter().any(|matched| matched.line == 0));
+        assert_eq!(scanned_after_full + 2, addon.scanned_lines);
+    }
+
+    #[test]
+    fn custom_highlight_full_rescan_on_geometry_change_and_rule_update() {
+        let term = test_term_with_content(b"foo\r\nERROR: bad\r\nplain");
+        let mut addon = CustomHighlightAddon::new();
+        addon.set_rules(&[TerminalHighlightRule {
+            id: "rule-1".into(),
+            enabled: true,
+            pattern: "ERROR".into(),
+            foreground: None,
+            background: Some("#330000".into()),
+            priority: 10,
+            note: String::new(),
+        }]);
+
+        let frame_context = |damage| TerminalAddonFrameContext {
+            term: &term,
+            visible_lines: 0..term.screen_lines(),
+            display_offset: term.grid().display_offset(),
+            is_local: false,
+            base_dir: None,
+            damage,
+        };
+
+        addon.on_frame(&frame_context(TerminalDamageHint::Full));
+        let scanned_after_full = addon.scanned_lines;
+
+        // 规则更新后所有缓存失效：即使 damage 是空的也必须全量重扫。
+        addon.set_rules(&[TerminalHighlightRule {
+            id: "rule-2".into(),
+            enabled: true,
+            pattern: "plain".into(),
+            foreground: None,
+            background: Some("#003300".into()),
+            priority: 10,
+            note: String::new(),
+        }]);
+        addon.on_frame(&frame_context(TerminalDamageHint::Partial(vec![])));
+
+        assert_eq!(1, addon.cached_matches.len());
+        assert_eq!(2, addon.cached_matches[0].line);
+        let scanned_after_rule_update = addon.scanned_lines;
+        assert_eq!(
+            scanned_after_full + term.screen_lines() as u64,
+            scanned_after_rule_update
+        );
+    }
+
+    #[test]
+    fn cwd_entry_cache_scans_in_background_and_recovers_results() {
+        let dir = unique_temp_dir("cwd-cache");
+        fs::create_dir_all(&dir).expect("temp dir should be created");
+        fs::write(dir.join("marker.txt"), b"x").expect("marker file should be created");
+
+        // 冷启动同步填充：首次悬停（以及既有测试的单次调用链）必须直接命中，
+        // 否则高亮会闪一拍。
+        let mut cache = CwdEntryCache::default();
+        assert!(
+            cache.pending.is_none(),
+            "cold start should not spawn a scan"
+        );
+        assert!(cache.contains(&dir, "marker.txt"));
+        assert!(cache.pending.is_none());
+
+        // TTL 过期刷新走后台线程：refresh 立即返回，旧缓存先垫着。
+        cache.loaded_at = None;
+        cache.refresh(&dir);
+        assert!(
+            cache.pending.is_some(),
+            "TTL refresh should hand off to a background scan"
+        );
+        assert!(
+            cache.contains(&dir, "marker.txt"),
+            "stale cache should still serve hits while a scan is in flight"
+        );
+
+        cache.wait_for_pending_for_tests();
+        assert!(cache.contains(&dir, "marker.txt"));
+
+        // 清理临时目录（Windows 上文件句柄已全部关闭，可直接删除）。
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_options_literal_mode_escapes_regex_and_ignores_case() {
+        let term = test_term_with_content(b"foo.bar\r\nfooXbar\r\nFOO.BAR");
+        let mut addon = SearchAddon::new();
+        addon
+            .set_pattern("foo.bar")
+            .expect("literal should compile");
+        addon.on_frame(&TerminalAddonFrameContext {
+            term: &term,
+            visible_lines: 0..term.screen_lines(),
+            display_offset: term.grid().display_offset(),
+            is_local: false,
+            base_dir: None,
+            damage: TerminalDamageHint::Full,
+        });
+
+        let decorations =
+            addon.provide_decorations(0..term.screen_lines(), term.grid().display_offset());
+        assert_eq!(2, decorations.len(), "{decorations:?}");
+    }
+
+    #[test]
+    fn search_options_match_case_only_accepts_exact_case() {
+        let term = test_term_with_content(b"foo Foo FOO");
+        let mut addon = SearchAddon::new();
+        addon
+            .set_options(TerminalSearchOptions {
+                match_case: true,
+                ..TerminalSearchOptions::default()
+            })
+            .expect("options should compile");
+        addon.set_pattern("Foo").expect("pattern should compile");
+        addon.on_frame(&TerminalAddonFrameContext {
+            term: &term,
+            visible_lines: 0..term.screen_lines(),
+            display_offset: term.grid().display_offset(),
+            is_local: false,
+            base_dir: None,
+            damage: TerminalDamageHint::Full,
+        });
+
+        assert_eq!(
+            1,
+            addon
+                .provide_decorations(0..term.screen_lines(), term.grid().display_offset())
+                .len()
+        );
+    }
+
+    #[test]
+    fn search_options_whole_word_does_not_match_inside_identifiers() {
+        let term = test_term_with_content(b"foo foo_bar foo-bar FOO");
+        let mut addon = SearchAddon::new();
+        addon
+            .set_options(TerminalSearchOptions {
+                whole_word: true,
+                ..TerminalSearchOptions::default()
+            })
+            .expect("options should compile");
+        addon.set_pattern("foo").expect("pattern should compile");
+        addon.on_frame(&TerminalAddonFrameContext {
+            term: &term,
+            visible_lines: 0..term.screen_lines(),
+            display_offset: term.grid().display_offset(),
+            is_local: false,
+            base_dir: None,
+            damage: TerminalDamageHint::Full,
+        });
+
+        assert_eq!(
+            3,
+            addon
+                .provide_decorations(0..term.screen_lines(), term.grid().display_offset())
+                .len()
+        );
+    }
+
+    /// 整词匹配不能把非 ASCII 文本变成「永远搜不到」。
+    ///
+    /// `(?-u:\b)` 只认 ASCII 词字符，若无条件加在 `中文` 两侧，字节级 regex
+    /// 会在任何位置都不满足词边界。这里钉住：CJK 模式在 `W` 打开时仍按字面匹配。
+    #[test]
+    fn search_options_whole_word_still_matches_cjk_literals() {
+        let term = test_term_with_content("中文 abc中文".as_bytes());
+        let mut addon = SearchAddon::new();
+        addon
+            .set_options(TerminalSearchOptions {
+                whole_word: true,
+                ..TerminalSearchOptions::default()
+            })
+            .expect("options should compile");
+        addon.set_pattern("中文").expect("pattern should compile");
+        addon.on_frame(&TerminalAddonFrameContext {
+            term: &term,
+            visible_lines: 0..term.screen_lines(),
+            display_offset: term.grid().display_offset(),
+            is_local: false,
+            base_dir: None,
+            damage: TerminalDamageHint::Full,
+        });
+
+        assert_eq!(
+            2,
+            addon
+                .provide_decorations(0..term.screen_lines(), term.grid().display_offset())
+                .len()
+        );
+    }
+
+    /// 正则模式下 `W` 被忽略是显式契约：边界该由用户自己的正则表达。
+    #[test]
+    fn search_options_regex_mode_ignores_whole_word_toggle() {
+        let term = test_term_with_content(b"foo fooA FOO fao");
+        let mut addon = SearchAddon::new();
+        addon
+            .set_options(TerminalSearchOptions {
+                match_case: true,
+                whole_word: true,
+                regex: true,
+            })
+            .expect("options should compile");
+        addon.set_pattern("f.o").expect("regex should compile");
+        addon.on_frame(&TerminalAddonFrameContext {
+            term: &term,
+            visible_lines: 0..term.screen_lines(),
+            display_offset: term.grid().display_offset(),
+            is_local: false,
+            base_dir: None,
+            damage: TerminalDamageHint::Full,
+        });
+
+        // `fooA` 里的 `foo` 也算命中——整词开关不会改写用户的正则。
+        let decorations =
+            addon.provide_decorations(0..term.screen_lines(), term.grid().display_offset());
+        assert_eq!(3, decorations.len(), "{decorations:?}");
+    }
+
+    #[test]
+    fn invalid_regex_is_reported_without_leaving_stale_highlights() {
+        let mut addon = SearchAddon::new();
+        addon.set_pattern("foo").expect("literal should compile");
+        addon
+            .set_options(TerminalSearchOptions {
+                regex: true,
+                ..TerminalSearchOptions::default()
+            })
+            .expect("regex option should compile");
+
+        assert!(addon.set_pattern("[").is_err());
+        assert!(addon.has_invalid_regex());
+        assert!(!addon.is_active());
+        assert!(addon.current_match().is_none());
+        assert!(addon.search_request().is_none());
+    }
+
+    #[test]
+    fn changing_search_options_recompiles_and_resets_current_match() {
+        let mut term = test_term_with_content(b"foo Foo");
+        let mut addon = SearchAddon::new();
+        addon.set_pattern("foo").expect("pattern should compile");
+        assert!(addon.find_last(&mut term).is_some());
+        let options = TerminalSearchOptions {
+            match_case: true,
+            ..TerminalSearchOptions::default()
+        };
+
+        addon.set_options(options).expect("options should compile");
+
+        assert!(addon.current_match().is_none());
+        assert_eq!(options, addon.options());
+        let request = addon.search_request().expect("request should exist");
+        assert_eq!(options, request.options);
     }
 
     #[test]
@@ -1631,25 +2230,41 @@ mod tests {
         let next = Point::new(Line(0), Column(4))..=Point::new(Line(0), Column(6));
         assert!(addon.apply_search_result(
             &request.pattern,
+            request.options,
             &request.current_match,
             Some(next.clone()),
         ));
         assert_eq!(Some(&next), addon.current_match());
 
         let stale_pattern_result = Point::new(Line(1), Column(4))..=Point::new(Line(1), Column(6));
-        assert!(
-            !addon.apply_search_result("bar", &Some(next.clone()), Some(stale_pattern_result),)
-        );
+        assert!(!addon.apply_search_result(
+            "bar",
+            request.options,
+            &Some(next.clone()),
+            Some(stale_pattern_result),
+        ));
         assert_eq!(Some(&next), addon.current_match());
 
         assert!(!addon.apply_search_result(
             "foo",
+            request.options,
             &Some(first),
             Some(Point::new(Line(1), Column(4))..=Point::new(Line(1), Column(6))),
         ));
         assert_eq!(Some(&next), addon.current_match());
 
-        assert!(!addon.apply_search_result("foo", &Some(next.clone()), None));
+        assert!(!addon.apply_search_result("foo", request.options, &Some(next.clone()), None));
+        assert_eq!(Some(&next), addon.current_match());
+
+        assert!(!addon.apply_search_result(
+            "foo",
+            TerminalSearchOptions {
+                match_case: true,
+                ..request.options
+            },
+            &request.current_match,
+            Some(next.clone()),
+        ));
         assert_eq!(Some(&next), addon.current_match());
     }
 
@@ -1754,6 +2369,115 @@ mod tests {
         assert!(addon.hovered_path().is_none());
 
         _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_path_hover_rejects_url_substrings_and_unc_network_paths() {
+        let dir = unique_temp_dir("reject-url-and-unc");
+        fs::create_dir_all(&dir).expect("temp dir should be created");
+        let mut addon = FilePathAddon::new();
+
+        // 1. HTTPS URL（回归现场：//github.com/feigeCode/navop/pull/593 不能被当成 UNC 路径探测）
+        let url_line = "PR: https://github.com/feigeCode/navop/pull/593";
+        for needle in ["//github.com", "github.com", "navop/pull/593"] {
+            let col = char_column(url_line, url_line.find(needle).expect("needle present"));
+            assert!(
+                !addon.detect_path_at(url_line, col, 0, Some(Path::new(&dir))),
+                "URL substring '{needle}' must not match FilePathAddon"
+            );
+            assert!(addon.hovered_path().is_none());
+        }
+
+        // 2. 单独出现的 //host/share/file 与 \\host\share\file UNC 路径
+        let slash_unc = "open //host/share/file.txt now";
+        let slash_col = char_column(slash_unc, slash_unc.find("//host").expect("unc present"));
+        assert!(!addon.detect_path_at(slash_unc, slash_col, 0, Some(Path::new(&dir))));
+        assert!(addon.hovered_path().is_none());
+
+        let backslash_unc = r"open \\host\share\file.txt now";
+        let backslash_col = char_column(
+            backslash_unc,
+            backslash_unc.find(r"\\host").expect("unc present"),
+        );
+        assert!(!addon.detect_path_at(backslash_unc, backslash_col, 0, Some(Path::new(&dir))));
+        assert!(addon.hovered_path().is_none());
+
+        // 3. resolve_path 兜底拒绝 UNC 路径
+        assert!(super::resolve_path("//github.com/feigeCode/navop/pull/593", Some(&dir)).is_none());
+        assert!(super::resolve_path(r"\\host\share\file.txt", Some(&dir)).is_none());
+
+        _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dispatch_mouse_move_short_circuits_subsequent_addons_after_exclusive_hit() {
+        use super::{HoverUpdate, TerminalAddonMouseContext, WebLinksAddon};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingAddon {
+            move_calls: std::sync::Arc<AtomicUsize>,
+            clear_calls: std::sync::Arc<AtomicUsize>,
+        }
+
+        impl TerminalAddon for CountingAddon {
+            fn id(&self) -> &'static str {
+                "counting_after_web_links"
+            }
+
+            fn on_mouse_move(&mut self, _context: &mut TerminalAddonMouseContext) -> HoverUpdate {
+                self.move_calls.fetch_add(1, Ordering::SeqCst);
+                HoverUpdate::default()
+            }
+
+            fn clear_hover(&mut self) -> bool {
+                self.clear_calls.fetch_add(1, Ordering::SeqCst);
+                false
+            }
+
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+
+            fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+                self
+            }
+        }
+
+        let move_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let clear_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut manager = AddonManager::new();
+        manager.load(Box::new(WebLinksAddon::new()));
+        manager.load(Box::new(CountingAddon {
+            move_calls: move_calls.clone(),
+            clear_calls: clear_calls.clone(),
+        }));
+
+        let line = "See https://github.com/feigeCode/navop/pull/593 for details";
+        let col = char_column(line, line.find("github.com").expect("url present"));
+        let mut opened = Vec::new();
+        let mut open_url = |url: &str| opened.push(url.to_string());
+        let mut ctx = TerminalAddonMouseContext::new(
+            0,
+            col,
+            line,
+            gpui::Modifiers::default(),
+            gpui::Point::default(),
+            true,
+            None,
+            &mut open_url,
+        );
+
+        assert!(manager.dispatch_mouse_move(&mut ctx));
+        assert_eq!(
+            move_calls.load(Ordering::SeqCst),
+            0,
+            "exclusive WebLinksAddon hit must short-circuit subsequent addons' on_mouse_move"
+        );
+        assert_eq!(
+            clear_calls.load(Ordering::SeqCst),
+            1,
+            "short-circuited subsequent addons should still clear stale hover state"
+        );
     }
 
     fn char_column(text: &str, byte_index: usize) -> usize {

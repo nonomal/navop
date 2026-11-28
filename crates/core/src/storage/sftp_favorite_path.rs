@@ -286,6 +286,7 @@ mod tests {
     #[test]
     fn favorite_connection_key_prefers_local_id_then_cloud_id_then_name() {
         let mut conn = StoredConnection {
+            ai_access_level: Default::default(),
             id: None,
             credential_revision: None,
             name: "prod".to_string(),
@@ -303,6 +304,7 @@ mod tests {
             updated_at: None,
             team_id: None,
             owner_id: None,
+            preferred_open_mode: None,
         };
 
         assert_eq!("name:prod", sftp_favorite_connection_key(&conn));

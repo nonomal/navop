@@ -17,11 +17,14 @@ use crate::import_export::{
 };
 use crate::manifest_helpers::{
     DatabaseActionDescriptorExt, action, action_with_scope, field, option,
-    schema_preference_fields, ssh_auth_rules, ssh_enabled_rules, ssh_field, ssh_number_field,
-    ssh_password_field, tab, yes_no_options,
+    schema_preference_fields, ssh_auth_options, ssh_auth_rules, ssh_enabled_rules, ssh_field,
+    ssh_number_field, ssh_password_field, tab, yes_no_options,
 };
 use crate::oracle::connection::OracleDbConnection;
-use crate::plugin::{DatabasePlugin, DatabaseUserOperationRequest, SqlCompletionInfo};
+use crate::plugin::{
+    DatabasePlugin, DatabaseUserOperationRequest, PaginatedQuery, SqlCompletionInfo,
+    parse_table_data_total_count,
+};
 use crate::plugin_manifest::{
     DatabaseActionId, DatabaseActionManifest, DatabaseActionPlacement, DatabaseActionToolbarScope,
     DatabaseCapabilities, DatabaseFormFieldType, DatabaseFormKind, DatabaseFormManifest,
@@ -70,10 +73,40 @@ const ORACLE_DATETIME_FORMAT: &str = "YYYY-MM-DD HH24:MI:SS";
 const ORACLE_DATETIME_FRACTION_FORMAT: &str = "YYYY-MM-DD HH24:MI:SS.FF6";
 const ORACLE_DATETIME_TZ_FORMAT: &str = "YYYY-MM-DD HH24:MI:SS TZH:TZM";
 const ORACLE_DATETIME_TZ_FRACTION_FORMAT: &str = "YYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM";
+const ORACLE_PAGINATION_ROWNUM_COLUMN: &str = "__navop_pagination_rownum__";
 
 impl OraclePlugin {
     pub fn new() -> Self {
         Self
+    }
+
+    fn sql_literal(value: &str) -> String {
+        format!("'{}'", value.replace('\'', "''"))
+    }
+
+    fn normalize_export_ddl(sql: &str) -> Option<String> {
+        let sql = sql.trim().trim_end_matches(';').trim_end();
+        (!sql.is_empty()).then(|| sql.to_string())
+    }
+
+    // 导出 DDL 加载器整体消费多列行数据（表/列注释、索引 DDL），由调用方按
+    // 列索引解析；此处的 legacy `rows` 投影属于“整体交给定义加载器”的例外，
+    // 逐格迁移到 metadata_read 改动过大，暂保留。
+    async fn export_query_rows(
+        connection: &dyn DbConnection,
+        query: &str,
+        context: &str,
+    ) -> Result<Vec<Vec<Option<String>>>> {
+        match connection.query(query).await {
+            Ok(SqlResult::Query(result)) => Ok(result.rows),
+            Ok(SqlResult::Exec(_)) => {
+                Err(anyhow::anyhow!("{context} returned an execution result"))
+            }
+            Ok(SqlResult::Error(error)) => {
+                Err(anyhow::anyhow!("{context} failed: {}", error.message))
+            }
+            Err(error) => Err(anyhow::anyhow!("{context} failed: {error}")),
+        }
     }
 
     fn comment_literal(comment: &str) -> String {
@@ -132,11 +165,21 @@ impl OraclePlugin {
         value: &TableCellValue,
         column: Option<&ColumnInfo>,
     ) -> String {
-        let TableCellValue::Text(value) = value else {
-            return "NULL".to_string();
+        let value = match value {
+            TableCellValue::Null => return "NULL".to_string(),
+            TableCellValue::Binary(bytes) => return self.format_binary_literal(bytes),
+            TableCellValue::Text(value) => value,
         };
         if value.is_empty() {
             return "NULL".to_string();
+        }
+
+        if let Some(expr) = crate::sql_literal::format_special_table_value_for_database(
+            &DatabaseType::Oracle,
+            value,
+            column,
+        ) {
+            return expr;
         }
 
         if let Some(expr) = oracle_temporal_value_expr(value, column) {
@@ -315,6 +358,39 @@ impl OraclePlugin {
             where_clause,
             limit_clause
         ))
+    }
+
+    /// 查出表内 identity 列名。
+    ///
+    /// `all_tab_identity_cols` 是 Oracle 12c 才有的字典视图，查询在 11g 会报错；
+    /// 这里容许失败（记日志后当没有 identity 列），不能因为自增元数据把整个列清单弄挂。
+    async fn identity_columns(
+        &self,
+        connection: &dyn DbConnection,
+        owner: &str,
+        table: &str,
+    ) -> Vec<String> {
+        let sql = format!(
+            "SELECT column_name FROM all_tab_identity_cols \
+             WHERE owner = '{}' AND table_name = '{}'",
+            owner.replace("'", "''"),
+            table.replace("'", "''")
+        );
+        let Ok(SqlResult::Query(result)) = connection.query(&sql).await else {
+            tracing::debug!(
+                owner = %owner,
+                table = %table,
+                "Oracle identity columns unavailable; treating table as having none"
+            );
+            return Vec::new();
+        };
+        (0..result.rows.len())
+            .filter_map(|row_index| {
+                crate::metadata_read::metadata_text(&result, row_index, 0, "utf8mb4")
+                    .ok()
+                    .flatten()
+            })
+            .collect()
     }
 }
 
@@ -713,11 +789,7 @@ fn oracle_connection_form() -> DatabaseFormManifest {
                     )
                     .optional()
                     .with_default("password")
-                    .with_options(vec![
-                        option("password", "ConnectionForm.ssh_auth_password"),
-                        option("private_key", "ConnectionForm.ssh_auth_private_key"),
-                        option("agent", "ConnectionForm.ssh_auth_agent"),
-                    ])
+                    .with_options(ssh_auth_options())
                     .with_visibility(ssh_enabled_rules()),
                     ssh_password_field(
                         "ssh_password",
@@ -1065,6 +1137,30 @@ impl DatabasePlugin for OraclePlugin {
         "ROWID"
     }
 
+    fn build_paginated_query(
+        &self,
+        base_sql: &str,
+        limit: usize,
+        offset: usize,
+        _order_clause: &str,
+    ) -> PaginatedQuery {
+        if offset == 0 {
+            return PaginatedQuery::new(format!(
+                "SELECT * FROM ({base_sql}) WHERE ROWNUM <= {limit}"
+            ));
+        }
+
+        let end_row = offset.saturating_add(limit);
+        PaginatedQuery::new(format!(
+            "SELECT * FROM (\
+             SELECT navop_page_.*, ROWNUM AS \"{ORACLE_PAGINATION_ROWNUM_COLUMN}\" \
+             FROM ({base_sql}) navop_page_ \
+             WHERE ROWNUM <= {end_row}\
+             ) WHERE \"{ORACLE_PAGINATION_ROWNUM_COLUMN}\" > {offset}"
+        ))
+        .with_hidden_result_column(ORACLE_PAGINATION_ROWNUM_COLUMN)
+    }
+
     fn format_table_reference(&self, _database: &str, schema: Option<&str>, table: &str) -> String {
         match schema {
             Some(s) => format!(
@@ -1074,6 +1170,122 @@ impl DatabasePlugin for OraclePlugin {
             ),
             None => self.quote_identifier(table),
         }
+    }
+
+    async fn export_table_create_sql(
+        &self,
+        connection: &dyn DbConnection,
+        database: &str,
+        schema: Option<&str>,
+        table: &str,
+    ) -> Result<String> {
+        let owner = if let Some(owner) = schema.filter(|owner| !owner.trim().is_empty()) {
+            owner.to_string()
+        } else if !database.trim().is_empty() {
+            database.to_string()
+        } else {
+            connection
+                .current_database()
+                .await
+                .map_err(|error| anyhow::anyhow!("Failed to resolve Oracle owner: {error}"))?
+                .filter(|owner| !owner.trim().is_empty())
+                .ok_or_else(|| anyhow::anyhow!("Oracle table owner is required for DDL export"))?
+        };
+        let owner_literal = Self::sql_literal(&owner);
+        let table_literal = Self::sql_literal(table);
+        let table_ref = format!(
+            "{}.{}",
+            self.quote_identifier(&owner),
+            self.quote_identifier(table)
+        );
+        let mut statements = Vec::new();
+
+        let table_ddl_query = format!(
+            "SELECT DBMS_METADATA.GET_DDL('TABLE', {table_literal}, {owner_literal}) FROM DUAL"
+        );
+        let table_rows =
+            Self::export_query_rows(connection, &table_ddl_query, "Oracle table DDL query").await?;
+        let table_ddl = table_rows
+            .first()
+            .and_then(|row| row.first())
+            .and_then(|value| value.as_deref())
+            .and_then(Self::normalize_export_ddl)
+            .ok_or_else(|| anyhow::anyhow!("Oracle table DDL query returned empty DDL"))?;
+        statements.push(table_ddl);
+
+        let table_comment_query = format!(
+            "SELECT comments FROM ALL_TAB_COMMENTS \
+             WHERE owner = {owner_literal} AND table_name = {table_literal} \
+             AND table_type = 'TABLE'"
+        );
+        let table_comment_rows = Self::export_query_rows(
+            connection,
+            &table_comment_query,
+            "Oracle table comment query",
+        )
+        .await?;
+        if let Some(comment) = table_comment_rows
+            .first()
+            .and_then(|row| row.first())
+            .and_then(|value| value.as_deref())
+            .filter(|comment| !comment.is_empty())
+        {
+            statements.push(format!(
+                "COMMENT ON TABLE {table_ref} IS {}",
+                Self::comment_literal(comment)
+            ));
+        }
+
+        let column_comment_query = format!(
+            "SELECT column_name, comments FROM ALL_COL_COMMENTS \
+             WHERE owner = {owner_literal} AND table_name = {table_literal} \
+             AND comments IS NOT NULL ORDER BY column_name"
+        );
+        let column_comment_rows = Self::export_query_rows(
+            connection,
+            &column_comment_query,
+            "Oracle column comment query",
+        )
+        .await?;
+        for row in column_comment_rows {
+            let Some(column_name) = row.first().and_then(|value| value.as_deref()) else {
+                continue;
+            };
+            let Some(comment) = row
+                .get(1)
+                .and_then(|value| value.as_deref())
+                .filter(|comment| !comment.is_empty())
+            else {
+                continue;
+            };
+            statements.push(format!(
+                "COMMENT ON COLUMN {table_ref}.{} IS {}",
+                self.quote_identifier(column_name),
+                Self::comment_literal(comment)
+            ));
+        }
+
+        let index_ddl_query = format!(
+            "SELECT DBMS_METADATA.GET_DDL('INDEX', i.index_name, i.owner) \
+             FROM ALL_INDEXES i \
+             WHERE i.table_owner = {owner_literal} AND i.table_name = {table_literal} \
+             AND NOT EXISTS ( \
+                 SELECT 1 FROM ALL_CONSTRAINTS c \
+                 WHERE c.owner = i.owner AND c.index_name = i.index_name \
+                   AND c.constraint_type IN ('P', 'U') \
+             ) \
+             ORDER BY i.index_name"
+        );
+        let index_rows =
+            Self::export_query_rows(connection, &index_ddl_query, "Oracle index DDL query").await?;
+        statements.extend(
+            index_rows
+                .into_iter()
+                .filter_map(|row| row.first().cloned().flatten())
+                .filter_map(|ddl| Self::normalize_export_ddl(&ddl)),
+        );
+
+        Ok(statements.join(";\n"))
     }
 
     fn generate_table_changes_sql(&self, request: &TableSaveRequest) -> String {
@@ -1107,7 +1319,7 @@ impl DatabasePlugin for OraclePlugin {
             Some(ref c) if !c.trim().is_empty() => format!(" ORDER BY {}", c.trim()),
             _ => String::new(),
         };
-        let offset = (request.page.saturating_sub(1)) * request.page_size;
+        let offset = request.effective_offset();
 
         let table_ref = self.format_table_reference(
             &request.database,
@@ -1115,17 +1327,12 @@ impl DatabasePlugin for OraclePlugin {
             &request.table,
         );
 
-        let count_sql = format!("SELECT COUNT(*) FROM {}{}", table_ref, where_clause);
-
-        let total_count = match connection.query(&count_sql).await? {
-            SqlResult::Query(result) => result
-                .rows
-                .first()
-                .and_then(|r| r.first())
-                .and_then(|v| v.as_ref())
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(0),
-            _ => 0,
+        let total_count = match request.known_total_count {
+            Some(total_count) => total_count,
+            None => {
+                let count_sql = format!("SELECT COUNT(*) FROM {}{}", table_ref, where_clause);
+                parse_table_data_total_count(connection.query(&count_sql).await?)?
+            }
         };
 
         let order_by = if order_clause.is_empty() {
@@ -1134,19 +1341,30 @@ impl DatabasePlugin for OraclePlugin {
             order_clause.clone()
         };
 
-        let data_sql = format!(
-            "SELECT ROWID AS \"__rowid__\", t.* FROM {} t{}{} OFFSET {} ROWS FETCH NEXT {} ROWS ONLY",
-            table_ref, where_clause, order_by, offset, request.page_size
+        let base_sql = format!(
+            "SELECT ROWID AS \"__rowid__\", t.* FROM {table_ref} t{where_clause}{order_by}"
         );
+        let paginated_query =
+            self.build_paginated_query(&base_sql, request.page_size, offset, &order_by);
 
-        let sql_result = connection.query(&data_sql).await?;
+        let sql_result = connection.query(&paginated_query.sql).await?;
         let duration = start_time.elapsed().as_millis();
 
-        let query_result = match sql_result {
+        let mut query_result = match sql_result {
             SqlResult::Query(query_result) => Ok::<QueryResult, anyhow::Error>(query_result),
             SqlResult::Exec(_) => anyhow::bail!(t!("Error.query_type_error")),
             SqlResult::Error(sql_error_info) => anyhow::bail!(sql_error_info.message),
         }?;
+        paginated_query.strip_hidden_result_columns(&mut query_result)?;
+        crate::query_result_normalization::normalize_table_query_result(
+            self,
+            connection,
+            &request.database,
+            request.schema.as_deref(),
+            &request.table,
+            &mut query_result,
+        )
+        .await?;
 
         Ok(TableDataResponse {
             query_result,
@@ -1162,37 +1380,38 @@ impl DatabasePlugin for OraclePlugin {
         connection: &dyn DbConnection,
         _database: &str,
     ) -> Result<Vec<String>> {
-        // 主查询：ALL_OBJECTS
-        let sql = r#"
-        SELECT DISTINCT owner AS schema_name
-        FROM all_objects
-        ORDER BY owner
-    "#;
+        // 与树视图 list_schemas_view 保持同一降级链：
+        // dba_users（高权限）→ all_users（普通权限，可列出全部用户即 schema）
+        // → SELECT USER FROM dual（极端权限兜底）。
+        // 不能只用 all_objects：普通权限下它只包含当前用户有授权对象的 owner，
+        // 会导致 SQL 编辑器 schema 下拉与补全 qualifier 丢失其他用户 schema。
+        let schema_queries = [
+            "SELECT username FROM dba_users WHERE oracle_maintained = 'N' ORDER BY username",
+            "SELECT username FROM all_users ORDER BY username",
+        ];
 
-        match connection.query(sql).await {
-            Ok(SqlResult::Query(qr)) => {
-                let schemas = qr
-                    .rows
-                    .iter()
-                    .filter_map(|row| {
-                        row.first()
-                            .and_then(|v| v.clone())
-                            .map(|s| s.trim().to_string())
-                    })
-                    .collect();
+        for sql in schema_queries {
+            if let Ok(SqlResult::Query(qr)) = connection.query(sql).await {
+                let mut schemas = Vec::new();
+                for row_index in 0..qr.rows.len() {
+                    if let Some(name) =
+                        crate::metadata_read::metadata_text(&qr, row_index, 0, "utf8mb4")?
+                    {
+                        let name = name.trim().to_string();
+                        if !name.is_empty() {
+                            schemas.push(name);
+                        }
+                    }
+                }
                 let schemas =
                     filter_schemas(connection.config(), SchemaFilterProfile::Oracle, schemas);
-
                 if !schemas.is_empty() {
                     return Ok(schemas);
                 }
             }
-            _ => {
-                // 忽略，走降级
-            }
         }
 
-        // 降级方案：仅当前用户
+        // 兜底：仅当前用户
         let fallback_sql = "SELECT USER FROM dual";
 
         let result = connection
@@ -1201,11 +1420,14 @@ impl DatabasePlugin for OraclePlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list schemas (fallback): {}", e))?;
 
         if let SqlResult::Query(qr) = result {
-            let schemas = qr
-                .rows
-                .iter()
-                .filter_map(|row| row.first().and_then(|v| v.clone()))
-                .collect();
+            let mut schemas = Vec::new();
+            for row_index in 0..qr.rows.len() {
+                if let Some(name) =
+                    crate::metadata_read::metadata_text(&qr, row_index, 0, "utf8mb4")?
+                {
+                    schemas.push(name);
+                }
+            }
             Ok(filter_schemas(
                 connection.config(),
                 SchemaFilterProfile::Oracle,
@@ -1386,27 +1608,24 @@ impl DatabasePlugin for OraclePlugin {
         for (name, sql) in schema_queries {
             match connection.query(sql).await {
                 Ok(SqlResult::Query(query_result)) => {
-                    rows = query_result
-                        .rows
-                        .iter()
-                        .map(|row| {
-                            vec![
-                                row.get(0).and_then(|v| v.clone()).unwrap_or_default(),
-                                row.get(1)
-                                    .and_then(|v| v.clone())
-                                    .unwrap_or("-".to_string()),
-                                row.get(2)
-                                    .and_then(|v| v.clone())
-                                    .unwrap_or("-".to_string()),
-                                row.get(3)
-                                    .and_then(|v| v.clone())
-                                    .unwrap_or("-".to_string()),
-                                row.get(4)
-                                    .and_then(|v| v.clone())
-                                    .unwrap_or("-".to_string()),
-                            ]
-                        })
-                        .collect();
+                    rows = Vec::new();
+                    for row_index in 0..query_result.rows.len() {
+                        let cell = |column_index| {
+                            crate::metadata_read::metadata_text(
+                                &query_result,
+                                row_index,
+                                column_index,
+                                "utf8mb4",
+                            )
+                        };
+                        rows.push(vec![
+                            cell(0)?.unwrap_or_default(),
+                            cell(1)?.unwrap_or_else(|| "-".to_string()),
+                            cell(2)?.unwrap_or_else(|| "-".to_string()),
+                            cell(3)?.unwrap_or_else(|| "-".to_string()),
+                            cell(4)?.unwrap_or_else(|| "-".to_string()),
+                        ]);
+                    }
                     if !rows.is_empty() {
                         break;
                     }
@@ -1480,20 +1699,29 @@ impl DatabasePlugin for OraclePlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list tables for schema '{}': {}", schema, e))?;
 
         if let SqlResult::Query(query_result) = result {
-            Ok(query_result
-                .rows
-                .iter()
-                .map(|row| TableInfo {
-                    name: row.get(0).and_then(|v| v.clone()).unwrap_or_default(),
+            let mut tables = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                let cell = |column_index| {
+                    crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        column_index,
+                        "utf8mb4",
+                    )
+                };
+                tables.push(TableInfo {
+                    name: cell(0)?.unwrap_or_default(),
+                    object_type: crate::TableObjectType::Table,
                     schema: Some(schema.to_string()),
-                    comment: row.get(1).and_then(|v| v.clone()),
+                    comment: cell(1)?,
                     engine: None,
-                    row_count: None,
+
                     create_time: None,
                     charset: None,
                     collation: None,
-                })
-                .collect())
+                });
+            }
+            Ok(tables)
         } else {
             Ok(vec![])
         }
@@ -1527,24 +1755,24 @@ impl DatabasePlugin for OraclePlugin {
                 .map_err(|e| anyhow::anyhow!("Failed to list tables: {}", e))?;
 
             let rows: Vec<Vec<String>> = if let SqlResult::Query(query_result) = result {
-                query_result
-                    .rows
-                    .iter()
-                    .map(|row| {
-                        vec![
-                            row.get(0).and_then(|v| v.clone()).unwrap_or_default(),
-                            row.get(1)
-                                .and_then(|v| v.clone())
-                                .unwrap_or("-".to_string()),
-                            row.get(2)
-                                .and_then(|v| v.clone())
-                                .unwrap_or("-".to_string()),
-                            row.get(3)
-                                .and_then(|v| v.clone())
-                                .unwrap_or("-".to_string()),
-                        ]
-                    })
-                    .collect()
+                let mut rows = Vec::new();
+                for row_index in 0..query_result.rows.len() {
+                    let cell = |column_index| {
+                        crate::metadata_read::metadata_text(
+                            &query_result,
+                            row_index,
+                            column_index,
+                            "utf8mb4",
+                        )
+                    };
+                    rows.push(vec![
+                        cell(0)?.unwrap_or_default(),
+                        cell(1)?.unwrap_or_else(|| "-".to_string()),
+                        cell(2)?.unwrap_or_else(|| "-".to_string()),
+                        cell(3)?.unwrap_or_else(|| "-".to_string()),
+                    ]);
+                }
+                rows
             } else {
                 vec![]
             };
@@ -1617,32 +1845,38 @@ impl DatabasePlugin for OraclePlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list columns: {}", e))?;
 
         if let SqlResult::Query(query_result) = result {
-            Ok(query_result
-                .rows
-                .iter()
-                .map(|row| {
-                    let is_nullable = row
-                        .get(2)
-                        .and_then(|v| v.clone())
-                        .unwrap_or("Y".to_string())
-                        == "Y";
-                    let is_pk = row
-                        .get(4)
-                        .and_then(|v| v.clone())
-                        .unwrap_or("N".to_string())
-                        == "Y";
-                    ColumnInfo {
-                        name: row.get(0).and_then(|v| v.clone()).unwrap_or_default(),
-                        data_type: row.get(1).and_then(|v| v.clone()).unwrap_or_default(),
-                        is_nullable,
-                        is_primary_key: is_pk,
-                        default_value: row.get(3).and_then(|v| v.clone()),
-                        comment: row.get(5).and_then(|v| v.clone()),
-                        charset: None,
-                        collation: None,
-                    }
-                })
-                .collect())
+            // Oracle 12c 才有 identity 列，且 `all_tab_columns.identity_column` 在旧版本
+            // 直接报错；用 `all_tab_identity_cols` 单独查并容许失败，旧库就当没有。
+            let identity_columns = self.identity_columns(connection, &owner, table).await;
+            let mut columns = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                let cell = |column_index| {
+                    crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        column_index,
+                        "utf8mb4",
+                    )
+                };
+                let is_nullable = cell(2)?.unwrap_or_else(|| "Y".to_string()) == "Y";
+                let is_pk = cell(4)?.unwrap_or_else(|| "N".to_string()) == "Y";
+                let name = cell(0)?.unwrap_or_default();
+                let is_auto_increment = identity_columns
+                    .iter()
+                    .any(|column| column.eq_ignore_ascii_case(&name));
+                columns.push(ColumnInfo {
+                    name,
+                    data_type: cell(1)?.unwrap_or_default(),
+                    is_nullable,
+                    is_primary_key: is_pk,
+                    default_value: cell(3)?,
+                    comment: cell(5)?,
+                    charset: None,
+                    collation: None,
+                    is_auto_increment,
+                });
+            }
+            Ok(columns)
         } else {
             Ok(vec![])
         }
@@ -1728,15 +1962,19 @@ impl DatabasePlugin for OraclePlugin {
         if let SqlResult::Query(query_result) = result {
             let mut indexes: HashMap<String, IndexInfo> = HashMap::new();
 
-            for row in &query_result.rows {
-                let index_name = row.get(0).and_then(|v| v.clone()).unwrap_or_default();
-                let column_name = row.get(1).and_then(|v| v.clone()).unwrap_or_default();
-                let index_type = row.get(2).and_then(|v| v.clone()).unwrap_or_default();
-                let is_unique = row
-                    .get(3)
-                    .and_then(|v| v.clone())
-                    .unwrap_or("NONUNIQUE".to_string())
-                    == "UNIQUE";
+            for row_index in 0..query_result.rows.len() {
+                let cell = |column_index| {
+                    crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        column_index,
+                        "utf8mb4",
+                    )
+                };
+                let index_name = cell(0)?.unwrap_or_default();
+                let column_name = cell(1)?.unwrap_or_default();
+                let index_type = cell(2)?.unwrap_or_default();
+                let is_unique = cell(3)?.unwrap_or_else(|| "NONUNIQUE".to_string()) == "UNIQUE";
 
                 indexes
                     .entry(index_name.clone())
@@ -1821,16 +2059,24 @@ impl DatabasePlugin for OraclePlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list views: {}", e))?;
 
         if let SqlResult::Query(query_result) = result {
-            Ok(query_result
-                .rows
-                .iter()
-                .map(|row| ViewInfo {
-                    name: row.get(0).and_then(|v| v.clone()).unwrap_or_default(),
+            let mut views = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                let cell = |column_index| {
+                    crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        column_index,
+                        "utf8mb4",
+                    )
+                };
+                views.push(ViewInfo {
+                    name: cell(0)?.unwrap_or_default(),
                     schema: Some(schema.to_string()),
                     definition: None,
-                    comment: row.get(1).and_then(|v| v.clone()),
-                })
-                .collect())
+                    comment: cell(1)?,
+                });
+            }
+            Ok(views)
         } else {
             Ok(vec![])
         }
@@ -1860,18 +2106,22 @@ impl DatabasePlugin for OraclePlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list views: {}", e))?;
 
         let rows: Vec<Vec<String>> = if let SqlResult::Query(query_result) = result {
-            query_result
-                .rows
-                .iter()
-                .map(|row| {
-                    vec![
-                        row.get(0).and_then(|v| v.clone()).unwrap_or_default(),
-                        row.get(1)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                    ]
-                })
-                .collect()
+            let mut rows = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                let cell = |column_index| {
+                    crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        column_index,
+                        "utf8mb4",
+                    )
+                };
+                rows.push(vec![
+                    cell(0)?.unwrap_or_default(),
+                    cell(1)?.unwrap_or_else(|| "-".to_string()),
+                ]);
+            }
+            rows
         } else {
             vec![]
         };
@@ -1912,11 +2162,16 @@ impl DatabasePlugin for OraclePlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list functions: {}", e))?;
 
         if let SqlResult::Query(query_result) = result {
-            Ok(query_result
-                .rows
-                .iter()
-                .map(|row| FunctionInfo {
-                    name: row.get(0).and_then(|v| v.clone()).unwrap_or_default(),
+            let mut functions = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                functions.push(FunctionInfo {
+                    name: crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        0,
+                        "utf8mb4",
+                    )?
+                    .unwrap_or_default(),
                     schema: None,
                     return_type: None,
                     parameters: vec![],
@@ -1924,11 +2179,22 @@ impl DatabasePlugin for OraclePlugin {
                     object_id: None,
                     definition: None,
                     comment: None,
-                })
-                .collect())
+                });
+            }
+            Ok(functions)
         } else {
             Ok(vec![])
         }
+    }
+
+    async fn list_functions_in_schema(
+        &self,
+        connection: &dyn DbConnection,
+        database: &str,
+        schema: Option<String>,
+    ) -> Result<Vec<FunctionInfo>> {
+        let schema = schema.unwrap_or_else(|| database.to_string());
+        self.list_functions(connection, &schema).await
     }
 
     async fn list_functions_view(
@@ -1956,24 +2222,24 @@ impl DatabasePlugin for OraclePlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list functions: {}", e))?;
 
         let rows: Vec<Vec<String>> = if let SqlResult::Query(query_result) = result {
-            query_result
-                .rows
-                .iter()
-                .map(|row| {
-                    vec![
-                        row.get(0).and_then(|v| v.clone()).unwrap_or_default(),
-                        row.get(1)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                        row.get(2)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                        row.get(3)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                    ]
-                })
-                .collect()
+            let mut rows = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                let cell = |column_index| {
+                    crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        column_index,
+                        "utf8mb4",
+                    )
+                };
+                rows.push(vec![
+                    cell(0)?.unwrap_or_default(),
+                    cell(1)?.unwrap_or_else(|| "-".to_string()),
+                    cell(2)?.unwrap_or_else(|| "-".to_string()),
+                    cell(3)?.unwrap_or_else(|| "-".to_string()),
+                ]);
+            }
+            rows
         } else {
             vec![]
         };
@@ -2015,11 +2281,16 @@ impl DatabasePlugin for OraclePlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list procedures: {}", e))?;
 
         if let SqlResult::Query(query_result) = result {
-            Ok(query_result
-                .rows
-                .iter()
-                .map(|row| FunctionInfo {
-                    name: row.get(0).and_then(|v| v.clone()).unwrap_or_default(),
+            let mut procedures = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                procedures.push(FunctionInfo {
+                    name: crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        0,
+                        "utf8mb4",
+                    )?
+                    .unwrap_or_default(),
                     schema: None,
                     return_type: None,
                     parameters: vec![],
@@ -2027,11 +2298,22 @@ impl DatabasePlugin for OraclePlugin {
                     object_id: None,
                     definition: None,
                     comment: None,
-                })
-                .collect())
+                });
+            }
+            Ok(procedures)
         } else {
             Ok(vec![])
         }
+    }
+
+    async fn list_procedures_in_schema(
+        &self,
+        connection: &dyn DbConnection,
+        database: &str,
+        schema: Option<String>,
+    ) -> Result<Vec<FunctionInfo>> {
+        let schema = schema.unwrap_or_else(|| database.to_string());
+        self.list_procedures(connection, &schema).await
     }
 
     async fn list_procedures_view(
@@ -2059,24 +2341,24 @@ impl DatabasePlugin for OraclePlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list procedures: {}", e))?;
 
         let rows: Vec<Vec<String>> = if let SqlResult::Query(query_result) = result {
-            query_result
-                .rows
-                .iter()
-                .map(|row| {
-                    vec![
-                        row.get(0).and_then(|v| v.clone()).unwrap_or_default(),
-                        row.get(1)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                        row.get(2)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                        row.get(3)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                    ]
-                })
-                .collect()
+            let mut rows = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                let cell = |column_index| {
+                    crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        column_index,
+                        "utf8mb4",
+                    )
+                };
+                rows.push(vec![
+                    cell(0)?.unwrap_or_default(),
+                    cell(1)?.unwrap_or_else(|| "-".to_string()),
+                    cell(2)?.unwrap_or_else(|| "-".to_string()),
+                    cell(3)?.unwrap_or_else(|| "-".to_string()),
+                ]);
+            }
+            rows
         } else {
             vec![]
         };
@@ -2121,20 +2403,38 @@ impl DatabasePlugin for OraclePlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list triggers: {}", e))?;
 
         if let SqlResult::Query(query_result) = result {
-            Ok(query_result
-                .rows
-                .iter()
-                .map(|row| TriggerInfo {
-                    name: row.get(0).and_then(|v| v.clone()).unwrap_or_default(),
-                    table_name: row.get(1).and_then(|v| v.clone()).unwrap_or_default(),
-                    event: row.get(2).and_then(|v| v.clone()).unwrap_or_default(),
-                    timing: row.get(3).and_then(|v| v.clone()).unwrap_or_default(),
+            let mut triggers = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                let cell = |column_index| {
+                    crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        column_index,
+                        "utf8mb4",
+                    )
+                };
+                triggers.push(TriggerInfo {
+                    name: cell(0)?.unwrap_or_default(),
+                    table_name: cell(1)?.unwrap_or_default(),
+                    event: cell(2)?.unwrap_or_default(),
+                    timing: cell(3)?.unwrap_or_default(),
                     definition: None,
-                })
-                .collect())
+                });
+            }
+            Ok(triggers)
         } else {
             Ok(vec![])
         }
+    }
+
+    async fn list_triggers_in_schema(
+        &self,
+        connection: &dyn DbConnection,
+        database: &str,
+        schema: Option<String>,
+    ) -> Result<Vec<TriggerInfo>> {
+        let schema = schema.unwrap_or_else(|| database.to_string());
+        self.list_triggers(connection, &schema).await
     }
 
     async fn list_triggers_view(
@@ -2163,27 +2463,25 @@ impl DatabasePlugin for OraclePlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list triggers: {}", e))?;
 
         let rows: Vec<Vec<String>> = if let SqlResult::Query(query_result) = result {
-            query_result
-                .rows
-                .iter()
-                .map(|row| {
-                    vec![
-                        row.get(0).and_then(|v| v.clone()).unwrap_or_default(),
-                        row.get(1)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                        row.get(2)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                        row.get(3)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                        row.get(4)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                    ]
-                })
-                .collect()
+            let mut rows = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                let cell = |column_index| {
+                    crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        column_index,
+                        "utf8mb4",
+                    )
+                };
+                rows.push(vec![
+                    cell(0)?.unwrap_or_default(),
+                    cell(1)?.unwrap_or_else(|| "-".to_string()),
+                    cell(2)?.unwrap_or_else(|| "-".to_string()),
+                    cell(3)?.unwrap_or_else(|| "-".to_string()),
+                    cell(4)?.unwrap_or_else(|| "-".to_string()),
+                ]);
+            }
+            rows
         } else {
             vec![]
         };
@@ -2232,29 +2530,27 @@ impl DatabasePlugin for OraclePlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list sequences: {}", e))?;
 
         if let SqlResult::Query(query_result) = result {
-            Ok(query_result
-                .rows
-                .iter()
-                .map(|row| SequenceInfo {
-                    name: row.get(0).and_then(|v| v.clone()).unwrap_or_default(),
-                    start_value: row
-                        .get(4)
-                        .and_then(|v| v.clone())
-                        .and_then(|s| s.parse().ok()),
-                    increment: row
-                        .get(3)
-                        .and_then(|v| v.clone())
-                        .and_then(|s| s.parse().ok()),
-                    min_value: row
-                        .get(1)
-                        .and_then(|v| v.clone())
-                        .and_then(|s| s.parse().ok()),
-                    max_value: row
-                        .get(2)
-                        .and_then(|v| v.clone())
-                        .and_then(|s| s.parse().ok()),
-                })
-                .collect())
+            let mut sequences = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                sequences.push(SequenceInfo {
+                    name: crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        0,
+                        "utf8mb4",
+                    )?
+                    .unwrap_or_default(),
+                    start_value: crate::metadata_read::metadata_integer(
+                        &query_result,
+                        row_index,
+                        4,
+                    )?,
+                    increment: crate::metadata_read::metadata_integer(&query_result, row_index, 3)?,
+                    min_value: crate::metadata_read::metadata_integer(&query_result, row_index, 1)?,
+                    max_value: crate::metadata_read::metadata_integer(&query_result, row_index, 2)?,
+                });
+            }
+            Ok(sequences)
         } else {
             Ok(vec![])
         }
@@ -2288,33 +2584,27 @@ impl DatabasePlugin for OraclePlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list sequences: {}", e))?;
 
         let rows: Vec<Vec<String>> = if let SqlResult::Query(query_result) = result {
-            query_result
-                .rows
-                .iter()
-                .map(|row| {
-                    vec![
-                        row.get(0).and_then(|v| v.clone()).unwrap_or_default(),
-                        row.get(1)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                        row.get(2)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                        row.get(3)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                        row.get(4)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                        row.get(5)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                        row.get(6)
-                            .and_then(|v| v.clone())
-                            .unwrap_or("-".to_string()),
-                    ]
-                })
-                .collect()
+            let mut rows = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                let cell = |column_index| {
+                    crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        column_index,
+                        "utf8mb4",
+                    )
+                };
+                rows.push(vec![
+                    cell(0)?.unwrap_or_default(),
+                    cell(1)?.unwrap_or_else(|| "-".to_string()),
+                    cell(2)?.unwrap_or_else(|| "-".to_string()),
+                    cell(3)?.unwrap_or_else(|| "-".to_string()),
+                    cell(4)?.unwrap_or_else(|| "-".to_string()),
+                    cell(5)?.unwrap_or_else(|| "-".to_string()),
+                    cell(6)?.unwrap_or_else(|| "-".to_string()),
+                ]);
+            }
+            rows
         } else {
             vec![]
         };
@@ -2553,11 +2843,19 @@ ORDER BY username;"#
             .map(|column| self.quote_identifier(column))
             .collect::<Vec<_>>()
             .join(", ");
+        let referenced_table = match foreign_key.ref_schema.as_deref() {
+            Some(schema) if !schema.trim().is_empty() => format!(
+                "{}.{}",
+                self.quote_identifier(schema),
+                self.quote_identifier(&foreign_key.ref_table)
+            ),
+            _ => self.quote_identifier(&foreign_key.ref_table),
+        };
         let mut definition = format!(
             "CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
             self.quote_identifier(&foreign_key.name),
             columns,
-            self.quote_identifier(&foreign_key.ref_table),
+            referenced_table,
             ref_columns
         );
         if let Some(action) = Self::foreign_key_delete_action_sql(&foreign_key.on_delete) {
@@ -2573,6 +2871,7 @@ ORDER BY username;"#
     ) -> bool {
         left.columns != right.columns
             || left.ref_table != right.ref_table
+            || left.ref_schema != right.ref_schema
             || left.ref_columns != right.ref_columns
             || Self::foreign_key_delete_action_sql(&left.on_delete)
                 != Self::foreign_key_delete_action_sql(&right.on_delete)
@@ -2835,6 +3134,7 @@ ORDER BY username;"#
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::executor::{ExecOptions, SqlSource};
     use crate::plugin::DatabasePlugin;
     use crate::plugin_manifest::{DatabaseActionId, DatabaseFormKind};
     use crate::types::{
@@ -2842,9 +3142,494 @@ mod tests {
         TableDesign, TableOptions, TableRowChange, TableSaveRequest,
     };
     use std::collections::HashMap;
+    use std::sync::Mutex;
+    use tokio::sync::mpsc;
+
+    struct ExportDdlConnection {
+        config: DbConnectionConfig,
+        queries: Mutex<Vec<String>>,
+    }
+
+    impl ExportDdlConnection {
+        fn new() -> Self {
+            Self {
+                config: DbConnectionConfig {
+                    id: "oracle-export-ddl".to_string(),
+                    name: "Oracle export DDL".to_string(),
+                    database_type: DatabaseType::Oracle,
+                    host: "localhost".to_string(),
+                    port: 1521,
+                    username: "APP".to_string(),
+                    password: String::new(),
+                    credential_reference: None,
+                    database: Some("APP".to_string()),
+                    service_name: Some("FREEPDB1".to_string()),
+                    sid: None,
+                    workspace_id: None,
+                    proxy: None,
+                    extra_params: Default::default(),
+                },
+                queries: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn queries(&self) -> Vec<String> {
+            self.queries.lock().expect("queries mutex poisoned").clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DbConnection for ExportDdlConnection {
+        fn config(&self) -> &DbConnectionConfig {
+            &self.config
+        }
+
+        fn set_config_database(&mut self, database: Option<String>) {
+            self.config.database = database;
+        }
+
+        async fn connect(&mut self) -> Result<(), DbError> {
+            Ok(())
+        }
+
+        async fn disconnect(&mut self) -> Result<(), DbError> {
+            Ok(())
+        }
+
+        async fn execute(
+            &self,
+            _plugin: &dyn DatabasePlugin,
+            _script: &str,
+            _options: ExecOptions,
+        ) -> Result<Vec<SqlResult>, DbError> {
+            Err(DbError::query("execute should not be used by export tests"))
+        }
+
+        async fn query(&self, query: &str) -> Result<SqlResult, DbError> {
+            self.queries
+                .lock()
+                .expect("queries mutex poisoned")
+                .push(query.to_string());
+
+            let rows = if query.contains("GET_DDL('TABLE'") {
+                vec![vec![Some(
+                    "CREATE TABLE \"APP\".\"ORDERS\" (
+  \"TENANT_ID\" NUMBER GENERATED BY DEFAULT AS IDENTITY,
+  \"ORDER_ID\" NUMBER NOT NULL,
+  \"CUSTOMER_ID\" NUMBER,
+  CONSTRAINT \"ORDERS_PK\" PRIMARY KEY (\"TENANT_ID\", \"ORDER_ID\"),
+  CONSTRAINT \"ORDERS_CUSTOMER_FK\" FOREIGN KEY (\"CUSTOMER_ID\") REFERENCES \"APP\".\"CUSTOMERS\" (\"ID\") ON DELETE CASCADE,
+  CONSTRAINT \"ORDERS_AMOUNT_CK\" CHECK (\"ORDER_ID\" > 0)
+) TABLESPACE \"USERS\";"
+                        .to_string(),
+                )]]
+            } else if query.contains("ALL_TAB_COMMENTS") {
+                vec![vec![Some("Customer's orders".to_string())]]
+            } else if query.contains("ALL_COL_COMMENTS") {
+                vec![
+                    vec![
+                        Some("TENANT_ID".to_string()),
+                        Some("Tenant identifier".to_string()),
+                    ],
+                    vec![
+                        Some("ORDER_ID".to_string()),
+                        Some("Order identifier".to_string()),
+                    ],
+                ]
+            } else if query.contains("GET_DDL('INDEX'") {
+                vec![vec![Some(
+                    "CREATE INDEX \"APP\".\"IDX_ORDERS_CUSTOMER\" ON \"APP\".\"ORDERS\" (\"CUSTOMER_ID\") TABLESPACE \"USERS\";"
+                        .to_string(),
+                )]]
+            } else {
+                return Err(DbError::query(format!(
+                    "unexpected Oracle export query: {query}"
+                )));
+            };
+
+            Ok(SqlResult::Query(QueryResult {
+                sql: query.to_string(),
+                columns: vec![],
+                column_meta: vec![],
+                rows,
+                binary_cells: vec![],
+                elapsed_ms: 0,
+                ..Default::default()
+            }))
+        }
+
+        async fn current_database(&self) -> Result<Option<String>, DbError> {
+            Ok(Some("APP".to_string()))
+        }
+
+        async fn switch_database(&self, _database: &str) -> Result<(), DbError> {
+            Ok(())
+        }
+
+        async fn execute_streaming(
+            &self,
+            _plugin: &dyn DatabasePlugin,
+            _source: SqlSource,
+            _options: ExecOptions,
+            _sender: mpsc::Sender<crate::connection::StreamingProgress>,
+        ) -> Result<(), DbError> {
+            Ok(())
+        }
+    }
 
     fn create_plugin() -> OraclePlugin {
         OraclePlugin::new()
+    }
+
+    /// 模拟普通权限 Oracle 连接：`all_objects` 只能看到自己的对象，
+    /// 但 `all_users` 能列出全部用户（schema）。
+    struct SchemasConnection {
+        config: DbConnectionConfig,
+        queries: Mutex<Vec<String>>,
+    }
+
+    impl SchemasConnection {
+        fn new() -> Self {
+            Self {
+                config: DbConnectionConfig {
+                    id: "oracle-schemas".to_string(),
+                    name: "Oracle schemas".to_string(),
+                    database_type: DatabaseType::Oracle,
+                    host: "localhost".to_string(),
+                    port: 1521,
+                    username: "APP".to_string(),
+                    password: String::new(),
+                    credential_reference: None,
+                    database: Some("APP".to_string()),
+                    service_name: Some("FREEPDB1".to_string()),
+                    sid: None,
+                    workspace_id: None,
+                    proxy: None,
+                    extra_params: Default::default(),
+                },
+                queries: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn queries(&self) -> Vec<String> {
+            self.queries.lock().expect("queries mutex poisoned").clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DbConnection for SchemasConnection {
+        fn config(&self) -> &DbConnectionConfig {
+            &self.config
+        }
+
+        fn set_config_database(&mut self, _database: Option<String>) {}
+
+        async fn connect(&mut self) -> Result<(), DbError> {
+            Ok(())
+        }
+
+        async fn disconnect(&mut self) -> Result<(), DbError> {
+            Ok(())
+        }
+
+        async fn execute(
+            &self,
+            _plugin: &dyn DatabasePlugin,
+            _script: &str,
+            _options: ExecOptions,
+        ) -> Result<Vec<SqlResult>, DbError> {
+            Err(DbError::query("execute should not be used by schema tests"))
+        }
+
+        async fn query(&self, query: &str) -> Result<SqlResult, DbError> {
+            self.queries
+                .lock()
+                .expect("queries mutex poisoned")
+                .push(query.to_string());
+
+            let first_cell = |values: &[&str]| {
+                values
+                    .iter()
+                    .map(|value| Some(value.to_string()))
+                    .map(|cell| vec![cell])
+                    .collect::<Vec<_>>()
+            };
+            let rows = if query.contains("dba_users") {
+                return Err(DbError::query("ORA-00942: table or view does not exist"));
+            } else if query.contains("all_users") {
+                first_cell(&["APP", "OTHER_USER", "SYS"])
+            } else if query.contains("dual") {
+                first_cell(&["APP"])
+            } else {
+                return Err(DbError::query(format!(
+                    "unexpected Oracle schema query: {query}"
+                )));
+            };
+
+            Ok(SqlResult::Query(QueryResult {
+                sql: query.to_string(),
+                columns: vec!["username".to_string()],
+                column_meta: vec![],
+                rows,
+                binary_cells: vec![],
+                elapsed_ms: 0,
+                ..Default::default()
+            }))
+        }
+
+        async fn current_database(&self) -> Result<Option<String>, DbError> {
+            Ok(Some("APP".to_string()))
+        }
+
+        async fn switch_database(&self, _database: &str) -> Result<(), DbError> {
+            Ok(())
+        }
+
+        async fn execute_streaming(
+            &self,
+            _plugin: &dyn DatabasePlugin,
+            _source: SqlSource,
+            _options: ExecOptions,
+            _sender: mpsc::Sender<crate::connection::StreamingProgress>,
+        ) -> Result<(), DbError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn list_schemas_lists_all_users_for_normal_privilege() {
+        let connection = SchemasConnection::new();
+        let schemas = create_plugin()
+            .list_schemas(&connection, "")
+            .await
+            .expect("listing schemas should succeed");
+
+        assert_eq!(
+            schemas,
+            vec!["APP".to_string(), "OTHER_USER".to_string()],
+            "普通权限下应通过 all_users 列出全部用户 schema，并过滤系统 schema"
+        );
+        let queries = connection.queries();
+        assert!(
+            queries.iter().any(|query| query.contains("all_users")),
+            "降级链应包含 all_users 查询，实际 {queries:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_schemas_falls_back_to_current_user() {
+        let connection = CurrentUserOnlyConnection::new();
+        let schemas = create_plugin()
+            .list_schemas(&connection, "")
+            .await
+            .expect("listing schemas should succeed");
+
+        assert_eq!(schemas, vec!["APP".to_string()]);
+    }
+
+    /// 极端权限：dba_users / all_users 都不可见，只剩 SELECT USER FROM dual。
+    struct CurrentUserOnlyConnection {
+        config: DbConnectionConfig,
+    }
+
+    impl CurrentUserOnlyConnection {
+        fn new() -> Self {
+            Self {
+                config: DbConnectionConfig {
+                    id: "oracle-current-user".to_string(),
+                    name: "Oracle current user".to_string(),
+                    database_type: DatabaseType::Oracle,
+                    host: "localhost".to_string(),
+                    port: 1521,
+                    username: "APP".to_string(),
+                    password: String::new(),
+                    credential_reference: None,
+                    database: Some("APP".to_string()),
+                    service_name: Some("FREEPDB1".to_string()),
+                    sid: None,
+                    workspace_id: None,
+                    proxy: None,
+                    extra_params: Default::default(),
+                },
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DbConnection for CurrentUserOnlyConnection {
+        fn config(&self) -> &DbConnectionConfig {
+            &self.config
+        }
+
+        fn set_config_database(&mut self, _database: Option<String>) {}
+
+        async fn connect(&mut self) -> Result<(), DbError> {
+            Ok(())
+        }
+
+        async fn disconnect(&mut self) -> Result<(), DbError> {
+            Ok(())
+        }
+
+        async fn execute(
+            &self,
+            _plugin: &dyn DatabasePlugin,
+            _script: &str,
+            _options: ExecOptions,
+        ) -> Result<Vec<SqlResult>, DbError> {
+            Err(DbError::query("execute should not be used by schema tests"))
+        }
+
+        async fn query(&self, query: &str) -> Result<SqlResult, DbError> {
+            if query.contains("dba_users") || query.contains("all_users") {
+                return Err(DbError::query("ORA-00942: table or view does not exist"));
+            }
+            let rows = vec![vec![Some("APP".to_string())]];
+            Ok(SqlResult::Query(QueryResult {
+                sql: query.to_string(),
+                columns: vec!["username".to_string()],
+                column_meta: vec![],
+                rows,
+                binary_cells: vec![],
+                elapsed_ms: 0,
+                ..Default::default()
+            }))
+        }
+
+        async fn current_database(&self) -> Result<Option<String>, DbError> {
+            Ok(Some("APP".to_string()))
+        }
+
+        async fn switch_database(&self, _database: &str) -> Result<(), DbError> {
+            Ok(())
+        }
+
+        async fn execute_streaming(
+            &self,
+            _plugin: &dyn DatabasePlugin,
+            _source: SqlSource,
+            _options: ExecOptions,
+            _sender: mpsc::Sender<crate::connection::StreamingProgress>,
+        ) -> Result<(), DbError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn table_data_pagination_uses_oracle_11g_compatible_rownum() {
+        let paginated_query = create_plugin().build_paginated_query(
+            "SELECT ROWID AS \"__rowid__\", t.* FROM \"APP\".\"USERS\" t WHERE active = 1 ORDER BY created_at DESC",
+            10,
+            20,
+            " ORDER BY created_at DESC",
+        );
+        let sql = paginated_query.sql;
+
+        assert!(!sql.contains("OFFSET"));
+        assert!(!sql.contains("FETCH NEXT"));
+        assert!(sql.contains(
+            "SELECT ROWID AS \"__rowid__\", t.* FROM \"APP\".\"USERS\" t WHERE active = 1 ORDER BY created_at DESC"
+        ));
+        assert!(sql.contains("WHERE ROWNUM <= 30"));
+        assert!(sql.contains("\"__navop_pagination_rownum__\" > 20"));
+    }
+
+    #[test]
+    fn first_page_pagination_does_not_expose_an_internal_column() {
+        let paginated_query =
+            create_plugin().build_paginated_query("SELECT * FROM \"USERS\"", 10, 0, "");
+
+        assert_eq!(
+            paginated_query.sql,
+            "SELECT * FROM (SELECT * FROM \"USERS\") WHERE ROWNUM <= 10"
+        );
+
+        let mut query_result = QueryResult {
+            sql: paginated_query.sql.clone(),
+            columns: vec!["id".to_string()],
+            column_meta: vec![],
+            rows: vec![vec![Some("42".to_string())]],
+            binary_cells: vec![],
+            elapsed_ms: 0,
+            ..Default::default()
+        };
+        paginated_query
+            .strip_hidden_result_columns(&mut query_result)
+            .unwrap();
+        assert_eq!(query_result.columns, vec!["id"]);
+    }
+
+    #[tokio::test]
+    async fn export_table_create_sql_preserves_oracle_metadata() {
+        let connection = ExportDdlConnection::new();
+        let ddl = create_plugin()
+            .export_table_create_sql(&connection, "APP", Some("APP"), "ORDERS")
+            .await
+            .expect("Oracle DDL export should succeed");
+
+        assert!(ddl.contains("GENERATED BY DEFAULT AS IDENTITY"));
+        assert!(ddl.contains("PRIMARY KEY (\"TENANT_ID\", \"ORDER_ID\")"));
+        assert!(ddl.contains("FOREIGN KEY (\"CUSTOMER_ID\")"));
+        assert!(ddl.contains("CHECK (\"ORDER_ID\" > 0)"));
+        assert!(ddl.contains("TABLESPACE \"USERS\""));
+        assert!(ddl.contains("COMMENT ON TABLE \"APP\".\"ORDERS\" IS 'Customer''s orders'"));
+        assert!(
+            ddl.contains(
+                "COMMENT ON COLUMN \"APP\".\"ORDERS\".\"TENANT_ID\" IS 'Tenant identifier'"
+            )
+        );
+        assert!(ddl.contains("CREATE INDEX \"APP\".\"IDX_ORDERS_CUSTOMER\""));
+
+        let queries = connection.queries();
+        assert_eq!(queries.len(), 4);
+        assert!(queries[0].contains("GET_DDL('TABLE', 'ORDERS', 'APP')"));
+        assert!(
+            queries[3].contains("NOT EXISTS"),
+            "constraint-backed indexes must be excluded"
+        );
+    }
+
+    #[test]
+    fn table_data_pagination_removes_internal_rownum_column() {
+        let paginated_query =
+            create_plugin().build_paginated_query("SELECT * FROM \"USERS\"", 10, 20, "");
+        let mut query_result = QueryResult {
+            sql: "test".to_string(),
+            columns: vec![
+                "__rowid__".to_string(),
+                "id".to_string(),
+                ORACLE_PAGINATION_ROWNUM_COLUMN.to_string(),
+            ],
+            column_meta: vec![
+                crate::executor::QueryColumnMeta::new("__rowid__", "ROWID"),
+                crate::executor::QueryColumnMeta::new("id", "NUMBER"),
+                crate::executor::QueryColumnMeta::new(ORACLE_PAGINATION_ROWNUM_COLUMN, "NUMBER"),
+            ],
+            rows: vec![vec![
+                Some("AAABBB".to_string()),
+                Some("42".to_string()),
+                Some("21".to_string()),
+            ]],
+            binary_cells: vec![crate::executor::BinaryCell {
+                row_index: 0,
+                column_index: 1,
+                bytes: vec![42],
+            }],
+            elapsed_ms: 0,
+            ..Default::default()
+        };
+
+        paginated_query
+            .strip_hidden_result_columns(&mut query_result)
+            .unwrap();
+
+        assert_eq!(query_result.columns, vec!["__rowid__", "id"]);
+        assert_eq!(
+            query_result.rows,
+            vec![vec![Some("AAABBB".to_string()), Some("42".to_string())]]
+        );
+        assert_eq!(query_result.column_meta.len(), 2);
+        assert_eq!(query_result.binary_cells[0].column_index, 1);
     }
 
     fn user_request(
@@ -2872,6 +3657,7 @@ mod tests {
             comment: None,
             charset: None,
             collation: None,
+            is_auto_increment: false,
         }
     }
 
@@ -3099,7 +3885,7 @@ mod tests {
         let sql = plugin.generate_table_changes_sql(&request);
 
         assert_eq!(
-            "INSERT INTO \"APP\".\"EVENTS\" (\"ID\", \"STARTED_AT\") VALUES ('1', TO_DATE('2026-06-21 14:05:06', 'YYYY-MM-DD HH24:MI:SS'));",
+            "INSERT INTO \"APP\".\"EVENTS\" (\"ID\", \"STARTED_AT\") VALUES (1, TO_DATE('2026-06-21 14:05:06', 'YYYY-MM-DD HH24:MI:SS'));",
             sql
         );
     }
@@ -3156,8 +3942,38 @@ mod tests {
         let sql = plugin.generate_table_changes_sql(&request);
 
         assert_eq!(
-            "INSERT INTO \"APP\".\"EVENTS\" (\"ID\", \"UPDATED_AT\") VALUES ('1', TO_TIMESTAMP_TZ('2026-06-21 14:05:06 +08:00', 'YYYY-MM-DD HH24:MI:SS TZH:TZM'));",
+            "INSERT INTO \"APP\".\"EVENTS\" (\"ID\", \"UPDATED_AT\") VALUES (1, TO_TIMESTAMP_TZ('2026-06-21 14:05:06 +08:00', 'YYYY-MM-DD HH24:MI:SS TZH:TZM'));",
             sql
+        );
+    }
+
+    #[test]
+    fn table_change_sql_formats_oracle_scalar_and_binary_literals() {
+        let plugin = create_plugin();
+        let request = TableSaveRequest {
+            database: String::new(),
+            schema: Some("APP".to_string()),
+            table: "TYPED_VALUES".to_string(),
+            columns: vec![
+                column_info("ID", "NUMBER", true),
+                column_info("ENABLED", "BOOLEAN", false),
+                column_info("PAYLOAD", "RAW(16)", false),
+                column_info("LABEL", "VARCHAR2(20)", false),
+            ],
+            index_infos: vec![],
+            changes: vec![TableRowChange::Added {
+                data: vec![
+                    "12.50".into(),
+                    "true".into(),
+                    TableCellValue::Binary(vec![0xde, 0xad, 0xbe, 0xef]),
+                    "1".into(),
+                ],
+            }],
+        };
+
+        assert_eq!(
+            "INSERT INTO \"APP\".\"TYPED_VALUES\" (\"ID\", \"ENABLED\", \"PAYLOAD\", \"LABEL\") VALUES (12.50, TRUE, HEXTORAW('deadbeef'), '1');",
+            plugin.generate_table_changes_sql(&request)
         );
     }
 
@@ -3465,6 +4281,7 @@ mod tests {
                 name: "fk_order_items_order".to_string(),
                 columns: vec!["order_id".to_string()],
                 ref_table: "orders".to_string(),
+                ref_schema: None,
                 ref_columns: vec!["id".to_string()],
                 on_delete: "CASCADE".to_string(),
                 on_update: String::new(),
@@ -3494,6 +4311,7 @@ mod tests {
                 name: "fk_order_items_order".to_string(),
                 columns: vec!["order_id".to_string()],
                 ref_table: "orders".to_string(),
+                ref_schema: None,
                 ref_columns: vec!["id".to_string()],
                 on_delete: "SET NULL".to_string(),
                 on_update: "CASCADE".to_string(),
@@ -3735,6 +4553,7 @@ mod tests {
                 name: "fk_order_items_legacy".to_string(),
                 columns: vec!["legacy_order_id".to_string()],
                 ref_table: "orders".to_string(),
+                ref_schema: None,
                 ref_columns: vec!["id".to_string()],
                 on_delete: String::new(),
                 on_update: String::new(),
@@ -3753,6 +4572,7 @@ mod tests {
                 name: "fk_order_items_order".to_string(),
                 columns: vec!["order_id".to_string()],
                 ref_table: "orders".to_string(),
+                ref_schema: None,
                 ref_columns: vec!["id".to_string()],
                 on_delete: "CASCADE".to_string(),
                 on_update: String::new(),

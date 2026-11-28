@@ -7,9 +7,8 @@ use gpui::{
     div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::menu::ContextMenuExt as _;
-use gpui_component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, Size, StyledExt as _, h_flex, v_flex,
-};
+use gpui_component::{Icon, Sizable as _, Size, StyledExt as _, h_flex, v_flex};
+use one_assets::IconName;
 use rust_i18n::t;
 
 use super::clipboard::WORKSPACE_EXPLORER_KEY_CONTEXT;
@@ -147,14 +146,20 @@ impl WorkspaceExplorer {
         let rows = visible_rows(&self.root, &self.listings, &self.expanded);
         let explorer = cx.entity();
         let root = self.root.clone();
-        let mut section = v_flex().w_full().child(
-            div()
-                .id("workspace-files-context-region")
-                .child(self.render_section_header(ExplorerSection::Files, cx))
-                .context_menu(move |menu, window, cx| {
-                    build_files_context_menu(menu, explorer.clone(), root.clone(), window, cx)
-                }),
-        );
+        let has_rows = !rows.is_empty();
+        let mut section = v_flex()
+            .w_full()
+            .when(!has_rows && self.files_expanded, |section| {
+                section.min_h(px(80.0))
+            })
+            .context_menu(move |menu, window, cx| {
+                build_files_context_menu(menu, explorer.clone(), root.clone(), window, cx)
+            })
+            .child(
+                div()
+                    .id("workspace-files-context-region")
+                    .child(self.render_section_header(ExplorerSection::Files, cx)),
+            );
         if self.files_expanded {
             section = section.children(rows.into_iter().map(|row| self.render_file_row(row, cx)));
         }
@@ -175,7 +180,7 @@ impl WorkspaceExplorer {
         } else {
             self.theme.muted
         };
-        let tree = cx.theme().geometry.tree;
+        let tree = one_ui::theme_geometry().tree;
         h_flex()
             .id(SharedString::from(format!(
                 "workspace-file-row-{}",

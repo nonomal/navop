@@ -1,27 +1,32 @@
-use crate::search_shortcut::{DB_SEARCH_CONTEXT, FocusSearchInput, focus_search_input};
+use crate::search_shortcut::{
+    DB_SEARCH_CONTEXT, FocusSearchInput, RefreshDatabasePanel, SaveDatabaseChanges,
+    focus_search_input,
+};
 use futures::channel::oneshot;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, AsyncApp, Context, DragMoveEvent, Entity, EntityId, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement, IntoElement, ListSizingBehavior, MouseButton, ParentElement,
-    Pixels, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
-    UniformListScrollHandle, Window, div, px, uniform_list,
+    AnyElement, App, AsyncApp, ClipboardItem, Context, Div, DragMoveEvent, Entity, EntityId,
+    EventEmitter, FocusHandle, Focusable, Hsla, InteractiveElement, IntoElement,
+    ListSizingBehavior, MouseButton, ParentElement, Pixels, Render, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Subscription, Task, UniformListScrollHandle, Window, div,
+    px, uniform_list,
 };
 use gpui_component::{
-    ActiveTheme, Icon, IconName, IconSize, IndexPath, Sizable, Size, WindowExt,
-    button::{Button, ButtonVariants, IconButton},
+    ActiveTheme, Disableable, Icon, IndexPath, Sizable, Size, Theme, WindowExt,
+    button::{Button, ButtonVariants},
     checkbox::Checkbox,
-    clipboard::Clipboard,
-    dialog::DialogButtonProps,
+    dialog::{DialogButtonProps, DialogFooter},
     form::{field, h_form},
     h_flex,
-    highlighter::Language,
-    input::{Input, InputEvent, InputState},
+    input::{Editor, EditorState, Input, InputEvent, InputState},
     scroll::Scrollbar,
     select::{Select, SelectEvent, SelectItem, SelectState},
+    spinner::Spinner,
     tab::{Tab, TabBar},
     v_flex,
 };
+use one_assets::IconName;
+use one_ui::{IconButton, IconSize as OneIconSize};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -41,12 +46,16 @@ use db::types::{
     ParsedColumnType, TableDesign, TableInfo, TableOptions,
 };
 use gpui_component::select::SearchableVec;
+use one_core::gpui_tokio::Tokio;
 use one_core::storage::DatabaseType;
 use one_core::tab_container::{TabContainer, TabContent, TabContentEvent};
 use rust_i18n::t;
 
-const COLUMN_EDITOR_RESIZE_HANDLE_WIDTH: Pixels = px(6.0);
-const COLUMN_EDITOR_COLUMN_COUNT: usize = 7;
+/// 列宽抓取区在列边界两侧各自的宽度。
+const COLUMN_EDITOR_RESIZE_GRAB_PADDING: Pixels = px(4.0);
+/// 分隔线本身的宽度。
+const COLUMN_EDITOR_RESIZE_LINE_WIDTH: Pixels = px(1.0);
+const COLUMN_EDITOR_COLUMN_COUNT: usize = 8;
 const COLUMN_NAME_COL: usize = 0;
 const COLUMN_TYPE_COL: usize = 1;
 const COLUMN_LENGTH_COL: usize = 2;
@@ -54,6 +63,8 @@ const COLUMN_SCALE_COL: usize = 3;
 const COLUMN_NULLABLE_COL: usize = 4;
 const COLUMN_PRIMARY_KEY_COL: usize = 5;
 const COLUMN_AUTO_INCREMENT_COL: usize = 6;
+/// 默认值列紧跟在自增之后、注释之前，与各家设计器的习惯顺序一致。
+const COLUMN_DEFAULT_COL: usize = 7;
 const COLUMN_DRAG_HANDLE_WIDTH: Pixels = px(24.0);
 const COLUMN_EDITOR_DEFAULT_WIDTHS: [Pixels; COLUMN_EDITOR_COLUMN_COUNT] = [
     px(160.0),
@@ -63,6 +74,7 @@ const COLUMN_EDITOR_DEFAULT_WIDTHS: [Pixels; COLUMN_EDITOR_COLUMN_COUNT] = [
     px(50.0),
     px(50.0),
     px(50.0),
+    px(120.0),
 ];
 const COLUMN_EDITOR_MIN_WIDTHS: [Pixels; COLUMN_EDITOR_COLUMN_COUNT] = [
     px(96.0),
@@ -72,6 +84,7 @@ const COLUMN_EDITOR_MIN_WIDTHS: [Pixels; COLUMN_EDITOR_COLUMN_COUNT] = [
     px(42.0),
     px(42.0),
     px(42.0),
+    px(80.0),
 ];
 const COLUMN_EDITOR_MAX_WIDTHS: [Pixels; COLUMN_EDITOR_COLUMN_COUNT] = [
     px(360.0),
@@ -81,7 +94,22 @@ const COLUMN_EDITOR_MAX_WIDTHS: [Pixels; COLUMN_EDITOR_COLUMN_COUNT] = [
     px(120.0),
     px(120.0),
     px(140.0),
+    px(260.0),
 ];
+
+/// 列/索引行的选中底色透明度。
+const SELECTED_ROW_BACKGROUND_OPACITY: f32 = 0.1;
+/// 列/索引行的悬停底色透明度。
+const HOVERED_ROW_BACKGROUND_OPACITY: f32 = 0.3;
+
+/// 行悬停时叠加的底色。
+///
+/// 选中的行返回 `None`：悬停样式是在基础样式之后 refine 的，一旦叠加就会把选中
+/// 底色整个盖掉，看起来就像「鼠标移到这一行，高亮没了」。树视图同样只在未选中
+/// 的行上叠加悬停底色。
+fn row_hover_background(is_selected: bool, theme: &Theme) -> Option<Hsla> {
+    (!is_selected).then(|| theme.muted.opacity(HOVERED_ROW_BACKGROUND_OPACITY))
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum DesignerTab {
@@ -155,13 +183,34 @@ pub(crate) fn build_table_design_from_metadata(
     table_info: Option<&TableInfo>,
     plugin: Option<&dyn DatabasePlugin>,
 ) -> TableDesign {
+    // IPC 驱动的 schema/columns 不一定回列级主键（共享 handleSchemaColumns
+    // 不查约束），但 schema/indexes 会标记 PK 索引——从它的成员反推列主键。
+    // 原生插件两条路都有，先到先得，不覆盖已有 true。
+    // Oracle 家族的字典列名全大写，列名可能小写——不区分大小写匹配。
+    let pk_members: std::collections::HashSet<String> = indexes
+        .iter()
+        .filter(|idx| idx.is_primary || idx.name.eq_ignore_ascii_case("PRIMARY"))
+        .flat_map(|idx| idx.columns.iter())
+        .map(|name| name.to_ascii_uppercase())
+        .collect();
+    let columns: Vec<ColumnInfo> = columns
+        .iter()
+        .map(|col| {
+            let mut col = col.clone();
+            if !col.is_primary_key && pk_members.contains(&col.name.to_ascii_uppercase()) {
+                col.is_primary_key = true;
+            }
+            col
+        })
+        .collect();
+    let primary_key_count = columns.iter().filter(|col| col.is_primary_key).count();
     let column_defs: Vec<ColumnDefinition> = columns
         .iter()
         .map(|col| {
             let parsed = plugin
                 .map(|plugin| plugin.parse_column_type(&col.data_type))
                 .unwrap_or_else(|| fallback_parse_column_type(&col.data_type));
-            column_info_to_definition(database_type.clone(), col, parsed)
+            column_info_to_definition(database_type.clone(), col, parsed, primary_key_count)
         })
         .collect();
 
@@ -181,6 +230,11 @@ pub(crate) fn build_table_design_from_metadata(
     let mut options = TableOptions::default();
     if let Some(table_info) = table_info {
         options.comment = table_info.comment.clone().unwrap_or_default();
+        // issue #586：既有表的引擎/字符集/排序规则必须一起带进原始设计，
+        // 否则设计器只能看到默认值，保存时也无从判断表设置是否被改动。
+        options.engine = table_info.engine.clone();
+        options.charset = table_info.charset.clone();
+        options.collation = table_info.collation.clone();
     }
 
     TableDesign {
@@ -197,17 +251,15 @@ fn column_info_to_definition(
     database_type: DatabaseType,
     col: &ColumnInfo,
     parsed: ParsedColumnType,
+    primary_key_count: usize,
 ) -> ColumnDefinition {
+    let is_auto_increment =
+        column_is_auto_increment(&database_type, col, &parsed, primary_key_count);
     let base_type = parsed.base_type;
     let data_type = if let Some(enum_values) = parsed.enum_values {
         format!("{}({})", base_type, enum_values)
     } else {
         base_type.clone()
-    };
-    let is_auto_increment = if matches!(database_type, DatabaseType::SQLite) {
-        col.is_primary_key && base_type.eq_ignore_ascii_case("INTEGER")
-    } else {
-        parsed.is_auto_increment
     };
 
     ColumnDefinition {
@@ -225,6 +277,28 @@ fn column_info_to_definition(
         charset: col.charset.clone(),
         collation: col.collation.clone(),
     }
+}
+
+/// 某列在设计器里是否算自增列。
+///
+/// 优先信元数据：各插件已按引擎语义填好 `is_auto_increment`（MSSQL IDENTITY、MySQL EXTRA、
+/// PG serial/identity）；元数据没给时，SQLite 按「单列 INTEGER 主键 = rowid 别名」兜底
+/// （联合主键、WITHOUT ROWID 表都不算），其它引擎退回类型字符串解析。
+fn column_is_auto_increment(
+    database_type: &DatabaseType,
+    col: &ColumnInfo,
+    parsed: &ParsedColumnType,
+    primary_key_count: usize,
+) -> bool {
+    if col.is_auto_increment {
+        return true;
+    }
+    if matches!(database_type, DatabaseType::SQLite) {
+        return col.is_primary_key
+            && parsed.base_type.eq_ignore_ascii_case("INTEGER")
+            && primary_key_count == 1;
+    }
+    parsed.is_auto_increment
 }
 
 fn fallback_parse_column_type(data_type: &str) -> ParsedColumnType {
@@ -267,7 +341,7 @@ fn extract_scale_from_type_str(data_type: &str) -> Option<u32> {
     None
 }
 
-fn find_loaded_table_info(
+pub(crate) fn find_loaded_table_info(
     tables: Vec<TableInfo>,
     table_name: &str,
     schema_name: Option<&str>,
@@ -276,15 +350,24 @@ fn find_loaded_table_info(
         if table.name != table_name {
             return false;
         }
-        match schema_name {
-            Some(schema) => table.schema.as_deref() == Some(schema),
-            None => true,
+        match (schema_name, table.schema.as_deref()) {
+            // 驱动没有返回 schema 信息时,退化按表名匹配。
+            // 宿主调用 list_tables 时已带上 schema 过滤条件,所以同名表
+            // 在结果集中通常唯一。
+            (Some(_), None) => true,
+            (Some(schema), Some(table_schema)) => schema == table_schema,
+            (None, _) => true,
         }
     })
 }
 
 fn column_order_snapshot(design: &TableDesign) -> Vec<&str> {
     design.columns.iter().map(|col| col.name.as_str()).collect()
+}
+
+/// 复制预览页签内容的载荷：空白内容返回 `None`，避免把空串写进剪贴板。
+fn preview_sql_to_copy(sql: &str) -> Option<ClipboardItem> {
+    (!sql.trim().is_empty()).then(|| ClipboardItem::new_string(sql.to_string()))
 }
 
 pub struct TableDesigner {
@@ -300,11 +383,16 @@ pub struct TableDesigner {
     auto_increment_input: Entity<InputState>,
     columns_editor: Entity<ColumnsEditor>,
     indexes_editor: Entity<IndexesEditor>,
-    _charsets: Vec<CharsetInfo>,
-    sql_preview_input: Entity<InputState>,
-    ddl_preview_input: Entity<InputState>,
+    engines: Vec<EngineSelectItem>,
+    charsets: Vec<CharsetInfo>,
+    sql_preview_input: Entity<EditorState>,
+    ddl_preview_input: Entity<EditorState>,
     preview_refresh_state: PreviewRefreshScheduleState,
     metadata_load_seq: usize,
+    structure_load: StructureLoadState,
+    preview_generation: usize,
+    sql_preview_loading: bool,
+    executing: bool,
     original_design: Option<TableDesign>,
     _subscriptions: Vec<Subscription>,
 }
@@ -351,7 +439,71 @@ impl PreviewRefreshScheduleState {
     }
 }
 
+/// 表结构加载的触发来源。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StructureLoadReason {
+    /// 打开既有表设计器时的首次加载。
+    InitialOpen,
+    /// 保存成功后按最新结构重载。
+    AfterSave,
+    /// 用户在列/索引工具栏主动刷新结构。
+    ManualRefresh,
+}
+
+/// 表结构加载态。
+///
+/// 首次打开和手动刷新都会把整块面板换成加载中：前者还没有结构可显示，
+/// 后者需要明确表达正在从数据库重建当前表单。保存后的自动重载留在原地，
+/// 避免表单闪烁。
+#[derive(Default)]
+struct StructureLoadState {
+    loading: bool,
+    refreshing: bool,
+}
+
+impl StructureLoadState {
+    fn begin(&mut self, reason: StructureLoadReason) {
+        self.loading = matches!(
+            reason,
+            StructureLoadReason::InitialOpen | StructureLoadReason::ManualRefresh
+        );
+        self.refreshing = true;
+    }
+
+    /// 加载结束（成功或失败都要调，否则面板会一直停在加载中）。
+    fn finish(&mut self) {
+        self.loading = false;
+        self.refreshing = false;
+    }
+
+    fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    fn is_refreshing(&self) -> bool {
+        self.refreshing
+    }
+}
+
 impl TableDesigner {
+    fn on_action_refresh_database_panel(
+        &mut self,
+        _: &RefreshDatabasePanel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.refresh_structure(window, cx);
+    }
+
+    fn on_action_save_database_changes(
+        &mut self,
+        _: &SaveDatabaseChanges,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.save(window, cx);
+    }
+
     pub fn new(
         title: impl Into<SharedString>,
         config: TableDesignerConfig,
@@ -394,7 +546,7 @@ impl TableDesigner {
             if engines.is_empty() {
                 SelectState::new(vec![], None, window, cx)
             } else {
-                SelectState::new(engines, Some(IndexPath::new(0)), window, cx)
+                SelectState::new(engines.clone(), Some(IndexPath::new(0)), window, cx)
             }
         });
 
@@ -430,28 +582,28 @@ impl TableDesigner {
             )
         });
 
+        let can_refresh_structure = config.table_name.is_some();
         let columns_editor = cx.new(|cx| {
             ColumnsEditor::new(
                 config.database_type.clone(),
                 charsets.clone(),
                 column_editor_capabilities,
+                can_refresh_structure,
                 window,
                 cx,
             )
         });
-        let indexes_editor = cx.new(|cx| IndexesEditor::new(window, cx));
+        let indexes_editor = cx.new(|cx| IndexesEditor::new(can_refresh_structure, window, cx));
 
         let sql_preview_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .code_editor(Language::from_str("sql"))
+            EditorState::new(window, cx)
+                .language("sql")
                 .line_number(false)
-                .multi_line(true)
         });
         let ddl_preview_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .code_editor(Language::from_str("sql"))
+            EditorState::new(window, cx)
+                .language("sql")
                 .line_number(false)
-                .multi_line(true)
         });
 
         let name_sub = cx.subscribe_in(
@@ -501,16 +653,18 @@ impl TableDesigner {
         let cols_sub = cx.subscribe_in(
             &columns_editor,
             window,
-            |this, _, _: &ColumnsEditorEvent, window, cx| {
-                this.schedule_preview_refresh(window, cx);
+            |this, _, event: &ColumnsEditorEvent, window, cx| match event {
+                ColumnsEditorEvent::Changed => this.schedule_preview_refresh(window, cx),
+                ColumnsEditorEvent::RefreshRequested => this.refresh_structure(window, cx),
             },
         );
 
         let idx_sub = cx.subscribe_in(
             &indexes_editor,
             window,
-            |this, _, _: &IndexesEditorEvent, window, cx| {
-                this.schedule_preview_refresh(window, cx);
+            |this, _, event: &IndexesEditorEvent, window, cx| match event {
+                IndexesEditorEvent::Changed => this.schedule_preview_refresh(window, cx),
+                IndexesEditorEvent::RefreshRequested => this.refresh_structure(window, cx),
             },
         );
 
@@ -527,11 +681,16 @@ impl TableDesigner {
             auto_increment_input,
             columns_editor,
             indexes_editor,
-            _charsets: charsets,
+            engines,
+            charsets,
             sql_preview_input,
             ddl_preview_input,
             preview_refresh_state: PreviewRefreshScheduleState::default(),
             metadata_load_seq: 0,
+            structure_load: StructureLoadState::default(),
+            preview_generation: 0,
+            sql_preview_loading: false,
+            executing: false,
             original_design: None,
             _subscriptions: vec![
                 name_sub,
@@ -548,7 +707,7 @@ impl TableDesigner {
         designer.update_previews(window, cx);
 
         if designer.config.table_name.is_some() {
-            designer.load_table_structure("initial_open", cx);
+            designer.load_table_structure(StructureLoadReason::InitialOpen, cx);
         }
 
         designer
@@ -592,20 +751,185 @@ impl TableDesigner {
             .cloned()
             .unwrap_or_else(|| "utf8mb4".to_string());
 
-        let collations = Self::get_collations(&self.config.database_type, &selected_charset, cx);
-        let collation_items: Vec<CollationSelectItem> = collations
-            .iter()
+        let mut collations =
+            Self::get_collations(&self.config.database_type, &selected_charset, cx);
+        // issue #586：回填表的排序规则时要能在字符集切换后保住它。观察者晚于
+        // 回填执行，若无条件选回字符集默认值，用户看到的仍是「默认」。
+        // 只有当前排序规则自成一个字符集（与选中字符集不兼容）时才退到默认值，
+        // 用户手动切换字符集正属于这种情况。
+        let current_collation = self
+            .collation_select
+            .read(cx)
+            .selected_value()
             .cloned()
+            .filter(|value| !value.is_empty());
+        if let Some(collation) = current_collation.as_deref() {
+            if Self::collation_belongs_to_charset(collation, &selected_charset)
+                && !collations.iter().any(|info| info.name == collation)
+            {
+                // 服务端扩展排序规则不在插件静态列表里，补进来才能保住它。
+                collations.insert(
+                    0,
+                    CollationInfo {
+                        name: collation.to_string(),
+                        charset: selected_charset.clone(),
+                        is_default: false,
+                    },
+                );
+            }
+        }
+        let collation_items: Vec<CollationSelectItem> = collations
+            .into_iter()
             .map(|info| CollationSelectItem { info })
             .collect();
         let default_idx = collation_items
             .iter()
             .position(|c| c.info.is_default)
             .unwrap_or(0);
+        let selected_idx = current_collation
+            .and_then(|collation| {
+                collation_items
+                    .iter()
+                    .position(|item| item.info.name == collation)
+            })
+            .unwrap_or(default_idx);
 
         self.collation_select.update(cx, |state, inner_cx| {
             state.set_items(collation_items, window, inner_cx);
-            state.set_selected_index(Some(IndexPath::new(default_idx)), window, inner_cx);
+            state.set_selected_index(Some(IndexPath::new(selected_idx)), window, inner_cx);
+        });
+    }
+
+    /// 排序规则名以字符集名为前缀（`utf8mb4_0900_ai_ci`），据此判断
+    /// 它是否属于当前字符集，避免切换字符集后还挂着上一个字符集的排序规则。
+    fn collation_belongs_to_charset(collation: &str, charset: &str) -> bool {
+        collation
+            .strip_prefix(charset)
+            .is_some_and(|rest| rest.starts_with('_'))
+    }
+
+    /// issue #586：把既有表的引擎/字符集/排序规则回填到选项栏，
+    /// 并让新增列默认继承这套表设置。
+    fn apply_loaded_table_options(
+        &mut self,
+        options: &TableOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(engine) = options.engine.as_deref().filter(|value| !value.is_empty()) {
+            // 引擎清单同样来自插件静态能力描述，服务端新引擎需要先补进列表。
+            if !self.engines.iter().any(|item| item.name == engine) {
+                self.engines.push(EngineSelectItem {
+                    name: engine.to_string(),
+                });
+                let items = self.engines.clone();
+                self.engine_select.update(cx, |state, cx| {
+                    state.set_items(items, window, cx);
+                });
+            }
+            if self
+                .engine_select
+                .read(cx)
+                .selected_value()
+                .map(String::as_str)
+                != Some(engine)
+            {
+                let engine = engine.to_string();
+                self.engine_select.update(cx, |state, cx| {
+                    state.set_selected_value(&engine, window, cx);
+                });
+            }
+        }
+
+        // 个别驱动只回传排序规则、不回传字符集；MySQL 的排序规则名本身
+        // 带字符集前缀，据此把字符集补回来，避免选项栏落回默认值。
+        let loaded_charset = options
+            .charset
+            .clone()
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                let collation = options
+                    .collation
+                    .as_deref()
+                    .filter(|value| !value.is_empty())?;
+                let charset = collation.split('_').next()?;
+                self.charsets
+                    .iter()
+                    .any(|info| info.name == charset)
+                    .then(|| charset.to_string())
+            });
+
+        if let Some(charset) = loaded_charset.as_deref() {
+            // 服务端可能返回插件静态字符集列表之外的字符集。此时必须补进
+            // 列表再选中，否则会落回第一项，保存时误改表字符集。
+            if !self.charsets.iter().any(|info| info.name == charset) {
+                self.charsets.push(CharsetInfo {
+                    name: charset.to_string(),
+                    description: charset.to_string(),
+                    default_collation: options.collation.clone().unwrap_or_default(),
+                });
+                let items: Vec<CharsetSelectItem> = self
+                    .charsets
+                    .iter()
+                    .cloned()
+                    .map(|info| CharsetSelectItem { info })
+                    .collect();
+                self.charset_select.update(cx, |state, cx| {
+                    state.set_items(items, window, cx);
+                });
+            }
+            let charset = charset.to_string();
+            self.charset_select.update(cx, |state, cx| {
+                state.set_selected_value(&charset, window, cx);
+            });
+            self.apply_loaded_charset_collations(
+                &charset,
+                options.collation.as_deref(),
+                window,
+                cx,
+            );
+        }
+
+        self.columns_editor.update(cx, |editor, cx| {
+            editor.set_table_defaults(loaded_charset, options.collation.clone());
+            cx.notify();
+        });
+    }
+
+    /// 按表字符集重建排序规则列表，并选中表自己的排序规则。
+    fn apply_loaded_charset_collations(
+        &mut self,
+        charset: &str,
+        collation: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut collations = Self::get_collations(&self.config.database_type, charset, cx);
+        if let Some(collation) = collation.filter(|value| !value.is_empty()) {
+            if !collations.iter().any(|info| info.name == collation) {
+                // 元数据里的排序规则可能不在插件的静态列表中，补进来才能显示真实值。
+                collations.insert(
+                    0,
+                    CollationInfo {
+                        name: collation.to_string(),
+                        charset: charset.to_string(),
+                        is_default: false,
+                    },
+                );
+            }
+        }
+        let items: Vec<CollationSelectItem> = collations
+            .into_iter()
+            .map(|info| CollationSelectItem { info })
+            .collect();
+        let selected_idx = collation
+            .and_then(|collation| items.iter().position(|item| item.info.name == collation))
+            .or_else(|| items.iter().position(|item| item.info.is_default))
+            .unwrap_or(0);
+
+        self.collation_select.update(cx, |state, cx| {
+            state.set_items(items, window, cx);
+            state.set_selected_index(Some(IndexPath::new(selected_idx)), window, cx);
         });
     }
 
@@ -679,77 +1003,106 @@ impl TableDesigner {
             .collect()
     }
 
-    fn build_diff_preview_sql(
-        &self,
-        design: &TableDesign,
-        column_renames: &[(String, String)],
-        cx: &App,
-    ) -> String {
-        let global_state = cx.global::<GlobalDbState>().clone();
-
-        if let Ok(plugin) = global_state
-            .db_manager
-            .get_plugin(&self.config.database_type)
-        {
-            if let Some(original) = &self.original_design {
-                let normalized = Self::normalize_column_renames(original, design, column_renames);
-                plugin.build_alter_table_sql_with_renames(original, design, &normalized)
-            } else {
-                plugin.build_create_table_sql(design)
-            }
-        } else {
-            String::new()
-        }
-    }
-
-    fn build_ddl_preview_sql(&self, design: &TableDesign, cx: &App) -> String {
-        if design.table_name.trim().is_empty() || design.columns.is_empty() {
-            return String::new();
-        }
-
-        let global_state = cx.global::<GlobalDbState>().clone();
-        if let Ok(plugin) = global_state
-            .db_manager
-            .get_plugin(&self.config.database_type)
-        {
-            plugin.build_create_table_sql(design)
-        } else {
-            String::new()
-        }
-    }
-
     fn update_previews(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let global_state = cx.global::<GlobalDbState>().clone();
+        let connection_id = self.config.connection_id.clone();
+        let database_name = self.config.database_name.clone();
+        let schema_name = self.config.schema_name.clone();
         let design = self.collect_design(cx);
         let column_renames = self.collect_column_renames(cx);
-        let sql = self.build_diff_preview_sql(&design, &column_renames, cx);
-        let ddl = self.build_ddl_preview_sql(&design, cx);
+        let original = self.original_design.clone();
+        let column_renames = match &original {
+            Some(original) => Self::normalize_column_renames(original, &design, &column_renames),
+            None => column_renames,
+        };
 
-        if let Some(original) = &self.original_design {
-            if Self::sql_has_changes(&sql) {
-                let original_order = column_order_snapshot(original);
-                let current_order = column_order_snapshot(&design);
-                tracing::warn!(
-                    target: "table_designer_diag",
-                    table = %design.table_name,
-                    database_type = ?self.config.database_type,
-                    ?column_renames,
-                    ?original_order,
-                    ?current_order,
-                    original_columns = ?original.columns,
-                    current_columns = ?design.columns,
-                    sql = %sql,
-                    "[table_designer_diag] existing table preview detected diff"
-                );
-            }
-        }
-
-        self.sql_preview_input.update(cx, |state, cx| {
-            state.set_value(sql, window, cx);
-        });
-        self.ddl_preview_input.update(cx, |state, cx| {
-            state.set_value(ddl, window, cx);
-        });
+        // 预览与保存共用同一条异步驱动路径（build_table_design_sql），由插件
+        // （driver jar）生成方言正确的 DDL / COMMENT，其他数据库同样受益。
+        self.preview_generation += 1;
+        let generation = self.preview_generation;
+        self.sql_preview_loading = true;
         cx.notify();
+        let window_handle = window.window_handle();
+
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let sql_result = global_state
+                .build_table_design_sql(
+                    cx,
+                    connection_id.clone(),
+                    database_name.clone(),
+                    schema_name.clone(),
+                    original.clone(),
+                    design.clone(),
+                    column_renames.clone(),
+                )
+                .await;
+
+            // 完整 CREATE TABLE 预览：新建表时与 SQL 预览相同；编辑既有表时
+            // 单独通过驱动生成完整建表 DDL。
+            let ddl_result = if original.is_some() {
+                Some(
+                    global_state
+                        .build_table_design_sql(
+                            cx,
+                            connection_id,
+                            database_name,
+                            schema_name,
+                            None,
+                            design.clone(),
+                            Vec::new(),
+                        )
+                        .await,
+                )
+            } else {
+                None
+            };
+
+            let _ = cx.update(|cx: &mut App| {
+                let _ = cx.update_window(window_handle, |_, window, cx| {
+                    let _ = this.update(cx, |designer, cx| {
+                        if designer.preview_generation != generation {
+                            return;
+                        }
+                        designer.sql_preview_loading = false;
+                        if let Ok(sql) = &sql_result {
+                            if let Some(original) = &designer.original_design {
+                                if Self::sql_has_changes(sql) {
+                                    let original_order = column_order_snapshot(original);
+                                    let current_order = column_order_snapshot(&design);
+                                    tracing::warn!(
+                                        target: "table_designer_diag",
+                                        table = %design.table_name,
+                                        database_type = ?designer.config.database_type,
+                                        ?column_renames,
+                                        ?original_order,
+                                        ?current_order,
+                                        original_columns = ?original.columns,
+                                        current_columns = ?design.columns,
+                                        sql = %sql,
+                                        "[table_designer_diag] existing table preview detected diff"
+                                    );
+                                }
+                            }
+                            designer.sql_preview_input.update(cx, |state, cx| {
+                                state.set_value(sql.clone(), window, cx);
+                            });
+                            if ddl_result.is_none() {
+                                designer.ddl_preview_input.update(cx, |state, cx| {
+                                    state.set_value(sql.clone(), window, cx);
+                                });
+                            }
+                        }
+                        if let Some(Ok(ddl)) = &ddl_result {
+                            designer.ddl_preview_input.update(cx, |state, cx| {
+                                state.set_value(ddl.clone(), window, cx);
+                            });
+                        }
+                        cx.notify();
+                    });
+                });
+            });
+        })
+        .detach();
     }
 
     fn schedule_preview_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -800,6 +1153,9 @@ impl TableDesigner {
         let global_state = cx.global::<GlobalDbState>().clone();
         let window_handle = window.window_handle();
 
+        self.executing = true;
+        cx.notify();
+
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             let result = global_state
                 .execute_script(
@@ -815,6 +1171,10 @@ impl TableDesigner {
             let _ = cx.update(|cx: &mut App| {
                 let _ = cx.update_window(window_handle, |_, window, cx| match &result {
                     Ok(results) => {
+                        let _ = this.update(cx, |designer, cx| {
+                            designer.executing = false;
+                            cx.notify();
+                        });
                         let has_error = results.iter().any(|r| r.is_error());
                         if has_error {
                             let error_msg = results
@@ -854,7 +1214,10 @@ impl TableDesigner {
                                             designer.config.table_name =
                                                 Some(request.table_name.clone());
                                         }
-                                        designer.load_table_structure("after_save", cx);
+                                        designer.load_table_structure(
+                                            StructureLoadReason::AfterSave,
+                                            cx,
+                                        );
                                     }
                                     ExecuteSuccessBehavior::CloseTab {
                                         tab_container,
@@ -886,6 +1249,10 @@ impl TableDesigner {
                             t!("Table.modify_failed").to_string()
                         };
                         window.push_notification(format!("{}: {}", msg, e), cx);
+                        let _ = this.update(cx, |designer, cx| {
+                            designer.executing = false;
+                            cx.notify();
+                        });
                     }
                 });
             });
@@ -906,6 +1273,11 @@ impl TableDesigner {
 
         self.active_tab = DesignerTab::SqlPreview;
         self.update_previews(window, cx);
+
+        // 确认对话框打开期间先取消保存按钮的 loading，
+        // 确认执行时 execute_request 会重新置为 loading，取消则不会卡住。
+        self.executing = false;
+        cx.notify();
 
         let designer_entity = cx.entity().clone();
         window.open_dialog(cx, move |dialog, _window, _cx| {
@@ -955,6 +1327,9 @@ impl TableDesigner {
         let table_name = design.table_name.clone();
         let window_handle = window.window_handle();
 
+        self.executing = true;
+        cx.notify();
+
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             let sql_result = global_state
                 .build_table_design_sql(
@@ -971,20 +1346,25 @@ impl TableDesigner {
             let _ = cx.update(|cx: &mut App| {
                 let _ = cx.update_window(window_handle, |_, window, cx| {
                     let _ = this.update(cx, |designer, cx| match sql_result {
-                        Ok(sql) if !Self::sql_has_changes(&sql) => match &success_behavior {
-                            ExecuteSuccessBehavior::StayOpen { .. } => {
-                                window.push_notification(t!("Table.no_changes").to_string(), cx);
+                        Ok(sql) if !Self::sql_has_changes(&sql) => {
+                            designer.executing = false;
+                            cx.notify();
+                            match &success_behavior {
+                                ExecuteSuccessBehavior::StayOpen { .. } => {
+                                    window
+                                        .push_notification(t!("Table.no_changes").to_string(), cx);
+                                }
+                                ExecuteSuccessBehavior::CloseTab {
+                                    tab_container,
+                                    tab_id,
+                                    ..
+                                } => {
+                                    tab_container.update(cx, |container: &mut TabContainer, cx| {
+                                        container.force_close_tab_by_id(tab_id, window, cx);
+                                    });
+                                }
                             }
-                            ExecuteSuccessBehavior::CloseTab {
-                                tab_container,
-                                tab_id,
-                                ..
-                            } => {
-                                tab_container.update(cx, |container: &mut TabContainer, cx| {
-                                    container.force_close_tab_by_id(tab_id, window, cx);
-                                });
-                            }
-                        },
+                        }
                         Ok(sql) => {
                             let request = TableDesignerExecutionRequest {
                                 connection_id,
@@ -998,6 +1378,8 @@ impl TableDesigner {
                             designer.maybe_confirm_and_execute(request, window, cx);
                         }
                         Err(error) => {
+                            designer.executing = false;
+                            cx.notify();
                             let msg = if is_new_table {
                                 t!("Table.create_failed").to_string()
                             } else {
@@ -1047,17 +1429,71 @@ impl TableDesigner {
         self.build_and_maybe_execute(design, column_renames, success_behavior, window, cx);
     }
 
-    pub fn load_table_structure(&mut self, reason: &'static str, cx: &mut Context<Self>) {
+    /// 从数据库重新读取当前表结构。
+    ///
+    /// 工具栏在列/索引子编辑器里，但元数据请求和加载状态归表设计器所有，
+    /// 这样两个 tab 共享同一个 loading 生命周期和查询路径。
+    fn refresh_structure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.config.table_name.is_none() || self.executing || self.structure_load.is_refreshing()
+        {
+            return;
+        }
+
+        if self.has_unsaved_changes(cx) {
+            self.confirm_refresh_structure(window, cx);
+            return;
+        }
+
+        self.load_table_structure(StructureLoadReason::ManualRefresh, cx);
+    }
+
+    fn confirm_refresh_structure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let designer_entity = cx.entity().clone();
+
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let refresh_entity = designer_entity.clone();
+            let footer = DialogFooter::new().children(vec![
+                Button::new("cancel")
+                    .label(t!("Common.cancel").to_string())
+                    .on_click(move |_, window, cx| {
+                        window.close_dialog(cx);
+                    })
+                    .into_any_element(),
+                Button::new("discard-and-refresh")
+                    .label(t!("Table.discard_and_refresh").to_string())
+                    .danger()
+                    .on_click(move |_, window, cx| {
+                        window.close_dialog(cx);
+                        refresh_entity.update(cx, |designer, cx| {
+                            designer.load_table_structure(StructureLoadReason::ManualRefresh, cx);
+                        });
+                    })
+                    .into_any_element(),
+            ]);
+
+            dialog
+                .title(t!("Table.refresh_structure").to_string())
+                .overlay_closable(false)
+                .close_button(false)
+                .footer(footer)
+                .child(t!("Table.refresh_discard_changes_prompt").to_string())
+        });
+    }
+
+    fn load_table_structure(&mut self, reason: StructureLoadReason, cx: &mut Context<Self>) {
         let Some(table_name) = self.config.table_name.clone() else {
             return;
         };
 
         self.metadata_load_seq += 1;
         let load_seq = self.metadata_load_seq;
+        self.structure_load.begin(reason);
+        self.set_editors_can_refresh(true, cx);
+        cx.notify();
         tracing::warn!(
             target: "table_designer_diag",
             seq = load_seq,
-            reason,
+            reason = ?reason,
             connection_id = %self.config.connection_id,
             database = %self.config.database_name,
             schema = ?self.config.schema_name,
@@ -1074,34 +1510,65 @@ impl TableDesigner {
         let table_comment_input = self.table_comment_input.clone();
 
         cx.spawn(async move |this, cx: &mut AsyncApp| {
-            let columns_result = global_state
-                .list_columns(
-                    cx,
-                    connection_id.clone(),
-                    database_name.clone(),
-                    schema_name.clone(),
-                    table_name.clone(),
-                )
-                .await;
+            let query_result = Tokio::spawn_result(cx, async move {
+                let columns_result = global_state
+                    .list_columns_direct(
+                        &connection_id,
+                        &database_name,
+                        schema_name.clone(),
+                        &table_name,
+                    )
+                    .await;
 
-            let indexes_result = global_state
-                .list_indexes(
-                    cx,
-                    connection_id.clone(),
-                    database_name.clone(),
-                    schema_name.clone(),
-                    table_name.clone(),
-                )
-                .await;
+                let indexes_result = global_state
+                    .list_indexes_direct(
+                        &connection_id,
+                        &database_name,
+                        schema_name.clone(),
+                        &table_name,
+                    )
+                    .await;
 
-            let tables_result = global_state
-                .list_tables(
-                    cx,
-                    connection_id.clone(),
-                    database_name.clone(),
-                    schema_name.clone(),
-                )
-                .await;
+                let tables_result = global_state
+                    .list_tables_direct(&connection_id, &database_name, schema_name.clone())
+                    .await;
+
+                Ok((
+                    columns_result,
+                    indexes_result,
+                    tables_result,
+                    schema_name,
+                    table_name,
+                ))
+            })
+            .await;
+
+            let (columns_result, indexes_result, tables_result, schema_name, table_name) =
+                match query_result {
+                    Ok(result) => result,
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "table_designer_diag",
+                            seq = load_seq,
+                            error = %error,
+                            "[table_designer_diag] load_table_structure Tokio task failed"
+                        );
+                        let message = t!("Table.load_structure_failed", error = error.to_string())
+                            .to_string();
+                        let _ = cx.update(|cx| {
+                            if let Some(window_id) = cx.active_window() {
+                                cx.update_window(window_id, |_entity, window, cx| {
+                                    window.push_notification(message.clone(), cx);
+                                })
+                                .ok();
+                            }
+                        });
+                        let _ = this.update(cx, |designer, cx| {
+                            designer.finish_structure_load(cx);
+                        });
+                        return;
+                    }
+                };
 
             tracing::warn!(
                 target: "table_designer_diag",
@@ -1118,8 +1585,30 @@ impl TableDesigner {
             let _ = cx.update(|cx| {
                 if let Some(window_id) = cx.active_window() {
                     cx.update_window(window_id, |_entity, window, cx| {
-                        let columns = columns_result.ok();
-                        let indexes = indexes_result.ok();
+                        // 元数据读取失败时必须可见：否则设计器只剩表头，
+                        // 用户看到空网格却不知道发生了错误。
+                        let mut failures: Vec<String> = Vec::new();
+                        let columns = match columns_result {
+                            Ok(columns) => Some(columns),
+                            Err(error) => {
+                                failures.push(error.to_string());
+                                None
+                            }
+                        };
+                        let indexes = match indexes_result {
+                            Ok(indexes) => Some(indexes),
+                            Err(error) => {
+                                failures.push(error.to_string());
+                                None
+                            }
+                        };
+                        if !failures.is_empty() {
+                            window.push_notification(
+                                t!("Table.load_structure_failed", error = failures.join("; "))
+                                    .to_string(),
+                                cx,
+                            );
+                        }
                         let table_info = tables_result.ok().and_then(|tables| {
                             find_loaded_table_info(tables, &table_name, schema_name.as_deref())
                         });
@@ -1151,16 +1640,40 @@ impl TableDesigner {
                                 table_info.as_ref(),
                                 cx,
                             );
+                            // issue #586：表自己的引擎/字符集/排序规则要回填到
+                            // 选项栏，新增列也默认继承它们；否则编辑既有表时只
+                            // 能看到设计器的默认值。
+                            let loaded_options = original_design.options.clone();
                             designer.original_design = Some(original_design);
+                            designer.apply_loaded_table_options(&loaded_options, window, cx);
                             designer.update_previews(window, cx);
+                            designer.finish_structure_load(cx);
                         });
                     })
                 } else {
+                    let _ = this.update(cx, |designer, cx| {
+                        designer.finish_structure_load(cx);
+                    });
                     Err(anyhow::anyhow!("No active window"))
                 }
             });
         })
         .detach();
+    }
+
+    /// 收掉表结构加载态并刷新面板。
+    fn finish_structure_load(&mut self, cx: &mut Context<Self>) {
+        self.structure_load.finish();
+        cx.notify();
+    }
+
+    fn set_editors_can_refresh(&self, can_refresh: bool, cx: &mut Context<Self>) {
+        self.columns_editor.update(cx, |editor, cx| {
+            editor.set_can_refresh(can_refresh, cx);
+        });
+        self.indexes_editor.update(cx, |editor, cx| {
+            editor.set_can_refresh(can_refresh, cx);
+        });
     }
 
     fn build_original_design(
@@ -1210,6 +1723,13 @@ impl TableDesigner {
     }
 
     fn render_toolbar(&self, cx: &Context<Self>) -> AnyElement {
+        // 只有预览类和 DDL 页签有可复制的 SQL，其它页签不摆这个按钮。
+        let preview_source = match self.active_tab {
+            DesignerTab::SqlPreview => Some(&self.sql_preview_input),
+            DesignerTab::Ddl => Some(&self.ddl_preview_input),
+            _ => None,
+        };
+
         h_flex()
             .px_3()
             .py_2()
@@ -1228,7 +1748,7 @@ impl TableDesigner {
                             .text_color(cx.theme().muted_foreground)
                             .child(t!("Table.table_name").to_string()),
                     )
-                    .child(Input::new(&self.table_name_input).w(px(200.)).small()),
+                    .child(Input::new(&self.table_name_input).w(px(200.))),
             )
             .child(
                 h_flex()
@@ -1240,13 +1760,16 @@ impl TableDesigner {
                             .text_color(cx.theme().muted_foreground)
                             .child(t!("Table.comment").to_string()),
                     )
-                    .child(Input::new(&self.table_comment_input).w(px(300.)).small()),
+                    .child(Input::new(&self.table_comment_input).w(px(300.))),
             )
             .child(div().flex_1())
+            .when_some(preview_source, |this, source| {
+                this.child(self.render_copy_action(PREVIEW_COPY_SELECTOR, source, cx))
+            })
             .child(
                 Button::new("execute")
-                    .small()
                     .primary()
+                    .loading(self.executing)
                     .label(t!("Common.save").to_string())
                     .on_click(cx.listener(Self::handle_execute)),
             )
@@ -1298,7 +1821,7 @@ impl TableDesigner {
             DesignerTab::Indexes => self.indexes_editor.clone().into_any_element(),
             DesignerTab::Options => self.render_options(cx),
             DesignerTab::SqlPreview => self.render_sql_preview(cx),
-            DesignerTab::Ddl => self.render_ddl_preview(cx),
+            DesignerTab::Ddl => self.render_ddl_preview(),
         }
     }
 
@@ -1322,7 +1845,7 @@ impl TableDesigner {
                                 .text_color(cx.theme().muted_foreground)
                                 .child(t!("Table.engine").to_string()),
                         )
-                        .child(Select::new(&self.engine_select).w(px(200.)).small()),
+                        .child(Select::new(&self.engine_select).w(px(200.))),
                 )
             })
             .when(capabilities.supports_charset, |this| {
@@ -1337,7 +1860,7 @@ impl TableDesigner {
                                 .text_color(cx.theme().muted_foreground)
                                 .child(t!("Table.charset").to_string()),
                         )
-                        .child(Select::new(&self.charset_select).w(px(200.)).small()),
+                        .child(Select::new(&self.charset_select).w(px(200.))),
                 )
             })
             .when(capabilities.supports_collation, |this| {
@@ -1352,7 +1875,7 @@ impl TableDesigner {
                                 .text_color(cx.theme().muted_foreground)
                                 .child(t!("Table.collation").to_string()),
                         )
-                        .child(Select::new(&self.collation_select).w(px(200.)).small()),
+                        .child(Select::new(&self.collation_select).w(px(200.))),
                 )
             })
             .when(capabilities.supports_auto_increment, |this| {
@@ -1367,43 +1890,97 @@ impl TableDesigner {
                                 .text_color(cx.theme().muted_foreground)
                                 .child(t!("Table.auto_increment").to_string()),
                         )
-                        .child(Input::new(&self.auto_increment_input).w(px(200.)).small()),
+                        .child(Input::new(&self.auto_increment_input).w(px(200.))),
                 )
             })
             .into_any_element()
     }
 
-    fn render_sql_preview(&self, _cx: &Context<Self>) -> AnyElement {
+    fn render_sql_preview(&self, cx: &Context<Self>) -> AnyElement {
         v_flex()
             .size_full()
             .p_4()
+            .gap_3()
+            .when(self.sql_preview_loading, |this| {
+                this.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .child(Spinner::new().with_size(Size::Small))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(t!("Table.generating_sql_preview").to_string()),
+                        ),
+                )
+            })
             .child(
-                Input::new(&self.sql_preview_input)
+                Editor::new(&self.sql_preview_input)
                     .size_full()
-                    .disabled(true),
+                    .readonly(true),
             )
             .into_any_element()
     }
 
-    fn render_ddl_preview(&self, cx: &Context<Self>) -> AnyElement {
-        let ddl_sql = self.ddl_preview_input.read(cx).text().to_string();
-
+    fn render_ddl_preview(&self) -> AnyElement {
         v_flex()
             .size_full()
             .p_4()
             .gap_3()
             .child(
-                h_flex()
-                    .w_full()
-                    .justify_end()
-                    .child(Clipboard::new("table-designer-copy-ddl").value(ddl_sql)),
-            )
-            .child(
-                Input::new(&self.ddl_preview_input)
+                Editor::new(&self.ddl_preview_input)
                     .size_full()
-                    .disabled(true),
+                    .readonly(true),
             )
             .into_any_element()
+    }
+
+    /// 预览类页签的复制入口，摆在工具栏「保存」旁边。
+    ///
+    /// 编辑器虽然是只读的（可以选中、复制），但整段 SQL 一键取走更省事；
+    /// 没有可复制的 SQL 时置灰，避免复制出空内容。
+    fn render_copy_action(
+        &self,
+        selector: &'static str,
+        source: &Entity<EditorState>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let source = source.clone();
+        let can_copy = !source.read(cx).text().to_string().trim().is_empty();
+
+        div()
+            .debug_selector(move || selector.to_owned())
+            .child(
+                Button::new(selector)
+                    .small()
+                    .ghost()
+                    .icon(IconName::Copy)
+                    .label(t!("Table.copy_sql").to_string())
+                    .tooltip(t!("Table.copy_sql").to_string())
+                    .disabled(!can_copy)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.copy_preview_sql(&source, window, cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
+    /// 把预览页签里生成好的 SQL 写进剪贴板并给出提示；空内容不写。
+    fn copy_preview_sql(
+        &self,
+        source: &Entity<EditorState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sql = source.read(cx).text().to_string();
+        let Some(item) = preview_sql_to_copy(&sql) else {
+            return;
+        };
+
+        cx.write_to_clipboard(item);
+        window.push_notification(t!("Table.sql_copied").to_string(), cx);
     }
 }
 
@@ -1417,16 +1994,47 @@ impl Render for TableDesigner {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .size_full()
+            .track_focus(&self.focus_handle)
+            .key_context(DB_SEARCH_CONTEXT)
+            .on_action(cx.listener(Self::on_action_refresh_database_panel))
+            .on_action(cx.listener(Self::on_action_save_database_changes))
             .child(self.render_toolbar(cx))
             .child(self.render_tabs(cx))
-            .child(
-                div()
-                    .flex_1()
-                    .w_full()
-                    .overflow_hidden()
-                    .child(self.render_active_tab(window, cx)),
-            )
+            .child(div().flex_1().w_full().overflow_hidden().child(
+                if self.structure_load.is_loading() {
+                    render_structure_loading(cx)
+                } else {
+                    self.render_active_tab(window, cx)
+                },
+            ))
     }
+}
+
+/// 工具栏复制按钮的调试选择器（供回归测试定位该按钮）。
+///
+/// 一个按钮服务两个页签：当前页签是 SQL 预览就复制预览，是 DDL 就复制 DDL。
+const PREVIEW_COPY_SELECTOR: &str = "table-designer-copy-preview";
+
+/// 表结构加载面板的调试选择器（供回归测试定位该面板）。
+const STRUCTURE_LOADING_SELECTOR: &str = "table-designer-structure-loading";
+
+/// 首次打开既有表时，列/索引/表信息还在路上：先给一个明确的等待反馈，
+/// 而不是先渲染一个空白表单再被数据填上。
+fn render_structure_loading(cx: &App) -> AnyElement {
+    v_flex()
+        .debug_selector(|| STRUCTURE_LOADING_SELECTOR.to_owned())
+        .size_full()
+        .items_center()
+        .justify_center()
+        .gap_3()
+        .child(Spinner::new().with_size(Size::Large))
+        .child(
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(t!("Table.loading_structure").to_string()),
+        )
+        .into_any_element()
 }
 
 impl EventEmitter<TableDesignerEvent> for TableDesigner {}
@@ -1473,51 +2081,43 @@ impl TabContent for TableDesigner {
             let tx_cancel = tx.clone();
             let designer_entity = designer_entity.clone();
 
+            let footer = DialogFooter::new().children(vec![
+                Button::new("cancel")
+                    .label(t!("Common.cancel").to_string())
+                    .on_click(move |_, window, cx| {
+                        window.close_dialog(cx);
+                        if let Some(tx) = tx_cancel.lock().ok().and_then(|mut g| g.take()) {
+                            let _ = tx.send(false);
+                        }
+                    })
+                    .into_any_element(),
+                Button::new("discard")
+                    .label(t!("Common.discard").to_string())
+                    .on_click(move |_, window, cx| {
+                        window.close_dialog(cx);
+                        if let Some(tx) = tx_discard.lock().ok().and_then(|mut g| g.take()) {
+                            let _ = tx.send(true);
+                        }
+                    })
+                    .into_any_element(),
+                Button::new("save")
+                    .label(t!("Common.save").to_string())
+                    .primary()
+                    .on_click(move |_, window, cx| {
+                        window.close_dialog(cx);
+                        designer_entity.update(cx, |designer, cx| designer.save(window, cx));
+                        if let Some(tx) = tx_save.lock().ok().and_then(|mut g| g.take()) {
+                            let _ = tx.send(true);
+                        }
+                    })
+                    .into_any_element(),
+            ]);
+
             dialog
                 .title(format!("{} {}", t!("Common.close"), title))
                 .overlay_closable(false)
                 .close_button(false)
-                .footer(move |_ok, _cancel, _window, _cx| {
-                    let tx_save = tx_save.clone();
-                    let tx_discard = tx_discard.clone();
-                    let tx_cancel = tx_cancel.clone();
-                    let designer_entity = designer_entity.clone();
-
-                    vec![
-                        Button::new("cancel")
-                            .label(t!("Common.cancel").to_string())
-                            .on_click(move |_, window, cx| {
-                                window.close_dialog(cx);
-                                if let Some(tx) = tx_cancel.lock().ok().and_then(|mut g| g.take()) {
-                                    let _ = tx.send(false);
-                                }
-                            })
-                            .into_any_element(),
-                        Button::new("discard")
-                            .label(t!("Common.discard").to_string())
-                            .on_click(move |_, window, cx| {
-                                window.close_dialog(cx);
-                                if let Some(tx) = tx_discard.lock().ok().and_then(|mut g| g.take())
-                                {
-                                    let _ = tx.send(true);
-                                }
-                            })
-                            .into_any_element(),
-                        Button::new("save")
-                            .label(t!("Common.save").to_string())
-                            .primary()
-                            .on_click(move |_, window, cx| {
-                                window.close_dialog(cx);
-                                designer_entity.update(cx, |designer, cx| {
-                                    designer.save(window, cx);
-                                });
-                                if let Some(tx) = tx_save.lock().ok().and_then(|mut g| g.take()) {
-                                    let _ = tx.send(true);
-                                }
-                            })
-                            .into_any_element(),
-                    ]
-                })
+                .footer(footer)
                 .child(t!("Table.unsaved_changes_prompt").to_string())
         });
 
@@ -1529,6 +2129,7 @@ impl TabContent for TableDesigner {
 
 pub enum ColumnsEditorEvent {
     Changed,
+    RefreshRequested,
 }
 
 /// 拖拽列时的视觉反馈
@@ -1577,11 +2178,15 @@ impl Render for ResizeColumnEditorColumn {
 
 pub struct ColumnsEditor {
     focus_handle: FocusHandle,
+    can_refresh: bool,
     columns: Vec<ColumnEditorRow>,
     selected_index: Option<usize>,
     column_widths: [Pixels; COLUMN_EDITOR_COLUMN_COUNT],
     data_types: Vec<String>,
     charsets: Vec<CharsetInfo>,
+    /// 表级默认字符集/排序规则，新增列默认继承（issue #586）。
+    table_charset: Option<String>,
+    table_collation: Option<String>,
     database_type: DatabaseType,
     column_editor_capabilities: ColumnEditorCapabilities,
     scroll_handle: UniformListScrollHandle,
@@ -1623,6 +2228,7 @@ impl ColumnsEditor {
         database_type: DatabaseType,
         charsets: Vec<CharsetInfo>,
         column_editor_capabilities: ColumnEditorCapabilities,
+        can_refresh: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -1644,11 +2250,14 @@ impl ColumnsEditor {
 
         Self {
             focus_handle,
+            can_refresh,
             columns: vec![],
             selected_index: None,
             column_widths: COLUMN_EDITOR_DEFAULT_WIDTHS,
             data_types,
             charsets,
+            table_charset: None,
+            table_collation: None,
             database_type,
             column_editor_capabilities,
             scroll_handle: UniformListScrollHandle::default(),
@@ -1658,6 +2267,71 @@ impl ColumnsEditor {
             _search_subscription: search_sub,
             _subscriptions: vec![],
         }
+    }
+
+    /// issue #586：记录表级字符集/排序规则，之后新增的列默认继承它们。
+    fn set_table_defaults(&mut self, charset: Option<String>, collation: Option<String>) {
+        let charset = charset.filter(|value| !value.is_empty());
+        let collation = collation.filter(|value| !value.is_empty());
+        // 服务端可能返回插件静态字符集列表之外的字符集；补进列表新增列才选得中。
+        if let Some(charset) = charset.as_deref() {
+            if !self.charsets.iter().any(|info| info.name == charset) {
+                self.charsets.push(CharsetInfo {
+                    name: charset.to_string(),
+                    description: charset.to_string(),
+                    default_collation: collation.clone().unwrap_or_default(),
+                });
+            }
+        }
+        self.table_charset = charset;
+        self.table_collation = collation;
+    }
+
+    /// 新增列的字符集候选项：表默认字符集存在时直接选中它。
+    fn new_column_charset_selection(&self) -> (Vec<CharsetSelectItem>, usize) {
+        let items: Vec<CharsetSelectItem> = std::iter::once(CharsetSelectItem {
+            info: CharsetInfo {
+                name: "".to_string(),
+                description: t!("Table.default").to_string(),
+                default_collation: "".to_string(),
+            },
+        })
+        .chain(
+            self.charsets
+                .iter()
+                .cloned()
+                .map(|info| CharsetSelectItem { info }),
+        )
+        .collect();
+        let selected = self
+            .table_charset
+            .as_deref()
+            .and_then(|charset| items.iter().position(|item| item.info.name == charset))
+            .unwrap_or(0);
+        (items, selected)
+    }
+
+    /// 新增列的排序规则候选项：跟随表默认字符集，并选中表自己的排序规则。
+    fn new_column_collation_selection(&self, cx: &App) -> (Vec<CollationSelectItem>, usize) {
+        let Some(charset) = self.table_charset.as_deref() else {
+            return (
+                vec![CollationSelectItem {
+                    info: CollationInfo {
+                        name: "".to_string(),
+                        charset: "".to_string(),
+                        is_default: true,
+                    },
+                }],
+                0,
+            );
+        };
+        let global_state = cx.global::<GlobalDbState>();
+        let plugin = global_state.db_manager.get_plugin(&self.database_type).ok();
+        Self::build_existing_collation_selection(
+            plugin.as_deref(),
+            charset,
+            self.table_collation.as_deref(),
+        )
     }
 
     fn resize_column_width(
@@ -1752,6 +2426,14 @@ impl ColumnsEditor {
         cx.notify();
     }
 
+    fn set_can_refresh(&mut self, can_refresh: bool, cx: &mut Context<Self>) {
+        if self.can_refresh == can_refresh {
+            return;
+        }
+        self.can_refresh = can_refresh;
+        cx.notify();
+    }
+
     fn get_data_types(database_type: &DatabaseType, cx: &App) -> Vec<String> {
         let global_state = cx.global::<GlobalDbState>();
         if let Ok(plugin) = global_state.db_manager.get_plugin(database_type) {
@@ -1801,32 +2483,20 @@ impl ColumnsEditor {
         let comment_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("Table.comment").to_string()));
 
-        let charset_items: Vec<CharsetSelectItem> = std::iter::once(CharsetSelectItem {
-            info: CharsetInfo {
-                name: "".to_string(),
-                description: t!("Table.default").to_string(),
-                default_collation: "".to_string(),
-            },
-        })
-        .chain(
-            self.charsets
-                .iter()
-                .cloned()
-                .map(|info| CharsetSelectItem { info }),
-        )
-        .collect();
-        let charset_select =
-            cx.new(|cx| SelectState::new(charset_items, Some(IndexPath::new(0)), window, cx));
+        // issue #586：新增列默认继承表字符集/排序规则，而不是停在「默认」。
+        let (charset_items, charset_idx) = self.new_column_charset_selection();
+        let charset_select = cx.new(|cx| {
+            SelectState::new(charset_items, Some(IndexPath::new(charset_idx)), window, cx)
+        });
 
+        let (collation_items, collation_idx) = self.new_column_collation_selection(cx);
         let collation_select = cx.new(|cx| {
-            let items = vec![CollationSelectItem {
-                info: CollationInfo {
-                    name: "".to_string(),
-                    charset: "".to_string(),
-                    is_default: true,
-                },
-            }];
-            SelectState::new(items, Some(IndexPath::new(0)), window, cx)
+            SelectState::new(
+                collation_items,
+                Some(IndexPath::new(collation_idx)),
+                window,
+                cx,
+            )
         });
 
         let enum_values_input = cx.new(|cx| {
@@ -2160,6 +2830,7 @@ impl ColumnsEditor {
 
         let global_state = cx.global::<GlobalDbState>();
         let plugin = global_state.db_manager.get_plugin(&self.database_type).ok();
+        let primary_key_count = columns.iter().filter(|col| col.is_primary_key).count();
 
         for col in columns {
             let name_input = cx.new(|cx| {
@@ -2380,11 +3051,12 @@ impl ColumnsEditor {
                 scale_input,
                 nullable: col.is_nullable,
                 is_pk: col.is_primary_key,
-                auto_increment: if matches!(self.database_type, DatabaseType::SQLite) {
-                    col.is_primary_key && parsed_type.base_type.eq_ignore_ascii_case("INTEGER")
-                } else {
-                    parsed_type.is_auto_increment
-                },
+                auto_increment: column_is_auto_increment(
+                    &self.database_type,
+                    &col,
+                    &parsed_type,
+                    primary_key_count,
+                ),
                 is_unsigned: parsed_type.is_unsigned,
                 default_input,
                 comment_input,
@@ -2475,21 +3147,32 @@ impl ColumnsEditor {
             .child(
                 IconButton::new("add-col", IconName::Plus)
                     .hit_size(Size::Small)
-                    .glyph_size(IconSize::Default)
+                    .glyph_size(OneIconSize::Default)
                     .tooltip(t!("Table.add_column").to_string())
                     .on_click(cx.listener(|this, _, window, cx| this.add_column(window, cx))),
             )
             .child(
                 IconButton::new("remove-col", IconName::Minus)
                     .hit_size(Size::Small)
-                    .glyph_size(IconSize::Default)
+                    .glyph_size(OneIconSize::Default)
                     .tooltip(t!("Table.delete_column").to_string())
                     .on_click(cx.listener(|this, _, _window, cx| this.remove_column(cx))),
             )
+            .when(self.can_refresh, |this| {
+                this.child(
+                    IconButton::new("refresh-columns", IconName::Refresh)
+                        .hit_size(Size::Small)
+                        .glyph_size(OneIconSize::Default)
+                        .tooltip(t!("Table.refresh_structure").to_string())
+                        .accessible_label(t!("Table.refresh_structure").to_string())
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            cx.emit(ColumnsEditorEvent::RefreshRequested);
+                        })),
+                )
+            })
             .child(div().flex_1())
             .child(
                 Input::new(&self.search_input)
-                    .small()
                     .w(px(200.))
                     .prefix(
                         Icon::new(IconName::Search)
@@ -2552,6 +3235,12 @@ impl ColumnsEditor {
                 true,
                 cx,
             ))
+            .child(self.render_header_cell(
+                COLUMN_DEFAULT_COL,
+                t!("Table.default_value").to_string(),
+                false,
+                cx,
+            ))
             .child(
                 div()
                     .flex_1()
@@ -2580,51 +3269,77 @@ impl ColumnsEditor {
             .into_any_element()
     }
 
+    /// 第 `col_ix` 列右缘的列宽抓取区：以列边界（本单元格右缘）为中心、两侧各
+    /// [`COLUMN_EDITOR_RESIZE_GRAB_PADDING`]。
+    ///
+    /// 表头单元格之间隔着 `gap_3`，所以这里不能像相邻列紧贴的表格那样左右各挂一半，
+    /// 而是让抓取区自己骑到边界上：往右多铺半格，落在那段空隙里，不会压到右侧单元格。
     fn render_column_resize_handle(&self, col_ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let group_id = SharedString::from(format!("column-editor-resize:{col_ix}"));
-        div()
-            .id(("column-editor-resize", col_ix))
-            .group(group_id.clone())
-            .absolute()
+        self.column_resize_band(format!("column-editor-resize:{col_ix}"), col_ix, cx)
+            .debug_selector(move || format!("column-editor-resize-{col_ix}"))
             .right_0()
-            .top_0()
-            .bottom_0()
-            .w(COLUMN_EDITOR_RESIZE_HANDLE_WIDTH)
-            .cursor_col_resize()
-            .occlude()
-            .flex()
-            .justify_end()
+            .mr(-COLUMN_EDITOR_RESIZE_GRAB_PADDING)
+            .w(COLUMN_EDITOR_RESIZE_GRAB_PADDING * 2.)
+            .group(group_id.clone())
+            .justify_center()
             .child(
                 div()
                     .h_full()
-                    .w(px(1.0))
+                    .w(COLUMN_EDITOR_RESIZE_LINE_WIDTH)
                     .bg(cx.theme().border.opacity(0.4))
                     .group_hover(&group_id, |el| el.bg(cx.theme().primary)),
             )
+            .into_any_element()
+    }
+
+    /// 一侧抓取区的交互核心（命中、光标、拖动）：位置与外观由调用方决定。
+    ///
+    /// 抓取区以列边界为中心、两侧各 [`COLUMN_EDITOR_RESIZE_GRAB_PADDING`]。以前是一条
+    /// 6px、整条缩在左列右缘里的抓取区：从边界右侧靠过来完全没有反馈，鼠标得精确停在
+    /// 那几个像素上才拉得动。
+    fn column_resize_band(
+        &self,
+        id: String,
+        boundary_col_ix: usize,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .w(COLUMN_EDITOR_RESIZE_GRAB_PADDING)
+            .flex()
+            .cursor_col_resize()
+            .occlude()
             .on_drag_move(cx.listener(
                 move |this, e: &DragMoveEvent<ResizeColumnEditorColumn>, _window, cx| {
                     let drag = e.drag(cx);
-                    if drag.entity_id != cx.entity_id() || drag.col_ix != col_ix {
+                    if drag.entity_id != cx.entity_id() || drag.col_ix != boundary_col_ix {
                         return;
                     }
 
-                    let width = this.column_width(col_ix);
+                    let width = this.column_width(boundary_col_ix);
                     let delta = e.event.position.x - e.bounds.center().x;
-                    Self::resize_column_width(&mut this.column_widths, col_ix, width + delta);
+                    Self::resize_column_width(
+                        &mut this.column_widths,
+                        boundary_col_ix,
+                        width + delta,
+                    );
                     cx.notify();
                 },
             ))
             .on_drag(
                 ResizeColumnEditorColumn {
                     entity_id: cx.entity_id(),
-                    col_ix,
+                    col_ix: boundary_col_ix,
                 },
                 |drag, _, _, cx| {
                     cx.stop_propagation();
                     cx.new(|_| drag.clone())
                 },
             )
-            .into_any_element()
     }
 
     fn render_row(&self, idx: usize, row: &ColumnEditorRow, cx: &Context<Self>) -> AnyElement {
@@ -2638,8 +3353,13 @@ impl ColumnsEditor {
             .gap_3()
             .px_3()
             .py_1p5()
-            .when(is_selected, |this| this.bg(cx.theme().primary.opacity(0.1)))
-            .hover(|this| this.bg(cx.theme().muted.opacity(0.3)))
+            .when(is_selected, |this| {
+                this.bg(cx.theme().primary.opacity(SELECTED_ROW_BACKGROUND_OPACITY))
+            })
+            .when_some(
+                row_hover_background(is_selected, cx.theme()),
+                |this, background| this.hover(move |style| style.bg(background)),
+            )
             .border_b_1()
             .border_color(cx.theme().border.opacity(0.5))
             .on_mouse_down(
@@ -2675,50 +3395,40 @@ impl ColumnsEditor {
             .child(
                 div()
                     .w(self.column_width(COLUMN_NAME_COL))
-                    .child(Input::new(&row.name_input).w_full().small()),
+                    .child(Input::new(&row.name_input).w_full()),
             )
             .child(
                 div()
                     .w(self.column_width(COLUMN_TYPE_COL))
-                    .child(Select::new(&row.type_select).w_full().small()),
+                    .child(Select::new(&row.type_select).w_full()),
             )
             .child(
                 div()
                     .w(self.column_width(COLUMN_LENGTH_COL))
-                    .child(Input::new(&row.length_input).w_full().small()),
+                    .child(Input::new(&row.length_input).w_full()),
             )
             .child(
                 div()
                     .w(self.column_width(COLUMN_SCALE_COL))
-                    .child(Input::new(&row.scale_input).w_full().small()),
+                    .child(Input::new(&row.scale_input).w_full()),
             )
             .child(
                 div()
                     .w(self.column_width(COLUMN_NULLABLE_COL))
                     .flex()
                     .justify_center()
-                    .child(
-                        Checkbox::new(("null", idx))
-                            .checked(row.nullable)
-                            .small()
-                            .on_click(cx.listener(move |this, _, _window, cx| {
-                                this.toggle_nullable(idx, cx)
-                            })),
-                    ),
+                    .child(Checkbox::new(("null", idx)).checked(row.nullable).on_click(
+                        cx.listener(move |this, _, _window, cx| this.toggle_nullable(idx, cx)),
+                    )),
             )
             .child(
                 div()
                     .w(self.column_width(COLUMN_PRIMARY_KEY_COL))
                     .flex()
                     .justify_center()
-                    .child(
-                        Checkbox::new(("pk", idx))
-                            .checked(row.is_pk)
-                            .small()
-                            .on_click(
-                                cx.listener(move |this, _, _window, cx| this.toggle_pk(idx, cx)),
-                            ),
-                    ),
+                    .child(Checkbox::new(("pk", idx)).checked(row.is_pk).on_click(
+                        cx.listener(move |this, _, _window, cx| this.toggle_pk(idx, cx)),
+                    )),
             )
             .child(
                 div()
@@ -2728,7 +3438,6 @@ impl ColumnsEditor {
                     .child(
                         Checkbox::new(("ai", idx))
                             .checked(row.auto_increment)
-                            .small()
                             .on_click(cx.listener(move |this, _, _window, cx| {
                                 this.toggle_auto_increment(idx, cx)
                             })),
@@ -2736,13 +3445,28 @@ impl ColumnsEditor {
             )
             .child(
                 div()
+                    .w(self.column_width(COLUMN_DEFAULT_COL))
+                    .child(Input::new(&row.default_input).w_full()),
+            )
+            .child(
+                div()
                     .flex_1()
-                    .child(Input::new(&row.comment_input).w_full().small()),
+                    .child(Input::new(&row.comment_input).w_full()),
             )
             .into_any_element()
     }
 
+    /// 详情面板只剩「列表行放不下」的字段：默认值已经在列表列里直接编辑，
+    /// 这里只留字符集、排序规则和枚举可选值。某个库三者都没有时（SQL Server、
+    /// Oracle 等）整个面板不渲染，避免底部留下一条空白带子挤压列表。
     fn render_detail_panel(&self, cx: &Context<Self>) -> AnyElement {
+        let has_detail_fields = self.column_editor_capabilities.show_charset_in_detail
+            || self.column_editor_capabilities.show_collation_in_detail
+            || self.column_editor_capabilities.supports_enum_values;
+        if !has_detail_fields {
+            return div().into_any_element();
+        }
+
         let Some(idx) = self.selected_index else {
             return v_flex()
                 .items_center()
@@ -2777,6 +3501,10 @@ impl ColumnsEditor {
             && self.is_enum_type(&selected_type, cx);
         let show_charset = self.column_editor_capabilities.show_charset_in_detail;
         let show_collation = self.column_editor_capabilities.show_collation_in_detail;
+        // 支持枚举值但当前类型不是 enum/set 时也没有可填的字段。
+        if !show_charset && !show_collation && !is_enum_or_set {
+            return div().into_any_element();
+        }
 
         v_flex()
             .w_full()
@@ -2788,19 +3516,6 @@ impl ColumnsEditor {
             .bg(cx.theme().background)
             .p_3()
             .gap_3()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div()
-                            .w(px(70.))
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!("{}:", t!("Table.default_value"))),
-                    )
-                    .child(Input::new(&row.default_input).w(px(200.)).small()),
-            )
             .when(show_charset, |this| {
                 this.child(
                     h_flex()
@@ -2813,7 +3528,7 @@ impl ColumnsEditor {
                                 .text_color(cx.theme().muted_foreground)
                                 .child(format!("{}:", t!("Table.charset"))),
                         )
-                        .child(Select::new(&row.charset_select).w(px(200.)).small()),
+                        .child(Select::new(&row.charset_select).w(px(200.))),
                 )
             })
             .when(show_collation, |this| {
@@ -2828,7 +3543,7 @@ impl ColumnsEditor {
                                 .text_color(cx.theme().muted_foreground)
                                 .child(format!("{}:", t!("Table.collation"))),
                         )
-                        .child(Select::new(&row.collation_select).w(px(200.)).small()),
+                        .child(Select::new(&row.collation_select).w(px(200.))),
                 )
             })
             .when(is_enum_or_set, |this| {
@@ -2842,7 +3557,7 @@ impl ColumnsEditor {
                                 .text_color(cx.theme().muted_foreground)
                                 .child(format!("{}:", t!("Table.value"))),
                         )
-                        .child(Input::new(&row.enum_values_input).w(px(400.)).small()),
+                        .child(Input::new(&row.enum_values_input).w(px(400.))),
                 )
             })
             .into_any_element()
@@ -2888,7 +3603,7 @@ impl Render for ColumnsEditor {
                                     .collect::<Vec<_>>()
                             })
                         })
-                        .flex_grow()
+                        .flex_grow_1()
                         .size_full()
                         .track_scroll(&scroll_handle)
                         .with_sizing_behavior(ListSizingBehavior::Auto)
@@ -2904,10 +3619,12 @@ impl Render for ColumnsEditor {
 
 pub enum IndexesEditorEvent {
     Changed,
+    RefreshRequested,
 }
 
 pub struct IndexesEditor {
     focus_handle: FocusHandle,
+    can_refresh: bool,
     indexes: Vec<IndexEditorRow>,
     selected_index: Option<usize>,
     _subscriptions: Vec<Subscription>,
@@ -2920,14 +3637,23 @@ struct IndexEditorRow {
 }
 
 impl IndexesEditor {
-    pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(can_refresh: bool, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         Self {
             focus_handle,
+            can_refresh,
             indexes: vec![],
             selected_index: None,
             _subscriptions: vec![],
         }
+    }
+
+    fn set_can_refresh(&mut self, can_refresh: bool, cx: &mut Context<Self>) {
+        if self.can_refresh == can_refresh {
+            return;
+        }
+        self.can_refresh = can_refresh;
+        cx.notify();
     }
 
     fn add_index(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3102,7 +3828,7 @@ impl Render for IndexesEditor {
                     .child(
                         IconButton::new("add-idx", IconName::Plus)
                             .hit_size(Size::Small)
-                            .glyph_size(IconSize::Default)
+                            .glyph_size(OneIconSize::Default)
                             .tooltip(t!("Table.add_index").to_string())
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.add_index(window, cx)),
@@ -3111,10 +3837,22 @@ impl Render for IndexesEditor {
                     .child(
                         IconButton::new("remove-idx", IconName::Minus)
                             .hit_size(Size::Small)
-                            .glyph_size(IconSize::Default)
+                            .glyph_size(OneIconSize::Default)
                             .tooltip(t!("Table.delete_index").to_string())
                             .on_click(cx.listener(|this, _, _window, cx| this.remove_index(cx))),
-                    ),
+                    )
+                    .when(self.can_refresh, |this| {
+                        this.child(
+                            IconButton::new("refresh-indexes", IconName::Refresh)
+                                .hit_size(Size::Small)
+                                .glyph_size(OneIconSize::Default)
+                                .tooltip(t!("Table.refresh_structure").to_string())
+                                .accessible_label(t!("Table.refresh_structure").to_string())
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.emit(IndexesEditorEvent::RefreshRequested);
+                                })),
+                        )
+                    }),
             )
             .child(
                 h_flex()
@@ -3159,8 +3897,13 @@ impl Render for IndexesEditor {
                             .gap_3()
                             .px_3()
                             .py_1p5()
-                            .when(is_selected, |this| this.bg(cx.theme().primary.opacity(0.1)))
-                            .hover(|this| this.bg(cx.theme().muted.opacity(0.3)))
+                            .when(is_selected, |this| {
+                                this.bg(cx.theme().primary.opacity(SELECTED_ROW_BACKGROUND_OPACITY))
+                            })
+                            .when_some(
+                                row_hover_background(is_selected, cx.theme()),
+                                |this, background| this.hover(move |style| style.bg(background)),
+                            )
                             .border_b_1()
                             .border_color(cx.theme().border.opacity(0.5))
                             .on_mouse_down(
@@ -3172,18 +3915,17 @@ impl Render for IndexesEditor {
                             .child(
                                 div()
                                     .w(px(160.))
-                                    .child(Input::new(&row.name_input).w_full().small()),
+                                    .child(Input::new(&row.name_input).w_full()),
                             )
                             .child(
                                 div()
                                     .flex_1()
-                                    .child(Input::new(&row.columns_input).w_full().small()),
+                                    .child(Input::new(&row.columns_input).w_full()),
                             )
                             .child(
                                 div().w(px(60.)).flex().justify_center().child(
                                     Checkbox::new(("unique", idx))
                                         .checked(row.is_unique)
-                                        .small()
                                         .on_click(cx.listener(move |this, _, _window, cx| {
                                             this.toggle_unique(idx, cx)
                                         })),
@@ -3447,28 +4189,24 @@ impl Render for TableOptionsEditor {
                     field()
                         .label(t!("Table.engine").to_string())
                         .items_center()
-                        .label_justify_end()
                         .child(Select::new(&self.engine_select).w(px(200.))),
                 )
                 .child(
                     field()
                         .label(t!("Table.charset").to_string())
                         .items_center()
-                        .label_justify_end()
                         .child(Select::new(&self.charset_select).w(px(200.))),
                 )
                 .child(
                     field()
                         .label(t!("Table.collation").to_string())
                         .items_center()
-                        .label_justify_end()
                         .child(Select::new(&self.collation_select).w(px(200.))),
                 )
                 .child(
                     field()
                         .label(t!("Table.table_comment").to_string())
                         .items_center()
-                        .label_justify_end()
                         .child(Input::new(&self.comment_input).w(px(300.))),
                 ),
         )
@@ -3479,9 +4217,28 @@ impl Render for TableOptionsEditor {
 mod tests {
     use super::*;
     use db::{
-        clickhouse::ClickHousePlugin, mssql::MsSqlPlugin, mysql::MySqlPlugin, oracle::OraclePlugin,
-        plugin::DatabasePlugin, postgresql::PostgresPlugin, sqlite::SqlitePlugin,
+        mssql::MsSqlPlugin, mysql::MySqlPlugin, oracle::OraclePlugin, plugin::DatabasePlugin,
+        postgresql::PostgresPlugin, sqlite::SqlitePlugin,
     };
+    use gpui_component::{Theme, ThemeColor};
+    use std::{cell::Cell, rc::Rc};
+
+    /// 表设计器 DDL 断言仅覆盖仍带原生插件的数据库类型。
+    ///
+    /// ClickHouse/TDengine 原生插件已移除(分别改由对应 IPC 外部驱动提供,
+    /// DDL 行为由扩展侧覆盖),因此这两类与 `External` 一同排除在本组测试之外。
+    fn design_test_database_types() -> Vec<DatabaseType> {
+        DatabaseType::all()
+            .into_iter()
+            .filter(|database_type| {
+                !matches!(
+                    database_type,
+                    DatabaseType::ClickHouse | DatabaseType::TDengine
+                )
+            })
+            .cloned()
+            .collect()
+    }
 
     #[test]
     fn column_editor_resize_updates_width_with_bounds() {
@@ -3510,6 +4267,23 @@ mod tests {
         ColumnsEditor::resize_column_width(&mut widths, COLUMN_EDITOR_COLUMN_COUNT, px(260.0));
 
         assert_eq!(COLUMN_EDITOR_DEFAULT_WIDTHS, widths);
+    }
+
+    #[test]
+    fn hovering_a_selected_row_keeps_the_selection_highlight() {
+        let theme = Theme::from(ThemeColor::dark().as_ref());
+
+        // 选中行不叠加悬停底色：悬停样式在基础样式之后 refine，一旦叠加就会
+        // 把选中底色盖掉，看起来像「鼠标移到这一行，高亮没了」。
+        assert_eq!(None, row_hover_background(true, &theme));
+        assert_eq!(
+            Some(theme.muted.opacity(HOVERED_ROW_BACKGROUND_OPACITY)),
+            row_hover_background(false, &theme)
+        );
+        assert_ne!(
+            row_hover_background(true, &theme),
+            row_hover_background(false, &theme)
+        );
     }
 
     fn build_col(name: &str) -> ColumnDefinition {
@@ -3559,8 +4333,11 @@ mod tests {
             DatabaseType::DuckDB => Box::new(ExternalDatabasePlugin::new()),
             DatabaseType::MSSQL => Box::new(MsSqlPlugin::new()),
             DatabaseType::Oracle => Box::new(OraclePlugin::new()),
-            DatabaseType::ClickHouse => Box::new(ClickHousePlugin::new()),
-            DatabaseType::External { .. } => Box::new(MySqlPlugin::new()),
+            DatabaseType::ClickHouse | DatabaseType::TDengine | DatabaseType::External { .. } => {
+                unreachable!(
+                    "ClickHouse/TDengine/External 无原生插件,表设计器 DDL 断言已过滤该类型",
+                )
+            }
         }
     }
 
@@ -3754,6 +4531,63 @@ mod tests {
     }
 
     #[test]
+    fn test_build_table_design_derives_primary_key_from_pk_index() {
+        // IPC 驱动的 schema/columns 不回列级主键（is_primary 恒 false），
+        // 设计器必须从 PK 索引成员反推，否则 PRIMARY KEY 整条丢失。
+        let columns = vec![
+            ColumnInfo {
+                name: "id".to_string(),
+                data_type: "NUMBER(10)".to_string(),
+                is_nullable: false,
+                is_primary_key: false,
+                default_value: None,
+                comment: None,
+                charset: None,
+                collation: None,
+                is_auto_increment: false,
+            },
+            ColumnInfo {
+                name: "amount".to_string(),
+                data_type: "DECIMAL(10,4)".to_string(),
+                is_nullable: true,
+                is_primary_key: false,
+                default_value: None,
+                comment: None,
+                charset: None,
+                collation: None,
+                is_auto_increment: false,
+            },
+        ];
+        let indexes = vec![IndexInfo {
+            name: "PK_ORDERS".to_string(),
+            columns: vec!["ID".to_string()],
+            is_unique: true,
+            is_primary: true,
+            index_type: Some("NORMAL".to_string()),
+        }];
+
+        let design = build_table_design_from_metadata(
+            DatabaseType::Oracle,
+            "app".to_string(),
+            "orders".to_string(),
+            &columns,
+            &indexes,
+            None,
+            None,
+        );
+
+        assert!(design.columns[0].is_primary_key, "id must be primary");
+        assert!(
+            !design.columns[1].is_primary_key,
+            "amount must not be primary"
+        );
+        // 精度随 raw_type 走解析链，不能丢。
+        assert_eq!(design.columns[0].length, Some(10));
+        assert_eq!(design.columns[1].length, Some(10));
+        assert_eq!(design.columns[1].scale, Some(4));
+    }
+
+    #[test]
     fn test_primary_indexes_with_database_specific_names_are_not_editable_indexes() {
         let design = build_table_design_from_metadata(
             DatabaseType::PostgreSQL,
@@ -3788,10 +4622,11 @@ mod tests {
     fn test_build_table_design_from_metadata_preserves_table_comment() {
         let table_info = TableInfo {
             name: "users".to_string(),
+            object_type: db::TableObjectType::Table,
             schema: Some("public".to_string()),
             comment: Some("User table".to_string()),
             engine: None,
-            row_count: None,
+
             create_time: None,
             charset: None,
             collation: None,
@@ -3808,6 +4643,71 @@ mod tests {
         );
 
         assert_eq!("User table", design.options.comment);
+    }
+
+    /// issue #586：既有表的引擎/字符集/排序规则要一起进入原始设计。
+    ///
+    /// 只带表注释时，设计器的选项栏永远是默认值，保存时也无从判断表设置
+    /// 是否被改动（MySQL 的 ALTER 在 original 侧为 None 时会直接跳过表选项）。
+    #[test]
+    fn test_build_table_design_from_metadata_preserves_table_options() {
+        let table_info = TableInfo {
+            name: "users".to_string(),
+            object_type: db::TableObjectType::Table,
+            schema: Some("app".to_string()),
+            comment: Some("用户表".to_string()),
+            engine: Some("InnoDB".to_string()),
+            create_time: None,
+            charset: Some("utf8mb4".to_string()),
+            collation: Some("utf8mb4_0900_ai_ci".to_string()),
+        };
+
+        let design = build_table_design_from_metadata(
+            DatabaseType::MySQL,
+            "app".to_string(),
+            "users".to_string(),
+            &[],
+            &[],
+            Some(&table_info),
+            None,
+        );
+
+        assert_eq!(Some("InnoDB"), design.options.engine.as_deref());
+        assert_eq!(Some("utf8mb4"), design.options.charset.as_deref());
+        assert_eq!(
+            Some("utf8mb4_0900_ai_ci"),
+            design.options.collation.as_deref()
+        );
+    }
+
+    /// issue #586：新增列带上表字符集/排序规则时，ADD COLUMN 要显式写出
+    /// CHARACTER SET/COLLATE；表选项本身没变，ALTER 不应附带表级设置。
+    #[test]
+    fn test_mysql_add_column_inherits_table_charset() {
+        let plugin = build_plugin(&DatabaseType::MySQL);
+        let mut original = build_design(vec![build_col("id")], vec!["id"]);
+        original.options.engine = Some("InnoDB".to_string());
+        original.options.charset = Some("utf8mb4".to_string());
+        original.options.collation = Some("utf8mb4_0900_ai_ci".to_string());
+
+        let mut added = build_col("nickname");
+        added.data_type = "VARCHAR".to_string();
+        added.length = Some(64);
+        added.is_nullable = true;
+        added.charset = Some("utf8mb4".to_string());
+        added.collation = Some("utf8mb4_0900_ai_ci".to_string());
+        let mut current = original.clone();
+        current.columns.push(added);
+
+        let sql = plugin.build_alter_table_sql(&original, &current);
+
+        assert!(sql.contains("ADD COLUMN"), "{sql}");
+        assert!(
+            sql.contains("VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci"),
+            "{sql}"
+        );
+        assert!(!sql.contains("DEFAULT CHARSET"), "{sql}");
+        assert!(!sql.contains("COLLATE=utf8mb4_0900_ai_ci"), "{sql}");
     }
 
     #[test]
@@ -3847,13 +4747,6 @@ mod tests {
     }
 
     #[test]
-    fn test_clickhouse_rename_sql_uses_rename_column() {
-        let plugin = ClickHousePlugin::new();
-        let sql = plugin.build_column_rename_sql("users", "b", "a", None);
-        assert!(sql.contains("RENAME COLUMN `b` TO `a`"));
-    }
-
-    #[test]
     fn test_mysql_change_column_keeps_new_definition() {
         let plugin = MySqlPlugin::new();
         let mut renamed_col = build_col("a");
@@ -3874,7 +4767,7 @@ mod tests {
     fn test_build_alter_table_sql_with_renames_contains_rename_for_all_databases() {
         let (original, current, renames) = build_delete_and_rename_conflict_case();
 
-        for database_type in DatabaseType::all().iter().cloned() {
+        for database_type in design_test_database_types() {
             let plugin = build_plugin(&database_type);
             let sql = plugin.build_alter_table_sql_with_renames(&original, &current, &renames);
             assert_contains_rename_sql(&sql, database_type);
@@ -3885,7 +4778,7 @@ mod tests {
     fn test_build_alter_table_sql_with_renames_not_drop_source_for_all_databases() {
         let (original, current, renames) = build_delete_and_rename_conflict_case();
 
-        for database_type in DatabaseType::all().iter().cloned() {
+        for database_type in design_test_database_types() {
             let plugin = build_plugin(&database_type);
             let sql = plugin.build_alter_table_sql_with_renames(&original, &current, &renames);
             assert_not_drop_source_column(&sql, plugin.as_ref());
@@ -3915,7 +4808,7 @@ mod tests {
         );
         let renames = vec![("b".to_string(), "b2".to_string())];
 
-        for database_type in DatabaseType::all().iter().cloned() {
+        for database_type in design_test_database_types() {
             let plugin = build_plugin(&database_type);
             let sql = plugin.build_alter_table_sql_with_renames(&original, &current, &renames);
             // 不应包含 DROP COLUMN
@@ -4020,7 +4913,7 @@ mod tests {
     fn test_no_changes_returns_no_changes_for_all_databases() {
         let design = build_design(vec![build_col("a"), build_col("b")], vec![]);
 
-        for database_type in DatabaseType::all().iter().cloned() {
+        for database_type in design_test_database_types() {
             let plugin = build_plugin(&database_type);
             let sql = plugin.build_alter_table_sql(&design, &design);
             assert_eq!(
@@ -4037,7 +4930,7 @@ mod tests {
         let original = build_design(vec![build_col("a")], vec![]);
         let current = build_design(vec![build_col("a"), build_col("b")], vec![]);
 
-        for database_type in DatabaseType::all().iter().cloned() {
+        for database_type in design_test_database_types() {
             let plugin = build_plugin(&database_type);
             let sql = plugin.build_alter_table_sql(&original, &current);
             let quoted_b = plugin.quote_identifier("b");
@@ -4060,7 +4953,7 @@ mod tests {
         let original = build_design(vec![build_col("a"), build_col("b")], vec![]);
         let current = build_design(vec![build_col("a")], vec![]);
 
-        for database_type in DatabaseType::all().iter().cloned() {
+        for database_type in design_test_database_types() {
             let plugin = build_plugin(&database_type);
             let sql = plugin.build_alter_table_sql(&original, &current);
             // SQLite 使用 table recreation 方式，不包含 DROP COLUMN 关键词
@@ -4087,7 +4980,7 @@ mod tests {
         modified_col.data_type = "BIGINT".to_string();
         let current = build_design(vec![modified_col], vec![]);
 
-        for database_type in DatabaseType::all().iter().cloned() {
+        for database_type in design_test_database_types() {
             let plugin = build_plugin(&database_type);
             let sql = plugin.build_alter_table_sql(&original, &current);
             assert!(
@@ -4111,7 +5004,7 @@ mod tests {
         nullable_col.is_nullable = true;
         let current = build_design(vec![nullable_col], vec![]);
 
-        for database_type in DatabaseType::all().iter().cloned() {
+        for database_type in design_test_database_types() {
             let plugin = build_plugin(&database_type);
             let sql = plugin.build_alter_table_sql(&original, &current);
             assert!(
@@ -4132,7 +5025,7 @@ mod tests {
         );
         let renames = vec![("a".to_string(), "a_new".to_string())];
 
-        for database_type in DatabaseType::all().iter().cloned() {
+        for database_type in design_test_database_types() {
             let plugin = build_plugin(&database_type);
             let sql = plugin.build_alter_table_sql_with_renames(&original, &current, &renames);
             // 应包含重命名
@@ -4165,7 +5058,7 @@ mod tests {
         let current = build_design(vec![build_col("a2"), build_col("b")], vec![]);
         let renames = vec![("a".to_string(), "a2".to_string())];
 
-        for database_type in DatabaseType::all().iter().cloned() {
+        for database_type in design_test_database_types() {
             let plugin = build_plugin(&database_type);
             let sql = plugin.build_alter_table_sql_with_renames(&original, &current, &renames);
             // 应包含重命名
@@ -4202,7 +5095,7 @@ mod tests {
         let current = build_design(vec![build_col("a_new"), modified_b], vec![]);
         let renames = vec![("a".to_string(), "a_new".to_string())];
 
-        for database_type in DatabaseType::all().iter().cloned() {
+        for database_type in design_test_database_types() {
             let plugin = build_plugin(&database_type);
             let sql = plugin.build_alter_table_sql_with_renames(&original, &current, &renames);
             // 应包含重命名
@@ -4229,7 +5122,7 @@ mod tests {
             ("b".to_string(), "y".to_string()),
         ];
 
-        for database_type in DatabaseType::all().iter().cloned() {
+        for database_type in design_test_database_types() {
             let plugin = build_plugin(&database_type);
             let sql = plugin.build_alter_table_sql_with_renames(&original, &current, &renames);
             // 不应 DROP 源列
@@ -4278,7 +5171,7 @@ mod tests {
         current.indexes[0].name = "idx_test".to_string();
         let renames = vec![("b".to_string(), "b2".to_string())];
 
-        for database_type in DatabaseType::all().iter().cloned() {
+        for database_type in design_test_database_types() {
             let plugin = build_plugin(&database_type);
             let sql = plugin.build_alter_table_sql_with_renames(&original, &current, &renames);
             // 应包含重命名语句
@@ -4301,7 +5194,11 @@ mod tests {
         let original = build_design(vec![build_col("a"), build_col("b")], vec![]);
         let current = build_design(vec![build_col("a"), build_col("b")], vec!["a"]);
 
-        for database_type in DatabaseType::all().iter().cloned() {
+        for database_type in design_test_database_types() {
+            if matches!(database_type, DatabaseType::TDengine) {
+                // TDengine 无二级索引概念(supports_indexes = false),不参与索引 DDL 断言
+                continue;
+            }
             let plugin = build_plugin(&database_type);
             let sql = plugin.build_alter_table_sql(&original, &current);
             // 应包含 INDEX 相关关键字
@@ -4319,7 +5216,11 @@ mod tests {
         let original = build_design(vec![build_col("a"), build_col("b")], vec!["a"]);
         let current = build_design(vec![build_col("a"), build_col("b")], vec![]);
 
-        for database_type in DatabaseType::all().iter().cloned() {
+        for database_type in design_test_database_types() {
+            if matches!(database_type, DatabaseType::TDengine) {
+                // TDengine 无二级索引概念,不参与索引 DDL 断言
+                continue;
+            }
             let plugin = build_plugin(&database_type);
             let sql = plugin.build_alter_table_sql(&original, &current);
             assert!(
@@ -4545,7 +5446,7 @@ mod tests {
         let current = build_design(vec![renamed_and_modified, build_col("b")], vec![]);
         let renames = vec![("a".to_string(), "a_new".to_string())];
 
-        for database_type in DatabaseType::all().iter().cloned() {
+        for database_type in design_test_database_types() {
             let plugin = build_plugin(&database_type);
             let sql = plugin.build_alter_table_sql_with_renames(&original, &current, &renames);
             // 应包含重命名
@@ -4578,7 +5479,7 @@ mod tests {
         let original = build_design(vec![build_col("a"), build_col("b")], vec![]);
         let current = build_design(vec![], vec![]);
 
-        for database_type in DatabaseType::all().iter().cloned() {
+        for database_type in design_test_database_types() {
             let plugin = build_plugin(&database_type);
             let sql = plugin.build_alter_table_sql(&original, &current);
             // 应生成非空 SQL（而非 no changes）
@@ -4596,7 +5497,7 @@ mod tests {
         let original = build_design(vec![], vec![]);
         let current = build_design(vec![build_col("a"), build_col("b"), build_col("c")], vec![]);
 
-        for database_type in DatabaseType::all().iter().cloned() {
+        for database_type in design_test_database_types() {
             let plugin = build_plugin(&database_type);
             let sql = plugin.build_alter_table_sql(&original, &current);
             let quoted_a = plugin.quote_identifier("a");
@@ -4625,7 +5526,11 @@ mod tests {
         );
         current.indexes[0].name = "idx_new".to_string();
 
-        for database_type in DatabaseType::all().iter().cloned() {
+        for database_type in design_test_database_types() {
+            if matches!(database_type, DatabaseType::TDengine) {
+                // TDengine 无二级索引概念,不参与索引 DDL 断言
+                continue;
+            }
             let plugin = build_plugin(&database_type);
             let sql = plugin.build_alter_table_sql(&original, &current);
             let upper = sql.to_uppercase();
@@ -4678,7 +5583,7 @@ mod tests {
         col_new.default_value = Some("1".to_string());
         let current = build_design(vec![col_new], vec![]);
 
-        for database_type in DatabaseType::all().iter().cloned() {
+        for database_type in design_test_database_types() {
             let plugin = build_plugin(&database_type);
             let sql = plugin.build_alter_table_sql(&original, &current);
             assert!(
@@ -4700,10 +5605,11 @@ mod tests {
             comment: Some("会话ID".to_string()),
             charset: Some("utf8mb4".to_string()),
             collation: Some("utf8mb4_general_ci".to_string()),
+            is_auto_increment: false,
         };
         let parsed = MySqlPlugin::new().parse_column_type(&column.data_type);
 
-        let definition = column_info_to_definition(DatabaseType::MySQL, &column, parsed);
+        let definition = column_info_to_definition(DatabaseType::MySQL, &column, parsed, 0);
 
         assert_eq!(definition.data_type, "varchar");
         assert_eq!(definition.length, Some(255));
@@ -4723,6 +5629,7 @@ mod tests {
             comment: None,
             charset: None,
             collation: None,
+            is_auto_increment: false,
         };
         let enum_col = ColumnInfo {
             name: "status".to_string(),
@@ -4733,23 +5640,81 @@ mod tests {
             comment: None,
             charset: Some("utf8mb4".to_string()),
             collation: Some("utf8mb4_bin".to_string()),
+            is_auto_increment: false,
         };
 
         let numeric_definition = column_info_to_definition(
             DatabaseType::MySQL,
             &numeric,
             MySqlPlugin::new().parse_column_type(&numeric.data_type),
+            0,
         );
         let enum_definition = column_info_to_definition(
             DatabaseType::MySQL,
             &enum_col,
             MySqlPlugin::new().parse_column_type(&enum_col.data_type),
+            0,
         );
 
         assert!(numeric_definition.is_unsigned);
         assert_eq!(numeric_definition.length, Some(11));
         assert_eq!(enum_definition.data_type, "enum('todo','done')");
         assert_eq!(enum_definition.collation.as_deref(), Some("utf8mb4_bin"));
+    }
+
+    #[test]
+    fn test_column_info_to_definition_prefers_metadata_auto_increment() {
+        // MSSQL 的 IDENTITY 在类型字符串里没有任何痕迹，只能来自元数据；
+        // 以前这里只认类型字符串解析，设计器就会丢掉 IDENTITY。
+        let identity = ColumnInfo {
+            name: "id".to_string(),
+            data_type: "bigint".to_string(),
+            is_nullable: false,
+            is_primary_key: true,
+            default_value: None,
+            comment: None,
+            charset: None,
+            collation: None,
+            is_auto_increment: true,
+        };
+        let parsed = MsSqlPlugin::new().parse_column_type(&identity.data_type);
+        assert!(
+            !parsed.is_auto_increment,
+            "类型字符串解析不出 IDENTITY，这正是必须读元数据的原因"
+        );
+
+        let definition = column_info_to_definition(DatabaseType::MSSQL, &identity, parsed, 1);
+
+        assert!(
+            definition.is_auto_increment,
+            "元数据的自增标记必须传导到设计"
+        );
+    }
+
+    #[test]
+    fn test_column_info_to_definition_sqlite_rowid_alias_fallback() {
+        // 旧来源没填元数据时，SQLite 仍按「单列 INTEGER 主键 = rowid 别名」兜底。
+        let column = ColumnInfo {
+            name: "id".to_string(),
+            data_type: "INTEGER".to_string(),
+            is_nullable: false,
+            is_primary_key: true,
+            default_value: None,
+            comment: None,
+            charset: None,
+            collation: None,
+            is_auto_increment: false,
+        };
+        let parsed = SqlitePlugin::new().parse_column_type(&column.data_type);
+
+        let single_pk = column_info_to_definition(DatabaseType::SQLite, &column, parsed.clone(), 1);
+        let composite_pk = column_info_to_definition(DatabaseType::SQLite, &column, parsed, 2);
+
+        assert!(
+            single_pk.is_auto_increment,
+            "单列 INTEGER 主键是 rowid 别名"
+        );
+        assert!(!composite_pk.is_auto_increment, "联合主键不构成 rowid 别名");
     }
 
     #[test]
@@ -4782,5 +5747,758 @@ mod tests {
 
         assert_eq!(items[selected_idx].info.name, "utf8mb4_custom_ci");
         assert_eq!(items[selected_idx].info.charset, "utf8mb4");
+    }
+
+    fn table_info(name: &str, schema: Option<&str>, comment: Option<&str>) -> TableInfo {
+        TableInfo {
+            name: name.into(),
+            object_type: Default::default(),
+            schema: schema.map(Into::into),
+            comment: comment.map(Into::into),
+            engine: None,
+            create_time: None,
+            charset: None,
+            collation: None,
+        }
+    }
+
+    #[test]
+    fn sqlite_composite_pk_first_column_is_not_auto_increment() {
+        // 复现 issue #301：WITHOUT ROWID 联合主键表的元数据。
+        let columns = vec![
+            ColumnInfo {
+                name: "device_id".to_string(),
+                data_type: "INTEGER".to_string(),
+                is_nullable: false,
+                is_primary_key: true,
+                default_value: None,
+                comment: None,
+                charset: None,
+                collation: None,
+                is_auto_increment: false,
+            },
+            ColumnInfo {
+                name: "tag_id".to_string(),
+                data_type: "INTEGER".to_string(),
+                is_nullable: false,
+                is_primary_key: true,
+                default_value: None,
+                comment: None,
+                charset: None,
+                collation: None,
+                is_auto_increment: false,
+            },
+            ColumnInfo {
+                name: "ts".to_string(),
+                data_type: "INTEGER".to_string(),
+                is_nullable: false,
+                is_primary_key: true,
+                default_value: None,
+                comment: None,
+                charset: None,
+                collation: None,
+                is_auto_increment: false,
+            },
+            ColumnInfo {
+                name: "value".to_string(),
+                data_type: "REAL".to_string(),
+                is_nullable: true,
+                is_primary_key: false,
+                default_value: None,
+                comment: None,
+                charset: None,
+                collation: None,
+                is_auto_increment: false,
+            },
+        ];
+
+        let design = build_table_design_from_metadata(
+            DatabaseType::SQLite,
+            "main".to_string(),
+            "datapoints".to_string(),
+            &columns,
+            &[],
+            None,
+            Some(&SqlitePlugin::new()),
+        );
+
+        let device_id = design
+            .columns
+            .iter()
+            .find(|col| col.name == "device_id")
+            .expect("device_id column should exist");
+        assert!(
+            !device_id.is_auto_increment,
+            "联合主键首列不应被当作自增，否则 DDL 渲染成 INTEGER PRIMARY KEY AUTOINCREMENT"
+        );
+        assert!(device_id.is_primary_key);
+    }
+
+    #[test]
+    fn sqlite_single_integer_pk_still_auto_increment() {
+        let columns = vec![
+            ColumnInfo {
+                name: "id".to_string(),
+                data_type: "INTEGER".to_string(),
+                is_nullable: true,
+                is_primary_key: true,
+                default_value: None,
+                comment: None,
+                charset: None,
+                collation: None,
+                is_auto_increment: false,
+            },
+            ColumnInfo {
+                name: "name".to_string(),
+                data_type: "TEXT".to_string(),
+                is_nullable: true,
+                is_primary_key: false,
+                default_value: None,
+                comment: None,
+                charset: None,
+                collation: None,
+                is_auto_increment: false,
+            },
+        ];
+
+        let design = build_table_design_from_metadata(
+            DatabaseType::SQLite,
+            "main".to_string(),
+            "users".to_string(),
+            &columns,
+            &[],
+            None,
+            Some(&SqlitePlugin::new()),
+        );
+
+        let id = design
+            .columns
+            .iter()
+            .find(|col| col.name == "id")
+            .expect("id column should exist");
+        assert!(
+            id.is_auto_increment,
+            "单列 INTEGER 主键仍是 rowid 别名，应保留自增语义"
+        );
+    }
+
+    #[test]
+    fn find_loaded_table_info_matches_schema_when_available() {
+        let found = find_loaded_table_info(
+            vec![
+                table_info("other", Some("testuser"), None),
+                table_info("demo_child", Some("testuser"), Some("demo表")),
+            ],
+            "demo_child",
+            Some("testuser"),
+        );
+        assert_eq!(found.and_then(|t| t.comment).as_deref(), Some("demo表"));
+    }
+
+    #[test]
+    fn find_loaded_table_info_rejects_schema_mismatch() {
+        let found = find_loaded_table_info(
+            vec![table_info("demo_child", Some("other_owner"), None)],
+            "demo_child",
+            Some("testuser"),
+        );
+        assert!(found.is_none());
+    }
+
+    #[test]
+    fn find_loaded_table_info_falls_back_to_name_when_schema_absent() {
+        // 部分驱动(如 go dbipc)不在 schema/objects 返回 owner/schema,
+        // wire 对标 None;此时应退化为按表名匹配,保证表注释能回显。
+        let found = find_loaded_table_info(
+            vec![table_info("demo_child", None, Some("demo表"))],
+            "demo_child",
+            Some("testuser"),
+        );
+        assert_eq!(found.and_then(|t| t.comment).as_deref(), Some("demo表"));
+    }
+
+    #[test]
+    fn find_loaded_table_info_matches_by_name_when_no_schema_requested() {
+        let found = find_loaded_table_info(
+            vec![
+                table_info("demo_child", Some("a"), Some("demo表")),
+                table_info("demo_child", Some("b"), None),
+            ],
+            "demo_child",
+            None,
+        );
+        assert_eq!(found.and_then(|t| t.comment).as_deref(), Some("demo表"));
+    }
+
+    #[test]
+    fn initial_open_arms_the_structure_loading_panel() {
+        let mut state = StructureLoadState::default();
+
+        state.begin(StructureLoadReason::InitialOpen);
+
+        assert!(state.is_loading());
+    }
+
+    #[test]
+    fn after_save_reload_keeps_the_panel_in_place() {
+        let mut state = StructureLoadState::default();
+
+        state.begin(StructureLoadReason::AfterSave);
+
+        assert!(!state.is_loading());
+        assert!(state.is_refreshing());
+    }
+
+    #[test]
+    fn a_new_designer_starts_without_the_loading_panel() {
+        let state = StructureLoadState::default();
+
+        assert!(!state.is_loading());
+    }
+
+    #[test]
+    fn finishing_a_load_always_clears_the_loading_panel() {
+        let mut state = StructureLoadState::default();
+        state.begin(StructureLoadReason::InitialOpen);
+
+        state.finish();
+
+        assert!(!state.is_loading());
+    }
+
+    #[test]
+    fn manual_refresh_uses_the_full_structure_loading_panel() {
+        let mut state = StructureLoadState::default();
+
+        state.begin(StructureLoadReason::ManualRefresh);
+
+        assert!(state.is_loading());
+        assert!(state.is_refreshing());
+
+        state.finish();
+
+        assert!(!state.is_loading());
+        assert!(!state.is_refreshing());
+    }
+
+    #[test]
+    fn columns_and_indexes_toolbar_refresh_buttons_reach_the_parent_loader() {
+        let source = include_str!("table_designer_tab.rs");
+        let columns_header = source
+            .split("fn render_header(")
+            .nth(1)
+            .unwrap()
+            .split("fn render_table_header(")
+            .next()
+            .unwrap();
+        let indexes_header = source
+            .split("impl Render for IndexesEditor")
+            .nth(1)
+            .unwrap()
+            .split("impl EventEmitter<IndexesEditorEvent>")
+            .next()
+            .unwrap();
+
+        assert!(columns_header.contains("IconButton::new(\"refresh-columns\", IconName::Refresh)"));
+        assert!(columns_header.contains("cx.emit(ColumnsEditorEvent::RefreshRequested)"));
+        assert!(indexes_header.contains("IconButton::new(\"refresh-indexes\", IconName::Refresh)"));
+        assert!(indexes_header.contains("cx.emit(IndexesEditorEvent::RefreshRequested)"));
+
+        let subscriptions = source
+            .split("let cols_sub = cx.subscribe_in(")
+            .nth(1)
+            .unwrap()
+            .split("let mut designer = Self {")
+            .next()
+            .unwrap();
+        assert!(subscriptions.contains("ColumnsEditorEvent::RefreshRequested"));
+        assert!(subscriptions.contains("this.refresh_structure(window, cx)"));
+        assert!(subscriptions.contains("IndexesEditorEvent::RefreshRequested"));
+
+        let loader = source
+            .split("fn refresh_structure(")
+            .nth(1)
+            .unwrap()
+            .split("fn load_table_structure(")
+            .next()
+            .unwrap();
+        assert!(loader.contains("StructureLoadReason::ManualRefresh"));
+    }
+
+    #[test]
+    fn refresh_structure_messages_are_translated() {
+        let title = t!("Table.refresh_structure").to_string();
+        let prompt = t!("Table.refresh_discard_changes_prompt").to_string();
+
+        assert!(!title.contains("Table.refresh_structure"), "{title}");
+        assert!(
+            !prompt.contains("Table.refresh_discard_changes_prompt"),
+            "{prompt}"
+        );
+    }
+
+    /// 打开既有表时真实面板会先停在加载态（列/索引/表信息回来前不渲染空表单）。
+    #[gpui::test]
+    fn opening_an_existing_table_arms_the_loading_panel(cx: &mut gpui::TestAppContext) {
+        let (_designer, armed_at_open, _visual) = designer_window(cx, Some("users"));
+
+        assert!(armed_at_open);
+    }
+
+    /// 新建表没有可拉取的结构，不应该出现加载态。
+    #[gpui::test]
+    fn opening_a_new_table_keeps_the_form_visible(cx: &mut gpui::TestAppContext) {
+        let (_designer, armed_at_open, _visual) = designer_window(cx, None);
+
+        assert!(!armed_at_open);
+    }
+
+    /// issue #586：回填表设置后，选项栏显示表自己的字符集/排序规则，
+    /// 之后新增的列默认继承它们，而不是停在「- 默认」/「(default)」。
+    #[gpui::test]
+    fn loaded_table_options_reach_the_options_bar_and_new_columns(cx: &mut gpui::TestAppContext) {
+        let (designer, _armed_at_open, visual) = designer_window(cx, None);
+        let options = TableOptions {
+            engine: Some("InnoDB".to_string()),
+            charset: Some("utf8mb4".to_string()),
+            collation: Some("utf8mb4_0900_ai_ci".to_string()),
+            ..TableOptions::default()
+        };
+
+        visual.update(|window, cx| {
+            let columns_editor = designer.read(cx).columns_editor.clone();
+            designer.update(cx, |designer, cx| {
+                designer.apply_loaded_table_options(&options, window, cx);
+            });
+            columns_editor.update(cx, |editor, cx| editor.add_column(window, cx));
+        });
+
+        visual.read(|cx| {
+            let designer = designer.read(cx);
+            assert_eq!(
+                Some("utf8mb4".to_string()),
+                designer.charset_select.read(cx).selected_value().cloned()
+            );
+            assert_eq!(
+                Some("utf8mb4_0900_ai_ci".to_string()),
+                designer.collation_select.read(cx).selected_value().cloned()
+            );
+
+            let column = designer
+                .columns_editor
+                .read(cx)
+                .get_columns(cx)
+                .pop()
+                .expect("新增列应当存在");
+            assert_eq!(Some("utf8mb4".to_string()), column.charset);
+            assert_eq!(Some("utf8mb4_0900_ai_ci".to_string()), column.collation);
+        });
+
+        // 只回传排序规则时，从排序规则名反推字符集，不能落回默认值。
+        let collation_only = TableOptions {
+            charset: None,
+            collation: Some("utf8mb4_unicode_ci".to_string()),
+            ..TableOptions::default()
+        };
+        visual.update(|window, cx| {
+            designer.update(cx, |designer, cx| {
+                designer.apply_loaded_table_options(&collation_only, window, cx);
+            });
+        });
+        visual.read(|cx| {
+            let designer = designer.read(cx);
+            assert_eq!(
+                Some("utf8mb4".to_string()),
+                designer.charset_select.read(cx).selected_value().cloned()
+            );
+            assert_eq!(
+                Some("utf8mb4_unicode_ci".to_string()),
+                designer.collation_select.read(cx).selected_value().cloned()
+            );
+        });
+    }
+
+    /// 加载期间面板是加载中占位，而不是一片空白表单；加载结束后回到表单。
+    ///
+    /// 直接驱动加载态（不触发真实查询）：这里要验证的是渲染门控，
+    /// 触发时机由 `opening_an_existing_table_arms_the_loading_panel` 负责。
+    #[gpui::test]
+    fn structure_loading_replaces_the_panel_for_initial_open_and_manual_refresh(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (designer, _armed_at_open, visual) = designer_window(cx, None);
+
+        visual.update(|_window, cx| {
+            designer.update(cx, |designer, cx| {
+                designer
+                    .structure_load
+                    .begin(StructureLoadReason::InitialOpen);
+                cx.notify();
+            });
+        });
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        assert!(visual.debug_bounds(STRUCTURE_LOADING_SELECTOR).is_some());
+
+        visual.update(|_window, cx| {
+            designer.update(cx, |designer, cx| designer.finish_structure_load(cx));
+        });
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        assert!(visual.debug_bounds(STRUCTURE_LOADING_SELECTOR).is_none());
+
+        visual.update(|_window, cx| {
+            designer.update(cx, |designer, cx| {
+                designer
+                    .structure_load
+                    .begin(StructureLoadReason::ManualRefresh);
+                cx.notify();
+            });
+        });
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        assert!(visual.debug_bounds(STRUCTURE_LOADING_SELECTOR).is_some());
+
+        visual.update(|_window, cx| {
+            designer.update(cx, |designer, cx| designer.finish_structure_load(cx));
+        });
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        assert!(visual.debug_bounds(STRUCTURE_LOADING_SELECTOR).is_none());
+    }
+
+    /// 结构加载失败的提示必须能在当前 locale 解析出内容。
+    ///
+    /// 这条文案是加载失败时唯一的用户可见反馈（空白网格、没有提示正是本次
+    /// 问题的现场），key 打错会让用户直接看到原始 key。
+    #[test]
+    fn load_structure_failed_message_is_translated() {
+        let message = t!("Table.load_structure_failed", error = "boom").to_string();
+
+        assert!(message.contains("boom"), "{message}");
+        assert!(
+            !message.contains("Table.load_structure_failed"),
+            "{message}"
+        );
+    }
+
+    /// 表设计器第 0/1 列之间那条列边界上的抓取区。
+    const DESIGNER_HANDLE: &str = "column-editor-resize-0";
+    /// 拖动距离。留够余量，别和 2px 的拖动起步阈值贴太近。
+    const DESIGNER_DRAG_DISTANCE: f32 = 60.;
+    /// 拖动后列宽至少该增加这么多（指针相对边界有偏移，所以不写等号）。
+    const DESIGNER_WIDENED_AT_LEAST: f32 = 40.;
+
+    /// 第 `col_ix` 列的当前宽度。
+    fn designer_column_width(
+        designer: &Entity<TableDesigner>,
+        visual: &mut gpui::VisualTestContext,
+        col_ix: usize,
+    ) -> Pixels {
+        visual.read(|cx| {
+            designer
+                .read(cx)
+                .columns_editor
+                .read(cx)
+                .column_width(col_ix)
+        })
+    }
+
+    /// issue #333：表设计器的列宽抓取区必须骑在列边界上，而不是整条缩在左列右缘里。
+    ///
+    /// 表头单元格之间隔着 `gap_3`，抓取区是往右多铺半格、落进那段空隙里的，所以宽度
+    /// 是边界两侧各半格合起来的一整条。
+    #[gpui::test]
+    fn the_column_editor_grab_straddles_the_boundary(cx: &mut gpui::TestAppContext) {
+        let (_designer, _armed, visual) = designer_window(cx, None);
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+
+        let grab = visual
+            .debug_bounds(DESIGNER_HANDLE)
+            .expect("第 0 列右缘的抓取区应当被渲染出来");
+
+        assert_eq!(
+            COLUMN_EDITOR_RESIZE_GRAB_PADDING * 2.,
+            grab.size.width,
+            "抓取区应当以列边界为中心、两侧各铺半格插进空隙里"
+        );
+    }
+
+    /// 从 `start` 按下、向右拖 [`DESIGNER_DRAG_DISTANCE`]，返回属性列拖后的宽度。
+    fn drag_column_editor(
+        designer: &Entity<TableDesigner>,
+        visual: &mut gpui::VisualTestContext,
+        start: gpui::Point<Pixels>,
+    ) -> Pixels {
+        let end = gpui::point(start.x + px(DESIGNER_DRAG_DISTANCE), start.y);
+        visual.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::default());
+        visual.simulate_mouse_move(end, gpui::MouseButton::Left, gpui::Modifiers::default());
+        // 多走一格再松手，确保拖动本身真正起步（起步阈值 2px）。
+        visual.simulate_mouse_move(
+            gpui::point(end.x + px(1.), end.y),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        visual.simulate_mouse_up(end, gpui::MouseButton::Left, gpui::Modifiers::default());
+        visual.run_until_parked();
+
+        designer_column_width(designer, visual, COLUMN_NAME_COL)
+    }
+
+    /// issue #333：在列边界**右侧**（空隙那一侧）按下也要能拖动列宽。
+    ///
+    /// 分隔线画在抓取区正中，往右 3px 正是旧实现完全没有反馈的位置，按下去只会落到
+    /// 第 1 列的表头上。
+    #[gpui::test]
+    fn dragging_column_editor_from_the_right_of_the_line_widens_the_column(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (designer, _armed, visual) = designer_window(cx, None);
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+
+        let width_before = designer_column_width(&designer, visual, COLUMN_NAME_COL);
+        let grab = visual
+            .debug_bounds(DESIGNER_HANDLE)
+            .expect("第 0 列右缘的抓取区");
+        let width_after = drag_column_editor(
+            &designer,
+            visual,
+            gpui::point(grab.center().x + px(3.), grab.center().y),
+        );
+
+        assert!(
+            width_after > width_before + px(DESIGNER_WIDENED_AT_LEAST),
+            "从分隔线右侧拖动的也应是第 0 列被拖宽约 {DESIGNER_DRAG_DISTANCE}px：{width_before:?} → {width_after:?}"
+        );
+    }
+
+    /// issue #333：在列边界**左侧**按下要能拖动列宽（旧实现这条路径是好的，别改坏）。
+    #[gpui::test]
+    fn dragging_column_editor_from_the_left_of_the_line_widens_the_column(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (designer, _armed, visual) = designer_window(cx, None);
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+
+        let width_before = designer_column_width(&designer, visual, COLUMN_NAME_COL);
+        let grab = visual
+            .debug_bounds(DESIGNER_HANDLE)
+            .expect("第 0 列右缘的抓取区");
+        let width_after = drag_column_editor(
+            &designer,
+            visual,
+            gpui::point(grab.center().x - px(3.), grab.center().y),
+        );
+
+        assert!(
+            width_after > width_before + px(DESIGNER_WIDENED_AT_LEAST),
+            "从分隔线左侧拖动也应把第 0 列拖宽约 {DESIGNER_DRAG_DISTANCE}px：{width_before:?} → {width_after:?}"
+        );
+    }
+
+    /// 空白预览内容不进剪贴板，否则复制出来的是一串空气。
+    #[test]
+    fn blank_preview_sql_is_not_offered_for_copy() {
+        assert_eq!(None, preview_sql_to_copy(""));
+        assert_eq!(None, preview_sql_to_copy("  \n\t"));
+    }
+
+    /// 复制载荷必须与生成出来的 SQL 逐字一致（缩进和换行都不能动）。
+    #[test]
+    fn preview_sql_copy_payload_keeps_the_generated_sql_verbatim() {
+        const SQL: &str = "CREATE TABLE `users` (\n  `id` INT\n);";
+
+        assert_eq!(
+            Some(SQL.to_string()),
+            preview_sql_to_copy(SQL).and_then(|item| item.text())
+        );
+    }
+
+    /// 复制按钮跟着页签走：预览类和 DDL 页签在「保存」左边出现一个，
+    /// 其它页签没有可复制的 SQL，就不摆这个按钮。
+    #[gpui::test]
+    fn the_copy_action_follows_the_preview_and_ddl_tabs(cx: &mut gpui::TestAppContext) {
+        const SQL: &str = "CREATE TABLE `users` (\n  `id` INT\n);";
+        let (designer, _armed_at_open, visual) = designer_window(cx, None);
+
+        for tab in [DesignerTab::SqlPreview, DesignerTab::Ddl] {
+            visual.update(|window, cx| {
+                designer.update(cx, |designer, cx| {
+                    designer.active_tab = tab.clone();
+                    let input = if designer.active_tab == DesignerTab::SqlPreview {
+                        designer.sql_preview_input.clone()
+                    } else {
+                        designer.ddl_preview_input.clone()
+                    };
+                    input.update(cx, |state, cx| state.set_value(SQL, window, cx));
+                    cx.notify();
+                });
+            });
+            visual.update(|window, cx| {
+                window.draw(cx).clear(cx);
+            });
+
+            assert!(
+                visual.debug_bounds(PREVIEW_COPY_SELECTOR).is_some(),
+                "{tab:?} 页签应当在工具栏渲染复制按钮"
+            );
+        }
+
+        visual.update(|window, cx| {
+            designer.update(cx, |designer, cx| {
+                designer.active_tab = DesignerTab::Columns;
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        });
+
+        assert!(
+            visual.debug_bounds(PREVIEW_COPY_SELECTOR).is_none(),
+            "列页签没有可复制的 SQL，不该渲染复制按钮"
+        );
+    }
+
+    /// 复制按钮的词条必须真实存在。
+    ///
+    /// 词条写错时 `t!` 会退回字面 key 直接画在按钮上（用户看到的就是
+    /// 「Query.copy_sql」），这类错误编译和渲染都不会报。
+    #[test]
+    fn the_copy_action_wording_is_translated() {
+        for key in ["Table.copy_sql", "Table.sql_copied"] {
+            assert_ne!(key, t!(key).as_ref(), "词条 `{key}` 缺失");
+        }
+    }
+
+    /// 两个预览页签的编辑器都必须只读而不是禁用：禁用态收不到选区，
+    /// 用户就没法自己在编辑器里选中片段复制。
+    #[test]
+    fn preview_editors_are_readonly_so_text_can_be_selected() {
+        let source = include_str!("table_designer_tab.rs");
+
+        for (name, field) in [
+            ("render_sql_preview", "sql_preview_input"),
+            ("render_ddl_preview", "ddl_preview_input"),
+        ] {
+            let body = function_body(source, name);
+            assert!(
+                body.contains(&format!("Editor::new(&self.{field})")),
+                "{name} 应当渲染 {field} 的编辑器"
+            );
+            assert!(
+                body.contains(".readonly(true)"),
+                "{name} 的编辑器要只读，才能选中复制"
+            );
+            assert!(
+                !body.contains(".disabled(true)"),
+                "{name} 的编辑器不能是禁用态，否则选区都拿不到"
+            );
+        }
+    }
+
+    /// 列列表要能直接看到并改默认值（issue #477）：
+    /// 表头有默认值列、行里是可编辑输入框、详情面板不再重复渲染同一个输入。
+    #[test]
+    fn the_columns_list_shows_the_default_value_column() {
+        let source = include_str!("table_designer_tab.rs");
+
+        let header = function_body(source, "render_table_header");
+        let default_header = header
+            .find("COLUMN_DEFAULT_COL")
+            .expect("列列表表头要显示默认值列");
+        let comment_header = header.find("Table.comment").expect("表头要有注释列");
+        assert!(
+            default_header < comment_header,
+            "默认值列要排在注释列之前，和各家设计器的习惯顺序一致"
+        );
+
+        let row = function_body(source, "render_row");
+        assert!(
+            row.contains("column_width(COLUMN_DEFAULT_COL)"),
+            "列列表行要按默认值列的宽度渲染单元格"
+        );
+        assert!(
+            row.contains("Input::new(&row.default_input)"),
+            "默认值要在列列表里直接编辑"
+        );
+
+        // 同一个 InputState 渲染两处，两处都会画出焦点框和光标。
+        let detail = function_body(source, "render_detail_panel");
+        assert!(
+            !detail.contains("row.default_input"),
+            "详情面板不能再渲染默认值输入框，否则和列表行抢同一份输入状态"
+        );
+        assert!(
+            detail.contains("show_charset")
+                && detail.contains("show_collation")
+                && detail.contains("is_enum_or_set"),
+            "详情面板只保留字符集 / 排序规则 / 枚举可选值"
+        );
+    }
+
+    /// 工具栏里复制按钮摆在「保存」左边，而不是预览区里单独占一行。
+    #[test]
+    fn the_copy_action_sits_next_to_the_save_button_in_the_toolbar() {
+        let toolbar = function_body(include_str!("table_designer_tab.rs"), "render_toolbar");
+
+        let copy_at = toolbar
+            .find("render_copy_action(PREVIEW_COPY_SELECTOR")
+            .expect("工具栏要渲染复制按钮");
+        let save_at = toolbar
+            .find("Button::new(\"execute\")")
+            .expect("工具栏要有保存按钮");
+
+        assert!(
+            copy_at < save_at,
+            "复制按钮要放在保存按钮旁边（保存左边），而不是页签内容区"
+        );
+    }
+
+    /// 截出 `fn <name>(` 的实现体，断言只看实现，不看别处。
+    fn function_body<'a>(source: &'a str, name: &str) -> &'a str {
+        let needle = format!("fn {name}(");
+        let start = source.find(&needle).expect("function implementation");
+        let body = &source[start..];
+        let end = body.find("\n    fn ").expect("next method");
+        &body[..end]
+    }
+
+    /// 构造表设计器窗口，返回 (designer, 打开瞬间是否在加载态, visual)。
+    ///
+    /// 加载态在构造处当场采样：结构查询是异步的，回过头再读字段就会和「查询已经
+    /// 失败并收掉加载态」赛跑，采样点必须在同一个不中断的闭包内。
+    fn designer_window<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        table_name: Option<&str>,
+    ) -> (Entity<TableDesigner>, bool, &'a mut gpui::VisualTestContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            one_core::gpui_tokio::init(cx);
+            cx.set_global(GlobalDbState::default());
+        });
+
+        let mut config = TableDesignerConfig::new("conn-1", "app", DatabaseType::MySQL);
+        if let Some(table_name) = table_name {
+            config = config.with_table_name(table_name);
+        }
+
+        let armed_at_open = Rc::new(Cell::new(false));
+        let probe = armed_at_open.clone();
+        let (designer, visual) = cx.add_window_view(move |window, cx| {
+            let designer = TableDesigner::new("表设计器", config, window, cx);
+            probe.set(designer.structure_load.is_loading());
+            designer
+        });
+
+        (designer, armed_at_open.get(), visual)
     }
 }

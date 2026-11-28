@@ -1,19 +1,24 @@
 [package]
 name = "extension_view"
-version = "0.1.0"
+version = "0.15.2"
 publish.workspace = true
 edition.workspace = true
 
 [dependencies]
+one-assets = { workspace = true }
 anyhow = { workspace = true }
 futures = { workspace = true }
 gpui = { workspace = true }
 gpui-component = { workspace = true }
+one-ui.workspace = true
 one-core = { workspace = true }
 rust-i18n = { workspace = true }
 semver = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
 tempfile = "3"
 
 [lints]

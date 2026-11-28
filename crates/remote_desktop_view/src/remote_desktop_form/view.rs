@@ -6,8 +6,10 @@ use gpui::{
     App, Context, FocusHandle, Focusable, IntoElement, ParentElement, Render, Styled, Window, div,
     px,
 };
+#[cfg(windows)]
+use gpui_component::radio::RadioGroup;
 use gpui_component::{
-    ActiveTheme, IconName,
+    ActiveTheme,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
@@ -17,10 +19,13 @@ use gpui_component::{
     select::Select,
     v_flex,
 };
+use one_assets::IconName;
 use rust_i18n::t;
 
 use super::RemoteDesktopFormWindow;
-use one_core::storage::RemoteDesktopProtocol;
+use one_core::storage::{
+    RdpAudioMode, RdpEgfxMode, RdpKeyboardHookMode, RdpSettings, RemoteDesktopProtocol,
+};
 
 impl RemoteDesktopFormWindow {
     fn render_form_row(&self, label: String, child: impl IntoElement) -> impl IntoElement {
@@ -32,6 +37,12 @@ impl RemoteDesktopFormWindow {
     }
 
     fn render_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let credential_is_manual = self
+            .credential_picker
+            .read(cx)
+            .selected_reference()
+            .is_none();
+
         v_flex()
             .gap_2()
             .child(self.render_form_row(
@@ -46,14 +57,17 @@ impl RemoteDesktopFormWindow {
                 t!("RemoteDesktopForm.label_port").to_string(),
                 Input::new(&self.port_input),
             ))
-            .child(self.render_form_row(
-                t!("RemoteDesktopForm.label_username").to_string(),
-                Input::new(&self.username_input),
-            ))
-            .child(self.render_form_row(
-                t!("RemoteDesktopForm.label_password").to_string(),
-                Input::new(&self.password_input).mask_toggle(),
-            ))
+            .child(self.render_form_row("钥匙串".to_string(), self.credential_picker.clone()))
+            .when(credential_is_manual, |form| {
+                form.child(self.render_form_row(
+                    t!("RemoteDesktopForm.label_username").to_string(),
+                    Input::new(&self.username_input),
+                ))
+                .child(self.render_form_row(
+                    t!("RemoteDesktopForm.label_password").to_string(),
+                    Input::new(&self.password_input).mask_toggle(),
+                ))
+            })
             .child(self.render_form_row(
                 t!("RemoteDesktopForm.label_domain").to_string(),
                 Input::new(&self.domain_input),
@@ -87,7 +101,14 @@ impl RemoteDesktopFormWindow {
             )
             .child(self.render_read_only_row(cx))
             .when(self.protocol == RemoteDesktopProtocol::Rdp, |form| {
-                form.child(self.render_audio_playback_row(cx))
+                let form = form.child(self.render_audio_playback_row(cx));
+                let form = form.child(self.render_keyboard_hook_row(cx));
+                let form = form.when(self.egfx_controls_visible(), |form| {
+                    form.child(self.render_egfx_row(cx))
+                });
+                #[cfg(windows)]
+                let form = form.child(self.render_backend_preference_row(cx));
+                form
             })
             .when(connection_sync_controls_visible_in(cx), |form| {
                 form.child(self.render_sync_row(cx))
@@ -95,6 +116,12 @@ impl RemoteDesktopFormWindow {
     }
 
     fn render_proxy_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let proxy_credential_is_manual = self
+            .proxy_credential_picker
+            .read(cx)
+            .selected_reference()
+            .is_none();
+
         v_flex()
             .gap_2()
             .child(
@@ -119,13 +146,19 @@ impl RemoteDesktopFormWindow {
                         Input::new(&self.proxy_port_input),
                     ))
                     .child(self.render_form_row(
-                        t!("RemoteDesktopForm.label_proxy_username").to_string(),
-                        Input::new(&self.proxy_username_input),
+                        "钥匙串".to_string(),
+                        self.proxy_credential_picker.clone(),
                     ))
-                    .child(self.render_form_row(
-                        t!("RemoteDesktopForm.label_proxy_password").to_string(),
-                        Input::new(&self.proxy_password_input).mask_toggle(),
-                    ))
+                    .when(proxy_credential_is_manual, |form| {
+                        form.child(self.render_form_row(
+                            t!("RemoteDesktopForm.label_proxy_username").to_string(),
+                            Input::new(&self.proxy_username_input),
+                        ))
+                        .child(self.render_form_row(
+                            t!("RemoteDesktopForm.label_proxy_password").to_string(),
+                            Input::new(&self.proxy_password_input).mask_toggle(),
+                        ))
+                    })
             })
     }
 
@@ -173,9 +206,186 @@ impl RemoteDesktopFormWindow {
             Checkbox::new("remote-desktop-audio-playback")
                 .checked(self.audio_playback)
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.audio_playback = !this.audio_playback;
+                    let enabled = !this.audio_playback;
+                    this.audio_playback = enabled;
+                    if this.protocol == RemoteDesktopProtocol::Rdp
+                        && let Some(settings) = this.rdp_settings.as_mut()
+                    {
+                        settings.audio.mode = if enabled {
+                            RdpAudioMode::Local
+                        } else {
+                            RdpAudioMode::Disabled
+                        };
+                    }
                     cx.notify();
                 })),
+        )
+    }
+
+    /// 键盘接管策略：Alt+Tab / Win 这类系统组合键是否发给远端。
+    ///
+    /// 默认 `Focused`，即在远端窗口获得焦点时接管；用户想用 Alt+Tab 切回本机时可以选
+    /// 「仅本地」。该设置目前只由 Windows 原生 RDP 后端（`windows_rdp_host`）消费。
+    fn keyboard_hook_mode(&self) -> RdpKeyboardHookMode {
+        keyboard_hook_mode_for(self.rdp_settings.as_ref())
+    }
+
+    fn set_keyboard_hook_mode(&mut self, mode: RdpKeyboardHookMode) {
+        apply_keyboard_hook_mode(&mut self.rdp_settings, self.audio_playback, mode);
+    }
+
+    fn render_keyboard_hook_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected = self.keyboard_hook_mode();
+        let options = [
+            (
+                "remote-desktop-keyboard-hook-local",
+                RdpKeyboardHookMode::Local,
+                t!("RemoteDesktopForm.keyboard_hook_local").to_string(),
+            ),
+            (
+                "remote-desktop-keyboard-hook-focused",
+                RdpKeyboardHookMode::Focused,
+                t!("RemoteDesktopForm.keyboard_hook_focused").to_string(),
+            ),
+            (
+                "remote-desktop-keyboard-hook-fullscreen",
+                RdpKeyboardHookMode::Fullscreen,
+                t!("RemoteDesktopForm.keyboard_hook_fullscreen").to_string(),
+            ),
+        ];
+
+        let mut row = h_flex().gap_4();
+        for (id, mode, label) in options {
+            row = row.child(
+                Radio::new(id)
+                    .label(label)
+                    .checked(selected == mode)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_keyboard_hook_mode(mode);
+                        cx.notify();
+                    })),
+            );
+        }
+
+        v_flex()
+            .gap_1()
+            .child(
+                self.render_form_row(t!("RemoteDesktopForm.label_keyboard_hook").to_string(), row),
+            )
+            .child(
+                div()
+                    .pl(px(112.0))
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t!("RemoteDesktopForm.keyboard_hook_hint").to_string()),
+            )
+    }
+
+    /// The graphics pipeline policy only applies to the IronRDP backend: the Windows native
+    /// backend never launches the helper, so the setting would do nothing there.
+    fn egfx_controls_visible(&self) -> bool {
+        if self.protocol != RemoteDesktopProtocol::Rdp {
+            return false;
+        }
+        #[cfg(windows)]
+        let visible = !super::backend_preference::windows_native_rdp_available()
+            || super::backend_preference::effective_backend_preference(self.backend_preference)
+                == one_core::storage::RemoteDesktopBackendPreference::Canvas;
+        #[cfg(not(windows))]
+        let visible = true;
+        visible
+    }
+
+    /// The policy lives in the RDP settings, which stay absent until the user picks something.
+    fn egfx_mode(&self) -> RdpEgfxMode {
+        self.rdp_settings
+            .as_ref()
+            .map(|settings| settings.graphics.egfx)
+            .unwrap_or_default()
+    }
+
+    fn set_egfx_mode(&mut self, mode: RdpEgfxMode) {
+        let audio_playback = self.audio_playback;
+        let settings = self
+            .rdp_settings
+            .get_or_insert_with(|| RdpSettings::from_legacy_audio_playback(audio_playback));
+        settings.graphics.egfx = mode;
+    }
+
+    fn render_egfx_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected = self.egfx_mode();
+        let options = [
+            (
+                "remote-desktop-egfx-auto",
+                RdpEgfxMode::Auto,
+                t!("RemoteDesktopForm.egfx_auto").to_string(),
+            ),
+            (
+                "remote-desktop-egfx-always",
+                RdpEgfxMode::Always,
+                t!("RemoteDesktopForm.egfx_always").to_string(),
+            ),
+            (
+                "remote-desktop-egfx-never",
+                RdpEgfxMode::Never,
+                t!("RemoteDesktopForm.egfx_never").to_string(),
+            ),
+        ];
+
+        let mut row = h_flex().gap_4();
+        for (id, mode, label) in options {
+            row = row.child(
+                Radio::new(id)
+                    .label(label)
+                    .checked(selected == mode)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_egfx_mode(mode);
+                        cx.notify();
+                    })),
+            );
+        }
+
+        self.render_form_row(t!("RemoteDesktopForm.label_egfx").to_string(), row)
+    }
+
+    #[cfg(windows)]
+    fn render_backend_preference_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let native_available = super::backend_preference::windows_native_rdp_available();
+        // Legacy connections that stored Auto map to the effective backend for display:
+        // Windows native when available, otherwise IronRDP (Canvas).
+        let effective_preference =
+            super::backend_preference::effective_backend_preference(self.backend_preference);
+        let selected_index = super::backend_preference::backend_preferences()
+            .iter()
+            .position(|preference| *preference == effective_preference);
+
+        self.render_form_row(
+            t!("RemoteDesktopForm.label_backend_preference").to_string(),
+            RadioGroup::horizontal("remote-desktop-backend-preference")
+                .selected_index(selected_index)
+                .on_click(cx.listener(|this, index, _, cx| {
+                    if let Some(preference) =
+                        super::backend_preference::backend_preferences().get(*index)
+                    {
+                        this.backend_preference = *preference;
+                        cx.notify();
+                    }
+                }))
+                .children([
+                    Radio::new("remote-desktop-backend-windows-native")
+                        .label(if native_available {
+                            t!("RemoteDesktopForm.backend_windows_native").to_string()
+                        } else {
+                            format!(
+                                "{} ({})",
+                                t!("RemoteDesktopForm.backend_windows_native"),
+                                t!("RemoteDesktopForm.backend_windows_native_status")
+                            )
+                        })
+                        .disabled(!native_available),
+                    Radio::new("remote-desktop-backend-ironrdp")
+                        .label(t!("RemoteDesktopForm.backend_ironrdp").to_string()),
+                ]),
         )
     }
 
@@ -207,6 +417,26 @@ impl RemoteDesktopFormWindow {
                 ),
             )
     }
+}
+
+/// 键盘接管策略的读取逻辑独立出来，方便单测覆盖「未设置时取默认值」。
+pub(super) fn keyboard_hook_mode_for(settings: Option<&RdpSettings>) -> RdpKeyboardHookMode {
+    settings
+        .map(|settings| settings.input.keyboard_hook)
+        .unwrap_or_default()
+}
+
+/// 写入键盘接管策略；旧连接还没有 `RdpSettings` 时按当前音频开关补一份默认设置，
+/// 避免为了改一个枚举就把整份 RDP 设置丢掉。
+pub(super) fn apply_keyboard_hook_mode(
+    settings: &mut Option<RdpSettings>,
+    audio_playback: bool,
+    mode: RdpKeyboardHookMode,
+) {
+    settings
+        .get_or_insert_with(|| RdpSettings::from_legacy_audio_playback(audio_playback))
+        .input
+        .keyboard_hook = mode;
 }
 
 impl Focusable for RemoteDesktopFormWindow {
@@ -265,12 +495,25 @@ mod tests {
     }
 
     #[test]
-    fn audio_playback_checkbox_is_only_rendered_for_rdp() {
-        let source = include_str!("view.rs");
+    fn rdp_specific_controls_are_only_rendered_for_rdp() {
+        let source = include_str!("view.rs").replace("\r\n", "\n");
+        let render_source = source.split("#[cfg(test)]").next().unwrap();
 
-        assert!(source.contains("self.protocol == RemoteDesktopProtocol::Rdp"));
-        assert!(source.contains("self.render_audio_playback_row(cx)"));
-        assert!(source.contains("remote-desktop-audio-playback"));
-        assert!(source.contains("RemoteDesktopForm.label_audio_playback"));
+        assert!(render_source.contains("self.protocol == RemoteDesktopProtocol::Rdp"));
+        assert!(render_source.contains("self.render_audio_playback_row(cx)"));
+        assert!(render_source.contains("remote-desktop-audio-playback"));
+        assert!(render_source.contains("RemoteDesktopForm.label_audio_playback"));
+        assert!(render_source.contains("self.render_backend_preference_row(cx)"));
+        assert!(render_source.contains(
+            "#[cfg(windows)]\n                let form = form.child(self.render_backend_preference_row(cx));"
+        ));
+        assert!(render_source.contains("RemoteDesktopForm.label_backend_preference"));
+        assert!(render_source.contains("RadioGroup::horizontal"));
+        assert!(render_source.contains("remote-desktop-backend-windows-native"));
+        assert!(render_source.contains(".disabled(!native_available)"));
+        assert!(render_source.contains("windows_native_rdp_available"));
+        assert!(render_source.contains("RemoteDesktopForm.backend_windows_native_status"));
+        assert!(render_source.contains("remote-desktop-backend-ironrdp"));
+        assert!(!render_source.contains("Select::new(&self.backend_preference_select)"));
     }
 }

@@ -479,6 +479,14 @@ ConnectionForm:
     en: SSH Agent
     zh-CN: SSH Agent
     zh-HK: SSH Agent
+  ssh_auth_pageant:
+    en: Pageant (Windows)
+    zh-CN: Pageant（Windows）
+    zh-HK: Pageant（Windows）
+  ssh_auth_auto_public_key:
+    en: Auto Public Key
+    zh-CN: 自动公钥
+    zh-HK: 自動公鑰
   ssh_private_key_path:
     en: Private Key Path
     zh-CN: 私钥路径
@@ -591,6 +599,14 @@ ConnectionForm:
     en: HTTPS
     zh-CN: HTTPS
     zh-HK: HTTPS
+  schema_ws:
+    en: WebSocket
+    zh-CN: WebSocket
+    zh-HK: WebSocket
+  schema_wss:
+    en: WebSocket (TLS)
+    zh-CN: WebSocket (TLS)
+    zh-HK: WebSocket (TLS)
 
 ObjectView:
   titles:
@@ -667,6 +683,10 @@ ObjectView:
       en: "%{count} view(s)"
       zh-CN: "%{count} 个视图"
       zh-HK: "%{count} 個檢視"
+    materialized_views:
+      en: "%{count} materialized view(s)"
+      zh-CN: "%{count} 个物化视图"
+      zh-HK: "%{count} 個實體化檢視"
     functions:
       en: "%{count} function(s)"
       zh-CN: "%{count} 个函数"
@@ -793,6 +813,10 @@ ObjectView:
       en: Nullable
       zh-CN: 可为空
       zh-HK: 可為空
+    indexes:
+      en: Indexes
+      zh-CN: 索引数
+      zh-HK: 索引數
     owner:
       en: Owner
       zh-CN: 所有者

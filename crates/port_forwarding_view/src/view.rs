@@ -11,7 +11,7 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
-    input::Input,
+    input::{Input, Textarea},
     select::Select,
     v_flex,
 };
@@ -121,7 +121,7 @@ impl PortForwardingFormWindow {
                     })
                     .child(self.render_row(
                         t!("PortForwarding.remark").to_string(),
-                        Input::new(&self.remark_input),
+                        Textarea::new(&self.remark_input),
                     )),
             )
     }
@@ -169,7 +169,9 @@ impl PortForwardingFormWindow {
                 Button::new("forwarding-cancel")
                     .small()
                     .label(t!("Common.cancel").to_string())
-                    .on_click(cx.listener(|_, _, window, _| window.remove_window())),
+                    .on_click(cx.listener(|_, _, window, cx| {
+                        let _ = one_core::window_close::close_window_for_reuse(window, cx);
+                    })),
             )
             .child(
                 Button::new("forwarding-ok")

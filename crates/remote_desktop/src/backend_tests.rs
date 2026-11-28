@@ -3,8 +3,8 @@ use std::fs;
 use tempfile::TempDir;
 
 use crate::{
-    RemoteDesktopConnectionOptions, RemoteDesktopProtocol, RemoteDesktopProviderRegistry,
-    backend::RemoteDesktopProviderVersionError,
+    RemoteDesktopBackendPreference, RemoteDesktopConnectionOptions, RemoteDesktopProtocol,
+    RemoteDesktopProviderRegistry, backend::RemoteDesktopProviderVersionError, parse_destination,
 };
 use connection_tunnel::{ProxyTunnelConfig, ProxyTunnelType, TunnelGuard};
 
@@ -65,7 +65,7 @@ fn create_backend_with_registry_rejects_outdated_rdp_provider() {
         .expect("version error");
     assert_eq!(RemoteDesktopProtocol::Rdp, version_error.protocol);
     assert_eq!("0.1.3", version_error.installed);
-    assert_eq!("0.3.0", version_error.required);
+    assert_eq!("0.4.0", version_error.required);
     assert!(!version_error.invalid);
 }
 
@@ -93,12 +93,12 @@ fn create_backend_with_registry_rejects_outdated_vnc_provider() {
         .expect("version error");
     assert_eq!(RemoteDesktopProtocol::Vnc, version_error.protocol);
     assert_eq!("0.2.1", version_error.installed);
-    assert_eq!("0.2.2", version_error.required);
+    assert_eq!("0.3.1", version_error.required);
     assert!(!version_error.invalid);
 }
 
 #[test]
-fn proxied_options_use_loopback_destination_and_keep_guard() {
+fn proxied_options_preserve_server_identity_and_expose_loopback_relay() {
     let mut options = options(RemoteDesktopProtocol::Rdp);
     options.proxy = Some(ProxyTunnelConfig {
         proxy_type: ProxyTunnelType::Socks5,
@@ -108,12 +108,14 @@ fn proxied_options_use_loopback_destination_and_keep_guard() {
         password: None,
     });
 
-    let (resolved, guard) = super::resolve_proxy_options(options).unwrap();
+    let (resolved, guard, relay) = super::resolve_proxy_options(options).unwrap();
 
-    let destination = resolved
-        .destination
+    assert_eq!("127.0.0.1:3389", resolved.destination);
+    let relay = relay.expect("proxied connection should expose a loopback relay");
+    let destination = relay
+        .address
         .split_once(':')
-        .expect("proxied destination should contain a port");
+        .expect("relay address should contain a port");
     assert!(
         destination
             .0
@@ -121,12 +123,37 @@ fn proxied_options_use_loopback_destination_and_keep_guard() {
             .unwrap()
             .is_loopback()
     );
+    assert!(relay.authentication.is_empty());
     assert!(matches!(guard, Some(TunnelGuard::Proxy(_))));
+}
+
+#[test]
+fn parse_destination_supports_host_ipv4_and_ipv6() {
+    assert_eq!(
+        ("rdp.example".to_string(), 3389),
+        parse_destination("rdp.example:3389").unwrap()
+    );
+    assert_eq!(
+        ("127.0.0.1".to_string(), 3390),
+        parse_destination("127.0.0.1:3390").unwrap()
+    );
+    assert_eq!(
+        ("::1".to_string(), 3389),
+        parse_destination("[::1]:3389").unwrap()
+    );
+}
+
+#[test]
+fn parse_destination_rejects_missing_or_invalid_endpoint_parts() {
+    for destination in ["rdp.example", ":3389", "rdp.example:not-a-port"] {
+        assert!(parse_destination(destination).is_err(), "{destination}");
+    }
 }
 
 fn options(protocol: RemoteDesktopProtocol) -> RemoteDesktopConnectionOptions {
     RemoteDesktopConnectionOptions {
         protocol,
+        backend_preference: RemoteDesktopBackendPreference::Auto,
         destination: "127.0.0.1:3389".to_string(),
         username: None,
         password: None,
@@ -135,6 +162,7 @@ fn options(protocol: RemoteDesktopProtocol) -> RemoteDesktopConnectionOptions {
         audio_playback: false,
         audio_capture: false,
         shared_folders: Vec::new(),
+        rdp: Default::default(),
         proxy: None,
     }
 }

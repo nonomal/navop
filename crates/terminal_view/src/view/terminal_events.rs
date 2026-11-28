@@ -1,9 +1,13 @@
+use super::credential_capture::{
+    CaptureOutcome, CredentialCapture, connection_notice_text, keystroke_capture_text,
+    sanitize_notice_text, should_emit_connecting_notice,
+};
 use super::*;
 
 impl TerminalView {
     pub(super) fn handle_terminal_event(
         &mut self,
-        _terminal: &Entity<Terminal>,
+        terminal: &Entity<Terminal>,
         event: &TerminalModelEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -36,10 +40,11 @@ impl TerminalView {
         match event {
             TerminalModelEvent::Wakeup => {
                 self.sync_recording_ticker(cx);
-                self.sync_ssh_credential_inputs(window, cx);
-                self.sync_ssh_mfa_inputs(window, cx);
-                self.sync_zmodem_picker(cx);
+                self.sync_credential_capture(cx);
+                self.ensure_ssh_tool_panels(window, cx);
+                self.sync_zmodem_background_task(None, cx);
                 self.focus_terminal_after_connect_if_ready(window, cx);
+                self.notify_x11_ready_once(window, cx);
                 self.refresh_history_prompt_matches(cx);
                 cx.emit(TabContentEvent::ContentChanged);
                 cx.notify();
@@ -47,24 +52,57 @@ impl TerminalView {
             TerminalModelEvent::HostKeyVerificationRequired => {
                 self.show_host_key_verification_dialog(window, cx);
             }
+            TerminalModelEvent::ShellHistoryUnavailable => {
+                // issue #570：堡垒机等设备读不到历史时，让面板的空状态说明原因。
+                // 终端内的连接生命周期反馈必须保持内联，不能弹浮层通知。
+                self.sidebar.update(cx, |sidebar, cx| {
+                    sidebar.set_remote_history_unavailable(true, cx);
+                });
+            }
             TerminalModelEvent::CommandHistoryChanged => {
                 self.sidebar.update(cx, |sidebar, cx| {
+                    // 有历史写入就说明这次会话能拿到历史，复位空状态的原因提示。
+                    sidebar.set_remote_history_unavailable(false, cx);
                     sidebar.refresh_history_commands(cx);
                 });
                 self.refresh_history_prompt_matches(cx);
             }
             TerminalModelEvent::SshCredentialChanged => {
-                self.sync_ssh_credential_inputs(window, cx);
+                self.sync_credential_capture(cx);
+                self.ensure_ssh_tool_panels(window, cx);
+                self.focus_terminal_after_connect_if_ready(window, cx);
+                cx.notify();
+            }
+            TerminalModelEvent::TelnetCredentialChanged => {
+                self.sync_credential_capture(cx);
                 self.focus_terminal_after_connect_if_ready(window, cx);
                 cx.notify();
             }
             TerminalModelEvent::SshMfaChanged => {
-                self.sync_ssh_mfa_inputs(window, cx);
+                self.sync_credential_capture(cx);
                 self.focus_terminal_after_connect_if_ready(window, cx);
                 cx.notify();
             }
             TerminalModelEvent::ZmodemRequestChanged => {
                 self.sync_zmodem_picker(cx);
+            }
+            TerminalModelEvent::ZmodemProgressChanged(progress) => {
+                self.sync_zmodem_background_task(Some(progress.clone()), cx);
+                cx.notify();
+            }
+            TerminalModelEvent::ZmodemTransferFinished {
+                transfer_id,
+                outcome,
+                progress,
+            } => {
+                self.finish_zmodem_background_task(
+                    *transfer_id,
+                    outcome,
+                    progress.clone(),
+                    window,
+                    cx,
+                );
+                cx.notify();
             }
             TerminalModelEvent::PromptStart
             | TerminalModelEvent::InputStart
@@ -77,144 +115,278 @@ impl TerminalView {
             TerminalModelEvent::Bell => {
                 // 可选：播放声音或闪烁标签
             }
+            TerminalModelEvent::Notification(notification) => {
+                let attention = one_core::tab_container::TabAttention::from_notification(
+                    notification.title.clone(),
+                    notification.body.clone(),
+                );
+                cx.emit(TabContentEvent::Attention(attention));
+            }
             TerminalModelEvent::ChildExit(_) => {
                 cx.notify();
             }
             TerminalModelEvent::ClipboardStore(data) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(data.clone()));
             }
-            TerminalModelEvent::WorkingDirChanged(path) => {
-                let path = path.clone();
+            TerminalModelEvent::WorkingDirChanged(reported) => {
+                let reported = reported.clone();
+                let path = reported.path.clone();
                 self.sidebar.update(cx, |sidebar, cx| {
-                    sidebar.sync_workspace_explorer_path(path.clone(), cx);
-                    sidebar.set_file_manager_initial_dir(path.clone(), cx);
-                    sidebar.sync_file_manager_path(path, cx);
+                    sidebar.sync_workspace_explorer_path(path, cx);
+                    sidebar.set_file_manager_initial_dir(reported.clone(), cx);
+                    sidebar.sync_file_manager_path(reported, cx);
                 });
             }
+            TerminalModelEvent::TmuxChanged(_) => {
+                let tmux_state = terminal.read(cx).tmux_session().cloned();
+                self.sidebar.update(cx, |sidebar, cx| {
+                    sidebar.sync_tmux_panes_state(tmux_state, cx);
+                });
+                if let Some(reported) = terminal.read(cx).tmux_reported_working_dir() {
+                    let path = reported.path.clone();
+                    self.sidebar.update(cx, |sidebar, cx| {
+                        sidebar.sync_workspace_explorer_path(path, cx);
+                        sidebar.set_file_manager_initial_dir(reported.clone(), cx);
+                        sidebar.sync_file_manager_path(reported, cx);
+                    });
+                }
+                cx.emit(TabContentEvent::StateChanged);
+                cx.notify();
+            }
+            TerminalModelEvent::LockStateChanged => {
+                cx.emit(TabContentEvent::StateChanged);
+                cx.notify();
+            }
+        }
+
+        self.sync_connection_status_badge(cx);
+    }
+
+    /// Emit `TabContentEvent::StateChanged` when the terminal's connection
+    /// status transitions so the owning tab bar can refresh its status badge.
+    fn sync_connection_status_badge(&mut self, cx: &mut Context<Self>) {
+        let current = self.terminal_connection_status(cx);
+        if current == self.last_connection_status {
+            return;
+        }
+        let previous = self.last_connection_status;
+        self.last_connection_status = current;
+        self.emit_connection_status_notice(previous, current, cx);
+        cx.emit(TabContentEvent::StateChanged);
+        cx.notify();
+    }
+
+    /// 连接状态变化时把提示直接写入终端网格（MobaXterm 风格），替代原
+    /// 浮动横条。只在 PTY 不再产出内容的 Connecting/Disconnected 状态注入。
+    fn emit_connection_status_notice(
+        &mut self,
+        previous: Option<one_core::tab_container::TabConnectionStatus>,
+        current: Option<one_core::tab_container::TabConnectionStatus>,
+        cx: &mut Context<Self>,
+    ) {
+        use one_core::tab_container::TabConnectionStatus;
+        let has_host_key_request = {
+            let terminal = self.terminal.read(cx);
+            terminal.host_key_verification_request().is_some()
+        };
+        if has_host_key_request {
+            // 主机指纹确认有自己的对话框；此处不注入断线提示避免误导。
+            return;
+        }
+        match current {
+            Some(TabConnectionStatus::Connecting) if should_emit_connecting_notice(previous) => {
+                self.inject_terminal_notice(
+                    &connection_notice_text(&ConnectionState::Connecting),
+                    cx,
+                );
+            }
+            Some(TabConnectionStatus::Disconnected) => {
+                let state = self.terminal.read(cx).connection_state().clone();
+                let mut text = String::new();
+                if self
+                    .terminal_frame_snapshot
+                    .mode
+                    .contains(TermMode::ALT_SCREEN)
+                {
+                    // 会话已死，全屏应用不会再重绘；先回主屏让提示可见。
+                    text.push_str("\x1b[?1049l");
+                }
+                text.push_str(&connection_notice_text(&state));
+                self.inject_terminal_notice(&text, cx);
+            }
+            _ => {}
         }
     }
 
-    pub(super) fn sync_ssh_credential_inputs(
+    pub(super) fn inject_terminal_notice(&self, text: &str, cx: &mut Context<Self>) {
+        self.terminal.update(cx, |terminal, cx| {
+            terminal.inject_system_message(text, cx);
+        });
+    }
+
+    pub(super) fn sync_credential_capture(&mut self, cx: &mut Context<Self>) {
+        let active = credential_capture::active_capture_request(&self.terminal.read(cx));
+        let already_active = self
+            .credential_capture
+            .as_ref()
+            .is_some_and(|capture| Some(capture.request().clone()) == active);
+        if already_active {
+            return;
+        }
+        match active {
+            Some(request) => {
+                let capture = CredentialCapture::for_request(request);
+                self.inject_capture_prompt(&capture, cx);
+                self.credential_capture = Some(capture);
+            }
+            None => {
+                self.credential_capture = None;
+            }
+        }
+        cx.notify();
+    }
+
+    fn inject_capture_prompt(&self, capture: &CredentialCapture, cx: &mut Context<Self>) {
+        let mut text = String::new();
+        if let Some((name, instructions)) = capture.mfa_prelude() {
+            if !name.is_empty() {
+                text.push_str(&format!(
+                    "\x1b[1m{}\x1b[0m\r\n",
+                    sanitize_notice_text(&name)
+                ));
+            }
+            if !instructions.is_empty() {
+                text.push_str(&format!("{}\r\n", sanitize_notice_text(&instructions)));
+            }
+        }
+        text.push_str(&capture.prompt_line());
+        self.inject_terminal_notice(&text, cx);
+    }
+
+    pub(super) fn handle_credential_capture_key_event(
         &mut self,
+        event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(request) = self.terminal.read(cx).ssh_credential_request() else {
-            self.ssh_credential_inputs = None;
+        let modifiers = event.keystroke.modifiers;
+        // Xshell 风格：凭据等待期间 Ctrl+D 关闭当前窗口。
+        let handled = if modifiers.control
+            && !modifiers.alt
+            && !modifiers.platform
+            && event.keystroke.key == "d"
+        {
+            one_core::window_close::request_close_window(window.window_handle(), cx);
+            true
+        } else {
+            let plain = !modifiers.control && !modifiers.alt && !modifiers.platform;
+            match event.keystroke.key.as_str() {
+                "enter" if plain => {
+                    self.handle_credential_capture_submit(window, cx);
+                    true
+                }
+                "backspace" if plain => {
+                    if self
+                        .credential_capture
+                        .as_mut()
+                        .is_some_and(|capture| capture.backspace())
+                    {
+                        self.inject_terminal_notice("\x08 \x08", cx);
+                    }
+                    true
+                }
+                "escape" => {
+                    self.handle_credential_capture_cancel(cx);
+                    true
+                }
+                // 终端直觉：Ctrl+C 中止验证码/OTP 输入（MFA 可取消）。
+                "c" if modifiers.control && !modifiers.alt && !modifiers.platform => {
+                    self.handle_credential_capture_cancel(cx);
+                    true
+                }
+                key if plain && key.len() == 1 => {
+                    // `key` 只是键帽字符（shift+a 仍是 "a"），直接追加会把
+                    // 大写密码输成小写；必须优先使用平台换算后的实际输入字符
+                    // （key_char，shift+a -> "A"）。按键被消费后 prevent_default
+                    // 会阻断文本系统，此分支是输入字符的唯一来源。
+                    self.capture_append_text(keystroke_capture_text(&event.keystroke), cx);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if handled {
+            // 已消费按键必须拦截透传：否则同一按键还会经平台文本输入系统
+            // (insertText -> replace_text_in_range -> commit_text) 再追加并回显一次，
+            // 造成验证码/密码双写（与 history_prompt 双写同根因）。
+            window.prevent_default();
+            cx.stop_propagation();
+        }
+    }
+
+    pub(super) fn capture_append_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        let echo = self
+            .credential_capture
+            .as_mut()
+            .and_then(|capture| capture.append(text));
+        if let Some(echo_text) = echo {
+            self.inject_terminal_notice(&echo_text, cx);
+        }
+    }
+
+    fn handle_credential_capture_submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(capture) = self.credential_capture.as_mut() else {
             return;
         };
-
-        let inputs_match_request = self.ssh_credential_inputs.as_ref().is_some_and(|inputs| {
-            inputs.request.generation() == request.generation()
-                && inputs.request.username == request.username
-                && inputs.request.password == request.password
-        });
-
-        if !inputs_match_request {
-            let username = request.username.then(|| {
-                cx.new(|cx| {
-                    InputState::new(window, cx).placeholder(t!("SshSession.username").to_string())
-                })
-            });
-            let password = request.password.then(|| {
-                cx.new(|cx| {
-                    InputState::new(window, cx)
-                        .placeholder(t!("SshSession.password").to_string())
-                        .masked(true)
-                })
-            });
-            self.ssh_credential_inputs = Some(SshCredentialInputs {
-                request,
+        match capture.submit_current() {
+            CaptureOutcome::Advanced => {
+                let prompt = capture.prompt_line();
+                self.inject_terminal_notice(&format!("\r\n{prompt}"), cx);
+            }
+            CaptureOutcome::Credentials {
+                fields,
                 username,
                 password,
-            });
-        }
-
-        let first_input = self
-            .ssh_credential_inputs
-            .as_ref()
-            .and_then(|inputs| inputs.username.as_ref().or(inputs.password.as_ref()))
-            .cloned();
-        if let Some(input) = first_input {
-            input.update(cx, |state, cx| state.focus(window, cx));
-        }
-    }
-
-    pub(super) fn submit_ssh_credentials(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(inputs) = self.ssh_credential_inputs.as_ref() else {
-            return;
-        };
-        let generation = inputs.request.generation();
-        let credentials = TerminalSshCredentials {
-            username: inputs
-                .username
-                .as_ref()
-                .map(|input| input.read(cx).text().to_string()),
-            password: inputs
-                .password
-                .as_ref()
-                .map(|input| input.read(cx).text().to_string()),
-        };
-
-        let submitted = self.terminal.update(cx, |terminal, cx| {
-            terminal.submit_ssh_credentials(generation, credentials, cx)
-        });
-        if submitted {
-            self.ssh_credential_inputs = None;
-            self.focus_terminal_after_connect = true;
-            self.focus_terminal_after_connect_if_ready(window, cx);
+            } => {
+                self.inject_terminal_notice("\r\n", cx);
+                let submitted = self.terminal.update(cx, |terminal, cx| {
+                    if fields.is_telnet {
+                        terminal.submit_telnet_credentials(
+                            fields.generation,
+                            TerminalTelnetCredentials { username, password },
+                            cx,
+                        )
+                    } else {
+                        terminal.submit_ssh_credentials(
+                            fields.generation,
+                            TerminalSshCredentials { username, password },
+                            cx,
+                        )
+                    }
+                });
+                if submitted {
+                    self.focus_terminal_after_connect = true;
+                    self.focus_terminal_after_connect_if_ready(window, cx);
+                }
+            }
+            CaptureOutcome::Mfa(responses) => {
+                self.inject_terminal_notice("\r\n", cx);
+                self.terminal.read(cx).submit_ssh_mfa(responses);
+                // capture 状态由随后的 SshMfaChanged 事件统一清理。
+            }
+            CaptureOutcome::Rejected => {}
         }
         cx.notify();
     }
 
-    pub(super) fn sync_ssh_mfa_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(request) = self.terminal.read(cx).ssh_mfa_request() else {
-            self.ssh_mfa_inputs.clear();
+    fn handle_credential_capture_cancel(&mut self, cx: &mut Context<Self>) {
+        let Some(capture) = self.credential_capture.as_ref() else {
             return;
         };
-
-        let inputs_match_request = self.ssh_mfa_inputs.len() == request.prompts.len()
-            && self
-                .ssh_mfa_inputs
-                .iter()
-                .zip(request.prompts.iter())
-                .all(|(input, prompt)| input.prompt == prompt.prompt && input.echo == prompt.echo);
-
-        if !inputs_match_request {
-            self.ssh_mfa_inputs = request
-                .prompts
-                .iter()
-                .map(|prompt| SshMfaInput {
-                    prompt: prompt.prompt.clone(),
-                    echo: prompt.echo,
-                    input: cx.new(|cx| {
-                        let mut state =
-                            InputState::new(window, cx).placeholder(prompt.prompt.clone());
-                        if !prompt.echo {
-                            state = state.masked(true);
-                        }
-                        state
-                    }),
-                })
-                .collect();
+        if capture.cancellable() {
+            self.inject_terminal_notice("\r\n", cx);
+            self.terminal.read(cx).cancel_ssh_mfa();
         }
-        if let Some(input) = self.ssh_mfa_inputs.first() {
-            input.input.update(cx, |state, cx| state.focus(window, cx));
-        }
-    }
-
-    pub(super) fn submit_ssh_mfa(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let responses = self
-            .ssh_mfa_inputs
-            .iter()
-            .map(|input| input.input.read(cx).text().to_string())
-            .collect();
-        if self.terminal.read(cx).submit_ssh_mfa(responses) {
-            self.ssh_mfa_inputs.clear();
-            self.focus_terminal_after_connect = true;
-            self.focus_terminal_after_connect_if_ready(window, cx);
-        }
-        cx.notify();
     }
 
     pub(super) fn focus_terminal_after_connect_if_ready(
@@ -230,7 +402,8 @@ impl TerminalView {
             let terminal = self.terminal.read(cx);
             (
                 terminal.connection_state().clone(),
-                terminal.ssh_credential_request().is_some(),
+                terminal.ssh_credential_request().is_some()
+                    || terminal.telnet_credential_request().is_some(),
                 terminal.ssh_mfa_request().is_some(),
             )
         };
@@ -238,19 +411,10 @@ impl TerminalView {
         match connection_state {
             ConnectionState::Connected if !has_credential_request && !has_mfa_request => {
                 self.focus_terminal_after_connect = false;
-                if self.reconnect_success_pending {
-                    self.reconnect_success_pending = false;
-                    window.push_notification(
-                        Notification::success(t!("SshSession.reconnected_new_shell").to_string())
-                            .autohide(true),
-                        cx,
-                    );
-                }
                 self.focus_terminal(window, cx);
             }
             ConnectionState::Disconnected { .. } => {
                 self.focus_terminal_after_connect = false;
-                self.reconnect_success_pending = false;
             }
             _ => {}
         }

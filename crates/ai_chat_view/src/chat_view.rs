@@ -6,13 +6,9 @@ use gpui::{
     ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder,
 };
-use gpui_component::{
-    ActiveTheme, IconName,
-    button::{IconButton, IconButtonRole},
-    h_flex,
-    panel_header::{PanelHeader, PanelHeaderVariant},
-    v_flex,
-};
+use gpui_component::{ActiveTheme, h_flex, v_flex};
+use one_assets::IconName;
+use one_ui::{IconButton, IconButtonRole, PanelHeader, PanelHeaderVariant};
 use rust_i18n::t;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -153,7 +149,7 @@ impl ChatView {
 
         if self.sidebar_collapsed {
             return v_flex()
-                .w(cx.theme().geometry.layout.compact_rail)
+                .w(one_ui::theme_geometry().layout.compact_rail)
                 .h_full()
                 .flex_shrink_0()
                 .border_r_1()
@@ -181,21 +177,25 @@ impl ChatView {
         for session in self.state.sessions() {
             let id = session.id.clone();
             let is_current = self.state.current_session_id() == Some(session.id.as_str());
-            let row = session_sidebar::session_row(session, is_current, cx)
-                .id(SharedString::from(format!(
-                    "ai-chat-session-{}",
-                    session.id
-                )))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.state.select_session(&id) {
-                        cx.notify();
-                    }
-                }));
+            let row = session_sidebar::session_row(
+                session, is_current,
+                // 这套列表（chat_view）不记草稿，标 `false`——宁可少标，不错标。
+                false, cx,
+            )
+            .id(SharedString::from(format!(
+                "ai-chat-session-{}",
+                session.id
+            )))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.state.select_session(&id) {
+                    cx.notify();
+                }
+            }));
             rows.push(row.into_any_element());
         }
 
         v_flex()
-            .w(cx.theme().geometry.layout.context_sidebar_default)
+            .w(one_ui::theme_geometry().layout.context_sidebar_default)
             .h_full()
             .min_h_0()
             .flex_shrink_0()

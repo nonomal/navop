@@ -8,10 +8,11 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, linear_color_stop, linear_gradient, px,
 };
 use gpui_component::{
-    ActiveTheme, IconName,
+    ActiveTheme,
     chart::{AreaChart, LineChart},
     h_flex, v_flex,
 };
+use one_assets::IconName;
 
 #[derive(Clone)]
 pub(crate) struct ChartPoint {

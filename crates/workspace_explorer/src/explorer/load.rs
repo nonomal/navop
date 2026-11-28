@@ -1,5 +1,7 @@
-use crate::file_system::{canonical_workspace_root, read_directory, root_ignore_matcher};
-use crate::git::{GitChange, GitRepository, discover_repository, load_changes};
+use crate::backend::WorkspaceBackend;
+use crate::git::{
+    GitChange, GitRepository, WorktreeEntry, discover_repository, list_worktrees, load_changes,
+};
 use crate::model::ExplorerEntry;
 use anyhow::Result;
 use ignore::gitignore::Gitignore;
@@ -11,6 +13,8 @@ pub(super) struct WorkspaceSnapshot {
     pub(super) entries: Vec<ExplorerEntry>,
     pub(super) repository: Option<GitRepository>,
     pub(super) changes: Vec<GitChange>,
+    /// 仓库已注册的 worktree；非 Git 后端为空。
+    pub(super) worktrees: Vec<WorktreeEntry>,
     pub(super) ignore_matcher: Option<Arc<Gitignore>>,
 }
 
@@ -18,9 +22,15 @@ pub(super) fn load_workspace(
     root: PathBuf,
     show_hidden: bool,
     show_ignored: bool,
+    backend: Arc<dyn WorkspaceBackend>,
 ) -> Result<WorkspaceSnapshot> {
-    let initial_root = canonical_workspace_root(root)?;
-    let repository = discover_repository(&initial_root)?;
+    let initial_root = backend.canonical_root(root)?;
+    // 容器后端没有本机 git 仓库,跳过仓库发现与变更视图。
+    let repository = if backend.supports_git() {
+        discover_repository(&initial_root)?
+    } else {
+        None
+    };
     let root = repository
         .as_ref()
         .map(|repository| repository.root.clone())
@@ -28,12 +38,18 @@ pub(super) fn load_workspace(
     let ignore_matcher = if show_ignored {
         None
     } else {
-        root_ignore_matcher(&root)
+        backend.root_ignore_matcher(&root)
     };
-    let entries = read_directory(&root, ignore_matcher.as_deref(), show_hidden, show_ignored)?;
+    let entries =
+        backend.read_directory(&root, ignore_matcher.as_deref(), show_hidden, show_ignored)?;
     let changes = repository
         .as_ref()
         .map(load_changes)
+        .transpose()?
+        .unwrap_or_default();
+    let worktrees = repository
+        .as_ref()
+        .map(list_worktrees)
         .transpose()?
         .unwrap_or_default();
     Ok(WorkspaceSnapshot {
@@ -41,6 +57,7 @@ pub(super) fn load_workspace(
         entries,
         repository,
         changes,
+        worktrees,
         ignore_matcher,
     })
 }

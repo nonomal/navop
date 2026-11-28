@@ -1,19 +1,20 @@
 use anyhow::Context as _;
 use async_trait::async_trait;
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
+use tokio::time::Sleep;
 use tokio_util::sync::CancellationToken;
 
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::Term;
+use one_core::storage::SshAccountExpect;
 
-use ssh::{
-    ChannelEvent, PtyConfig, ShellIntegrationSetup, SshChannel, SshClient, SshSessionManager,
-};
+use ssh::{ChannelEvent, PtyConfig, SshChannel, SshClient, SshSessionManager, note_user_input};
 
 use crate::encoding::{TerminalEncoding, TerminalOutputDecoder, encode_terminal_input};
 use crate::exec_supervisor::{ExecEffect, ExecPhase, ExecSupervisor, TerminalInputSource};
@@ -22,24 +23,128 @@ use crate::osc::extract_osc_events;
 use crate::osc::{OscEvent, OscStreamParser};
 use crate::pty_backend::{GpuiEventProxy, TerminalEvent};
 use crate::recording::RecordingTap;
-use crate::shell_integration::{
-    embedded_shell_integration_script, normalized_shell_integration_script,
-};
+use crate::session_password::SessionPasswordExpect;
+use crate::ssh_expect::SshLoginExpect;
 use crate::ssh_ingress::{SshActorInput, SshParserIngress, next_ssh_actor_input};
-use crate::zmodem::{ZmodemDetector, ZmodemResponder, is_channel_closed, run_transfer};
+use crate::ssh_shell_integration::{
+    FilteredShellOutput, RuntimeShellIntegration, ShellIntegrationReady,
+};
+use crate::zmodem::{
+    DetectedZmodem, ZmodemDetector, ZmodemResponder, is_channel_closed, run_transfer,
+};
 use crate::{
     TerminalBackend, TerminalControlAction, TerminalControlError, TerminalControlHandle,
     TerminalControlOutput, TerminalControlRequest, TerminalExecError, TerminalExecHandle,
     TerminalExecOutput, TerminalExecRequest, TerminalInputHandle, TerminalInputMetricSource,
-    TerminalPerformanceMetrics, TerminalSize,
+    TerminalPerformanceMetrics, TerminalSize, TerminalTransferCancelHandle,
 };
 
-/// 整个 shell integration 安装流程的硬超时，避免远端受限或挂死卡住连接。
-const SHELL_INTEGRATION_SETUP_TIMEOUT: Duration = Duration::from_secs(3);
+/// Shell 类型探测只用于确认运行时注入是否安全，不会写入远端文件。
+const SHELL_INTEGRATION_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+/// 退化重连（跳过探测、只开一个裸交互 channel）前依次等待的退避时长。
+///
+/// 受限设备（防火墙/交换机等）掐断传输层后不会立刻回收自己那边的会话记录，
+/// 紧接着的重连往往被同一原因再掐一次，表现为「首次连接报 Disconnected、
+/// 隔几秒手动重连才成功」。因此退化重连必须退避，最多重试
+/// `DEGRADED_RECONNECT_BACKOFFS.len()` 次，用一次连接尝试的时间换掉
+/// 用户手动重连。
+const DEGRADED_RECONNECT_BACKOFFS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(3)];
+/// 运行时注入必须快速完成；超时后中断内部命令并降级为裸终端。
+const SHELL_INTEGRATION_RUNTIME_TIMEOUT: Duration = Duration::from_secs(5);
+/// 就绪握手（等待首个输出 / 注入回显 / ready marker）的看门狗。
+///
+/// 握手期间 actor 会暂存用户输入，等待远端输出把状态机推到可输入态。远端一旦
+/// 长时间不再产生输出（登录 expect 永不完成、注入脚本不回 ready marker 等），
+/// 握手就会永久停在暂存态，用户键盘输入被静默吞掉（Issue #206）。看门狗到期
+/// 后强制降级为裸终端并放行暂存输入，保证输入路径不会无限期失效。
+const SHELL_INTEGRATION_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// 显式卸载属于用户主动操作，允许比自动探测更长的完成时间。
 const SHELL_INTEGRATION_UNINSTALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// 没有 OSC prompt 信号时，多行初始化命令之间留出设备处理和显示交互提示的时间。
 const PLAIN_INIT_COMMAND_DELAY: Duration = Duration::from_millis(250);
+/// ZMODEM header prefixes overlap ordinary echoed `*` input. Keep a short
+/// cross-chunk probe window, then release a retained `*`/`**` suffix.
+const ZMODEM_PROBE_FLUSH_DELAY: Duration = Duration::from_millis(20);
+
+type ZmodemProbeFlush = Pin<Box<Sleep>>;
+type ShellIntegrationTimeout = Pin<Box<Sleep>>;
+type ShellIntegrationHandshakeWatchdog = Pin<Box<Sleep>>;
+
+fn sync_zmodem_probe_flush(
+    detector: &ZmodemDetector,
+    pending_flush: &mut Option<ZmodemProbeFlush>,
+) {
+    if detector.has_plain_asterisk_prefix() {
+        *pending_flush = Some(Box::pin(tokio::time::sleep(ZMODEM_PROBE_FLUSH_DELAY)));
+    } else {
+        pending_flush.take();
+    }
+}
+
+async fn wait_for_zmodem_probe_flush(pending_flush: &mut Option<ZmodemProbeFlush>) {
+    pending_flush
+        .as_mut()
+        .expect("pending ZMODEM probe flush should exist when polled")
+        .as_mut()
+        .await;
+}
+
+async fn wait_for_shell_integration_timeout(timeout: &mut Option<ShellIntegrationTimeout>) {
+    timeout
+        .as_mut()
+        .expect("shell integration timeout should exist when polled")
+        .as_mut()
+        .await;
+}
+
+async fn wait_for_shell_integration_handshake(
+    watchdog: &mut Option<ShellIntegrationHandshakeWatchdog>,
+) {
+    watchdog
+        .as_mut()
+        .expect("shell integration handshake watchdog should exist when polled")
+        .as_mut()
+        .await;
+}
+
+/// 只有仍会暂存用户输入的握手态才需要看门狗。
+///
+/// 注意 `bool::then` 是「为真才取」，这里必须在 `accepts_terminal_input() == false`
+/// （即 `WaitingForFirstOutput` / `Bootstrapping` / `BootstrapReady` /
+/// `Injecting`）时武装；写成 `accepts_terminal_input().then(..)` 会正好反过来，
+/// 让看门狗只在不需要它的会话里到期。
+///
+/// 状态机推进是单向的（可输入态不会再退回握手态）；收到 ready marker 后
+/// 状态机会直接进入 `Integrated`，看门狗随即撤销。
+fn arm_shell_integration_handshake_watchdog(
+    shell_integration: &RuntimeShellIntegration,
+) -> Option<ShellIntegrationHandshakeWatchdog> {
+    (!shell_integration.accepts_terminal_input())
+        .then(|| Box::pin(tokio::time::sleep(SHELL_INTEGRATION_HANDSHAKE_TIMEOUT)))
+}
+
+/// 看门狗到期时的兜底：握手态必须降级为裸终端并放行暂存输入。
+///
+/// 返回是否真的改变了状态（已可输入或已降级的会话不会重复触发）。
+fn release_stalled_shell_integration_handshake(
+    shell_integration: &mut RuntimeShellIntegration,
+) -> bool {
+    if !shell_integration.force_release_input() {
+        return false;
+    }
+    tracing::warn!(
+        target: "terminal.ssh.setup",
+        "Shell Integration 就绪握手超时，强制放行暂存输入并降级为裸终端"
+    );
+    true
+}
+
+fn should_poll_zmodem_probe_flush(
+    pending_flush: &Option<ZmodemProbeFlush>,
+    has_pending_ingress: bool,
+) -> bool {
+    pending_flush.is_some() && !has_pending_ingress
+}
 
 fn shell_single_quote(input: &str) -> String {
     format!("'{}'", input.replace('\'', "'\"'\"'"))
@@ -54,6 +159,13 @@ fn is_channel_open_failure(err: &anyhow::Error) -> bool {
         || msg.contains("administratively prohibited")
 }
 
+/// 设备在建立会话通道过程中主动断开了 SSH 传输层
+/// （russh `Error::Disconnect` / 死 transport 上的 `Error::SendError`）。
+fn is_transport_disconnect_failure(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    msg.contains("disconnected") || msg.contains("channel send error")
+}
+
 fn is_timeout_failure(err: &anyhow::Error) -> bool {
     let msg = format!("{err:#}").to_ascii_lowercase();
     msg.contains("timed out")
@@ -62,15 +174,55 @@ fn is_timeout_failure(err: &anyhow::Error) -> bool {
         || msg.contains("i/o timeout")
 }
 
+/// 认证往返中客户端的回复通道先关闭（russh `Error::RecvError`）：认证请求已经发出，
+/// 但服务器既没回 `USERAUTH_SUCCESS` 也没回 `USERAUTH_FAILURE`，而是直接关掉了 SSH 传输。
+/// 该错误在 russh 里只产生于认证路径，因此不会与会话期的通道关闭混淆。
+fn is_auth_transport_closed_failure(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    msg.contains("unable to receive more messages from the channel")
+}
+
+/// 认证往返中传输层被设备掐断，且失败点落在 keyboard-interactive 交换内。
+///
+/// 与 [`is_auth_transport_closed_failure`] 的区别：这个判定要求错误链里出现
+/// keyboard-interactive 步骤的上下文（认证请求已下发但被设备直接断开），用于触发
+/// 「降级为纯密码认证重试」的兜底。
+pub(crate) fn is_keyboard_interactive_transport_closed_failure(error: &anyhow::Error) -> bool {
+    is_auth_transport_closed_failure(error) && format!("{error:#}").contains("keyboard-interactive")
+}
+
 fn add_connect_error_context(err: anyhow::Error) -> anyhow::Error {
+    if is_auth_transport_closed_failure(&err) {
+        return err.context(
+            "the remote device closed the SSH connection while authentication was still in \
+             progress; network devices often do this when the password (or one-time code) was \
+             rejected, when the account is already logged in (VTY / concurrent session limit), \
+             when the authentication server (RADIUS/TACACS/LDAP) is unreachable, or when the \
+             device's authentication timeout is shorter than the login exchange",
+        );
+    }
+
     if is_channel_open_failure(&err) {
         return err.context(
-            "服务器拒绝打开 SSH 会话 channel；请检查账号的交互式 CLI/EXEC 权限、设备 SSH service-type，以及 VTY/并发会话上限",
+            "the server refused to open an SSH session channel; check the account's \
+             interactive CLI/EXEC permission, the device SSH service-type, and the VTY \
+             / concurrent session limit",
+        );
+    }
+
+    if is_transport_disconnect_failure(&err) {
+        return err.context(
+            "the remote device dropped the SSH transport while a session channel was \
+             being opened; embedded/network devices (firewalls, switches) commonly allow \
+             only one session channel per transport, and may keep the previous session \
+             registered for a while after dropping it — retry in a few seconds, or enable \
+             \"Disable Shell Integration\" for this connection if it keeps failing; \
+             otherwise check the device's SSH/VTY concurrent-session limits",
         );
     }
 
     if is_timeout_failure(&err) {
-        return err.context("连接超时，检查网络/代理/跳板机可达性");
+        return err.context("connection timed out; check network/proxy/jump-host reachability");
     }
 
     err
@@ -82,12 +234,6 @@ trait SshSessionAccess: Send + Sync {
 
     async fn client(&self) -> anyhow::Result<Arc<tokio::sync::Mutex<Self::Client>>>;
     async fn invalidate_client(&self, client: &Arc<tokio::sync::Mutex<Self::Client>>) -> bool;
-    async fn cached_shell_integration(&self) -> Option<ShellIntegrationSetup>;
-    async fn set_shell_integration(
-        &self,
-        client: &Arc<tokio::sync::Mutex<Self::Client>>,
-        setup: ShellIntegrationSetup,
-    );
 }
 
 #[async_trait]
@@ -101,104 +247,6 @@ impl SshSessionAccess for SshSessionManager {
     async fn invalidate_client(&self, client: &Arc<tokio::sync::Mutex<Self::Client>>) -> bool {
         SshSessionManager::invalidate_client(self, client).await
     }
-
-    async fn cached_shell_integration(&self) -> Option<ShellIntegrationSetup> {
-        SshSessionManager::cached_shell_integration(self).await
-    }
-
-    async fn set_shell_integration(
-        &self,
-        client: &Arc<tokio::sync::Mutex<Self::Client>>,
-        setup: ShellIntegrationSetup,
-    ) {
-        SshSessionManager::set_shell_integration(self, client, setup).await;
-    }
-}
-
-fn extract_marker_value(output: &str, marker: &str) -> Option<String> {
-    output
-        .lines()
-        .find_map(|line| line.strip_prefix(marker).map(str::to_string))
-}
-
-fn build_shell_integration_setup_script(
-    script: &str,
-    success_marker: &str,
-    home_marker: &str,
-    session_marker: &str,
-    shell_marker: &str,
-) -> String {
-    let script = normalized_shell_integration_script(script);
-    let script = shell_single_quote(&script);
-    let managed_block = shell_single_quote(&managed_shell_integration_block());
-    let success_marker = shell_single_quote(success_marker);
-    let home_marker = shell_single_quote(home_marker);
-    let session_marker = shell_single_quote(session_marker);
-    let shell_marker = shell_single_quote(shell_marker);
-
-    format!(
-        concat!(
-            "set -e\n",
-            "config_dir=\"$HOME/.config/onetcli\"\n",
-            "integration_path=\"$config_dir/shell_integration.sh\"\n",
-            "managed_block={managed_block}\n",
-            "mkdir -p \"$config_dir\"\n",
-            "rm -rf \"$integration_path\"\n",
-            "printf %s {script} > \"$integration_path\"\n",
-            "install_onetcli_block() {{\n",
-            "    rc_file=\"$1\"\n",
-            "    [ -n \"$rc_file\" ] || return 0\n",
-            "    tmp_file=\"$rc_file.onetcli.$$\"\n",
-            "    if [ -f \"$rc_file\" ]; then\n",
-            "        awk '\n",
-            "            $0 == \"# BEGIN ONETCLI SHELL INTEGRATION\" {{ skip = 1; next }}\n",
-            "            $0 == \"# END ONETCLI SHELL INTEGRATION\" {{ skip = 0; next }}\n",
-            "            skip != 1 {{ print }}\n",
-            "        ' \"$rc_file\" > \"$tmp_file\"\n",
-            "    else\n",
-            "        : > \"$tmp_file\"\n",
-            "    fi\n",
-            "    printf '%s\\n' \"$managed_block\" >> \"$tmp_file\"\n",
-            "    cat \"$tmp_file\" > \"$rc_file\"\n",
-            "    rm -f \"$tmp_file\"\n",
-            "}}\n",
-            "install_bash_login_block() {{\n",
-            "    for rc_file in \"$HOME/.bash_profile\" \"$HOME/.bash_login\" \"$HOME/.profile\"; do\n",
-            "        if [ -f \"$rc_file\" ]; then\n",
-            "            install_onetcli_block \"$rc_file\"\n",
-            "            return 0\n",
-            "        fi\n",
-            "    done\n",
-            "    install_onetcli_block \"$HOME/.bash_profile\"\n",
-            "}}\n",
-            "login_shell=\"${{SHELL:-}}\"\n",
-            "shell_name=\"${{login_shell##*/}}\"\n",
-            "case \"$shell_name\" in\n",
-            "    bash)\n",
-            "        install_onetcli_block \"$HOME/.bashrc\"\n",
-            "        install_bash_login_block\n",
-            "        ;;\n",
-            "    zsh)\n",
-            "        install_onetcli_block \"$HOME/.zshrc\"\n",
-            "        ;;\n",
-            "    *)\n",
-            "        install_onetcli_block \"$HOME/.bashrc\"\n",
-            "        install_bash_login_block\n",
-            "        install_onetcli_block \"$HOME/.zshrc\"\n",
-            "        ;;\n",
-            "esac\n",
-            "printf '%s%s\\n' {home_marker} \"$HOME\"\n",
-            "printf '%s%s\\n' {session_marker} \"$config_dir\"\n",
-            "printf '%s%s\\n' {shell_marker} \"$login_shell\"\n",
-            "printf '%s\\n' {success_marker}\n"
-        ),
-        script = script,
-        managed_block = managed_block,
-        success_marker = success_marker,
-        home_marker = home_marker,
-        session_marker = session_marker,
-        shell_marker = shell_marker,
-    )
 }
 
 fn build_shell_integration_uninstall_script(success_marker: &str, home_marker: &str) -> String {
@@ -235,24 +283,6 @@ fn build_shell_integration_uninstall_script(success_marker: &str, home_marker: &
         success_marker = success_marker,
         home_marker = home_marker,
     )
-}
-
-fn managed_shell_integration_block() -> String {
-    concat!(
-        "# BEGIN ONETCLI SHELL INTEGRATION\n",
-        "case \"$-\" in\n",
-        "    *i*) __onetcli_interactive=1 ;;\n",
-        "    *) __onetcli_interactive= ;;\n",
-        "esac\n",
-        "if [ -n \"$__onetcli_interactive\" ] && { [ -n \"${BASH_VERSION:-}\" ] || [ -n \"${ZSH_VERSION:-}\" ]; }; then\n",
-        "    __onetcli_si=\"$HOME/.config/onetcli/shell_integration.sh\"\n",
-        "    [ -r \"$__onetcli_si\" ] && . \"$__onetcli_si\"\n",
-        "    unset __onetcli_si\n",
-        "fi\n",
-        "unset __onetcli_interactive\n",
-        "# END ONETCLI SHELL INTEGRATION\n",
-    )
-    .to_string()
 }
 
 fn format_numbered_script(script: &str) -> String {
@@ -301,11 +331,224 @@ enum SshCommand {
     Shutdown,
 }
 
+enum SshRuntimeInput<Command> {
+    Actor(SshActorInput<Command>),
+    FlushZmodemProbe,
+    FlushTerminalInput,
+    ShellIntegrationTimeout,
+    ShellIntegrationHandshakeTimeout,
+}
+
+enum DeferredSshActorInput {
+    Command(SshCommand),
+    TerminalResponse(Vec<u8>),
+}
+
+fn defer_zmodem_actor_command(
+    deferred_inputs: &mut VecDeque<DeferredSshActorInput>,
+    command: SshCommand,
+) {
+    match command {
+        SshCommand::CancelExec { id } => {
+            if let Some(result) = take_deferred_exec(deferred_inputs, id) {
+                let _ = result.send(Err(TerminalExecError::CancelledBeforeSubmit));
+            } else {
+                deferred_inputs.push_back(DeferredSshActorInput::Command(SshCommand::CancelExec {
+                    id,
+                }));
+            }
+        }
+        SshCommand::ExecTimeout { id, phase } => {
+            if let Some(result) = take_deferred_exec(deferred_inputs, id) {
+                let error = match phase {
+                    ExecPhase::WaitingForReady | ExecPhase::Observing => {
+                        TerminalExecError::ReadyTimeout
+                    }
+                    ExecPhase::ClearingInput => TerminalExecError::ClearInputTimeout,
+                };
+                let _ = result.send(Err(error));
+            } else {
+                deferred_inputs.push_back(DeferredSshActorInput::Command(
+                    SshCommand::ExecTimeout { id, phase },
+                ));
+            }
+        }
+        command => {
+            deferred_inputs.push_back(DeferredSshActorInput::Command(command));
+        }
+    }
+}
+
+fn take_deferred_exec(
+    deferred_inputs: &mut VecDeque<DeferredSshActorInput>,
+    id: u64,
+) -> Option<ExecResultSender> {
+    let index = deferred_inputs.iter().position(|input| {
+        matches!(
+            input,
+            DeferredSshActorInput::Command(SshCommand::StartExec {
+                id: deferred_id,
+                ..
+            }) if *deferred_id == id
+        )
+    })?;
+    let DeferredSshActorInput::Command(SshCommand::StartExec { result, .. }) =
+        deferred_inputs.remove(index)?
+    else {
+        return None;
+    };
+    Some(result)
+}
+
+const SSH_TERMINAL_INPUT_CHUNK_BYTES: usize = 4 * 1024;
+
+#[derive(Default)]
+struct PendingTerminalInput {
+    chunks: VecDeque<(TerminalInputSource, Vec<u8>)>,
+}
+
+impl PendingTerminalInput {
+    fn push(&mut self, source: TerminalInputSource, data: Vec<u8>) {
+        self.chunks.extend(
+            data.chunks(SSH_TERMINAL_INPUT_CHUNK_BYTES)
+                .map(|chunk| (source, chunk.to_vec())),
+        );
+    }
+
+    fn pop(&mut self) -> Option<(TerminalInputSource, Vec<u8>)> {
+        self.chunks.pop_front()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+}
+
+struct ZmodemActorTransferResult {
+    result: anyhow::Result<Vec<u8>>,
+    shutdown_requested: bool,
+}
+
+#[derive(Clone, Default)]
+struct ActiveTransferCancellation {
+    current: Arc<StdMutex<Option<Arc<CancellationToken>>>>,
+}
+
+struct ActiveTransferGuard {
+    owner: ActiveTransferCancellation,
+    token: Arc<CancellationToken>,
+}
+
+impl ActiveTransferCancellation {
+    fn current(&self) -> std::sync::MutexGuard<'_, Option<Arc<CancellationToken>>> {
+        self.current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn begin(&self) -> ActiveTransferGuard {
+        let token = Arc::new(CancellationToken::new());
+        if let Some(previous) = self.current().replace(token.clone()) {
+            previous.cancel();
+        }
+        ActiveTransferGuard {
+            owner: self.clone(),
+            token,
+        }
+    }
+
+    fn cancel(&self) -> bool {
+        let token = self.current().clone();
+        if let Some(token) = token {
+            token.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn cancel_handle(&self) -> Option<TerminalTransferCancelHandle> {
+        let token = self.current().clone()?;
+        let owner = self.clone();
+        Some(TerminalTransferCancelHandle::new(move || {
+            let current = owner.current();
+            if !current
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &token))
+            {
+                return false;
+            }
+            token.cancel();
+            true
+        }))
+    }
+}
+
+impl ActiveTransferGuard {
+    fn token(&self) -> &CancellationToken {
+        self.token.as_ref()
+    }
+}
+
+impl Drop for ActiveTransferGuard {
+    fn drop(&mut self) {
+        let mut current = self.owner.current();
+        if current
+            .as_ref()
+            .is_some_and(|token| Arc::ptr_eq(token, &self.token))
+        {
+            current.take();
+        }
+    }
+}
+
+async fn run_zmodem_transfer_while_servicing_actor<C: SshChannel>(
+    channel: &mut C,
+    detected: DetectedZmodem,
+    responder: &ZmodemResponder,
+    cancellation: &CancellationToken,
+    command_rx: &mut UnboundedReceiver<SshCommand>,
+    terminal_response_rx: &mut UnboundedReceiver<Vec<u8>>,
+    deferred_inputs: &mut VecDeque<DeferredSshActorInput>,
+) -> ZmodemActorTransferResult {
+    let transfer = run_transfer(channel, detected, responder, cancellation);
+    tokio::pin!(transfer);
+    let mut shutdown_requested = false;
+
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut transfer => {
+                return ZmodemActorTransferResult {
+                    result,
+                    shutdown_requested,
+                };
+            }
+            Some(command) = command_rx.recv() => {
+                if matches!(command, SshCommand::Shutdown) {
+                    shutdown_requested = true;
+                    cancellation.cancel();
+                } else {
+                    // ZMODEM owns the SSH channel until its protocol session
+                    // has ended. Keep the actor responsive without injecting
+                    // terminal input, resize, or exec bytes into that session.
+                    defer_zmodem_actor_command(deferred_inputs, command);
+                }
+            }
+            Some(data) = terminal_response_rx.recv() => {
+                deferred_inputs.push_back(DeferredSshActorInput::TerminalResponse(data));
+            }
+        }
+    }
+}
+
 pub struct SshBackend {
     command_tx: UnboundedSender<SshCommand>,
     exec_ids: Arc<AtomicU64>,
     performance_metrics: Arc<TerminalPerformanceMetrics>,
-    transfer_cancellation: CancellationToken,
+    transfer_cancellation: ActiveTransferCancellation,
+    /// 本终端会话的 X11 请求结果；不写入共享 SSH transport。
+    x11_status: Option<ssh::X11ForwardingStatus>,
 }
 
 pub struct SshBackendConnect {
@@ -318,6 +561,9 @@ pub struct SshBackendConnect {
     pub event_tx: UnboundedSender<TerminalEvent>,
     pub on_disconnect: Option<UnboundedSender<Option<String>>>,
     pub init_commands: Option<String>,
+    pub account_expect: SshAccountExpect,
+    pub expect_username: String,
+    pub expect_password: Option<String>,
     pub disable_shell_integration: bool,
 }
 
@@ -398,23 +644,12 @@ fn append_terminal_data(terminal_data: &mut Vec<u8>, chunk: Vec<u8>) {
     }
 }
 
-async fn send_terminal_input<C: SshChannel + ?Sized>(
-    channel: &mut C,
-    terminal_encoding: TerminalEncoding,
-    source: TerminalInputSource,
-    data: &[u8],
-    recording_tap: Option<&RecordingTap>,
-) -> anyhow::Result<()> {
-    let encoded = encode_terminal_input(terminal_encoding, source, data);
-    send_terminal_data(channel, encoded.as_ref())
-        .await
-        .context("failed to send terminal input over SSH")?;
+fn record_terminal_input(source: TerminalInputSource, data: &[u8], tap: Option<&RecordingTap>) {
     if source.is_recordable_user_input() {
-        if let Some(tap) = recording_tap {
-            let _ = tap.record_input(encoded.as_ref());
+        if let Some(tap) = tap {
+            let _ = tap.record_input(data);
         }
     }
-    Ok(())
 }
 
 fn encode_exec_effects(
@@ -542,6 +777,31 @@ impl SshBackend {
         result.map_err(add_connect_error_context)
     }
 
+    /// 真机集成测试入口：探测 + 建立裸交互 channel，返回是否请求运行时注入。
+    pub async fn establish_channel_for_test(
+        session_manager: &Arc<SshSessionManager>,
+        pty_config: &PtyConfig,
+        connection_id: Option<i64>,
+        disable_shell_integration: bool,
+    ) -> anyhow::Result<(
+        Arc<tokio::sync::Mutex<ssh::RusshClient>>,
+        ssh::RusshChannel,
+        bool,
+    )> {
+        Self::establish_channel(
+            session_manager,
+            pty_config,
+            connection_id,
+            disable_shell_integration,
+        )
+        .await
+        .map(
+            |(client, channel, shell_integration_requested, _x11_status)| {
+                (client, channel, shell_integration_requested)
+            },
+        )
+    }
+
     pub async fn connect(request: SshBackendConnect) -> anyhow::Result<Self> {
         let responder = ZmodemResponder::new(request.event_tx.clone());
         Self::connect_with_recording(request, None, responder).await
@@ -562,28 +822,67 @@ impl SshBackend {
             event_tx,
             on_disconnect,
             init_commands,
+            account_expect,
+            expect_username,
+            expect_password,
             disable_shell_integration,
         } = request;
-        let (client, mut channel, shell_integration_active) = Self::establish_channel(
-            &session_manager,
-            &pty_config,
-            connection_id,
-            disable_shell_integration,
+        let login_expect = SshLoginExpect::new(
+            &account_expect,
+            &expect_username,
+            expect_password.as_deref(),
         )
-        .await
-        .map_err(add_connect_error_context)?;
+        .context("invalid SSH account expect configuration")?;
+        // 会话内的 su / sudo 提示会反复出现，和一次性的登录期望分开处理。
+        let mut session_password = SessionPasswordExpect::new(
+            &account_expect.elevation,
+            expect_password.as_deref(),
+            init_commands.as_deref(),
+        );
+        // 一行 info 记录提权自动填入在本会话里的实际状态：用户反馈「没触发」时，
+        // 从日志就能看出是配置没开还是拿不到密码，不用再猜。
+        if session_password.is_enabled() {
+            tracing::info!(
+                target: "terminal.ssh.setup",
+                "本次会话已启用提权（su/sudo）密码自动填入"
+            );
+        } else {
+            tracing::info!(
+                target: "terminal.ssh.setup",
+                auto_fill = ?account_expect.elevation.auto_fill,
+                has_elevation_password = !account_expect.elevation.password.is_empty(),
+                has_login_password = expect_password.is_some(),
+                "本次会话未启用提权密码自动填入（未开启或没有可用密码）"
+            );
+        }
+        let setup_started_at = Instant::now();
+        let (client, mut channel, shell_integration_requested, x11_status) =
+            Self::establish_channel(
+                &session_manager,
+                &pty_config,
+                connection_id,
+                disable_shell_integration,
+            )
+            .await
+            .map_err(add_connect_error_context)?;
+        tracing::debug!(
+            target: "terminal.ssh.setup",
+            connection_id,
+            elapsed_ms = setup_started_at.elapsed().as_millis() as u64,
+            "SSH 连接与交互通道建立完成"
+        );
         // Keep the exact transport generation with the actor so any late
         // failure report cannot invalidate a replacement published by another
         // shared consumer.
         let transport_client = client;
 
-        // 有 Shell Integration 时等待 OSC 133;B；裸终端在收到第一段远端数据后即可发送。
+        // 运行时 Shell Integration 会在首段有效输出后注入；裸终端可立即处理初始化命令。
         let pending_init = init_commands;
 
         let (command_tx, mut command_rx) = unbounded_channel::<SshCommand>();
         let exec_ids = Arc::new(AtomicU64::new(1));
+        let transfer_cancellation = ActiveTransferCancellation::default();
         let task_command_tx = command_tx.clone();
-        let transfer_cancellation = CancellationToken::new();
         let task_transfer_cancellation = transfer_cancellation.clone();
 
         // 创建 PtyWrite 回写通道
@@ -606,242 +905,160 @@ impl SshBackend {
             let mut exec_supervisor = ExecSupervisor::new();
             let mut osc_parser = OscStreamParser::default();
             let mut zmodem_detector = ZmodemDetector::default();
+            let mut zmodem_probe_flush = None;
+            let mut shell_integration = RuntimeShellIntegration::new(shell_integration_requested);
+            let mut shell_integration_timeout = None;
+            let mut shell_integration_injected_at: Option<Instant> = None;
+            // 只有在握手态（输入被暂存）才需要看门狗；已可输入的会话不额外养定时器。
+            let mut shell_integration_handshake =
+                arm_shell_integration_handshake_watchdog(&shell_integration);
             let mut output_decoder = TerminalOutputDecoder::new(terminal_encoding);
             let mut exec_results = HashMap::new();
-            let mut shell_ready = !shell_integration_active;
+            let mut shell_ready = shell_integration.accepts_terminal_input();
             let mut init_sent = false;
+            let mut login_expect = login_expect;
+            let mut deferred_actor_inputs = VecDeque::new();
+            let mut pending_terminal_input = PendingTerminalInput::default();
 
             'actor: loop {
-                match next_ssh_actor_input(
-                    &mut channel,
-                    &mut command_rx,
-                    &mut pty_write_rx,
-                    &mut pending_ingress,
-                )
-                .await
+                // Do not let the timer-produced bytes replace a source chunk
+                // that is still waiting for bounded parser-ingress capacity.
+                let can_flush_zmodem_probe =
+                    should_poll_zmodem_probe_flush(&zmodem_probe_flush, pending_ingress.is_some());
+                let runtime_input = if shell_integration.accepts_terminal_input()
+                    && deferred_actor_inputs.front().is_some()
                 {
-                    SshActorInput::Command(cmd) => match cmd {
-                        SshCommand::Write { source, data } => {
-                            let effects = encode_exec_effects(
-                                terminal_encoding,
-                                exec_supervisor.on_input(source, &data),
-                            );
-                            if let Err(error) = apply_exec_effects(
-                                effects,
-                                &mut channel,
-                                &task_command_tx,
-                                &mut exec_results,
-                            )
-                            .await
-                            {
-                                disconnect_error = Some(
-                                    error.context("failed to apply SSH terminal input effects"),
-                                );
-                                break;
-                            }
-                            if let Err(error) = send_terminal_input(
-                                &mut channel,
-                                terminal_encoding,
-                                source,
-                                &data,
-                                recording_tap.as_ref(),
-                            )
-                            .await
-                            {
-                                disconnect_error = Some(error);
-                                break;
-                            }
+                    let input = deferred_actor_inputs
+                        .pop_front()
+                        .expect("checked deferred SSH actor input");
+                    SshRuntimeInput::Actor(match input {
+                        DeferredSshActorInput::Command(command) => SshActorInput::Command(command),
+                        DeferredSshActorInput::TerminalResponse(data) => {
+                            SshActorInput::TerminalResponse(data)
                         }
-                        SshCommand::InterruptForeground {
-                            request,
-                            cancellation,
-                            result,
-                        } => {
-                            if cancellation.is_cancelled() {
-                                let _ = result.send(Err(TerminalControlError::Cancelled));
-                                continue;
-                            }
-                            let readiness = match request.action {
-                                TerminalControlAction::Interrupt => {
-                                    exec_supervisor.interrupt_foreground()
-                                }
-                            };
-                            match readiness {
-                                Ok(readiness_before) => {
-                                    match send_terminal_data(&mut channel, &[0x03])
-                                        .await
-                                        .context("failed to send Ctrl-C over SSH")
-                                    {
-                                        Ok(()) => {
-                                            let _ = result.send(Ok(TerminalControlOutput {
-                                                action: request.action,
-                                                sent: true,
-                                                readiness_before,
-                                            }));
-                                        }
-                                        Err(error) => {
-                                            let _ = result
-                                                .send(Err(TerminalControlError::Disconnected));
-                                            disconnect_error = Some(error);
-                                            break;
-                                        }
-                                    }
-                                }
-                                Err(error) => {
-                                    let _ = result.send(Err(error));
-                                }
-                            }
+                    })
+                } else {
+                    // A large paste must yield between chunks so echoed output can reach the
+                    // parser. Otherwise the remote PTY can block on stdout and stop consuming
+                    // stdin, leaving russh waiting forever for more channel window capacity.
+                    tokio::select! {
+                        input = next_ssh_actor_input(
+                            &mut channel,
+                            &mut command_rx,
+                            &mut pty_write_rx,
+                            &mut pending_ingress,
+                        ) => SshRuntimeInput::Actor(input),
+                        _ = wait_for_zmodem_probe_flush(&mut zmodem_probe_flush),
+                            if can_flush_zmodem_probe =>
+                        {
+                            SshRuntimeInput::FlushZmodemProbe
                         }
-                        SshCommand::StartExec {
-                            id,
-                            request,
-                            result,
-                        } => {
-                            exec_results.insert(id, result);
-                            let effects = encode_exec_effects(
-                                terminal_encoding,
-                                exec_supervisor.start(id, request),
-                            );
-                            if let Err(error) = apply_exec_effects(
-                                effects,
-                                &mut channel,
-                                &task_command_tx,
-                                &mut exec_results,
-                            )
-                            .await
-                            {
-                                disconnect_error = Some(
-                                    error.context("failed to start SSH terminal exec request"),
-                                );
-                                break;
-                            }
+                        _ = std::future::ready(()),
+                            if pending_ingress.is_none() && !pending_terminal_input.is_empty() =>
+                        {
+                            SshRuntimeInput::FlushTerminalInput
                         }
-                        SshCommand::CancelExec { id } => {
-                            exec_results.remove(&id);
-                            let effects =
-                                encode_exec_effects(terminal_encoding, exec_supervisor.cancel(id));
-                            if let Err(error) = apply_exec_effects(
-                                effects,
-                                &mut channel,
-                                &task_command_tx,
-                                &mut exec_results,
-                            )
-                            .await
-                            {
-                                disconnect_error = Some(
-                                    error.context("failed to cancel SSH terminal exec request"),
-                                );
-                                break;
-                            }
+                        _ = wait_for_shell_integration_timeout(&mut shell_integration_timeout),
+                            if shell_integration_timeout.is_some() =>
+                        {
+                            SshRuntimeInput::ShellIntegrationTimeout
                         }
-                        SshCommand::ExecTimeout { id, phase } => {
-                            let effects = encode_exec_effects(
-                                terminal_encoding,
-                                exec_supervisor.timeout(id, phase),
-                            );
-                            if let Err(error) = apply_exec_effects(
-                                effects,
-                                &mut channel,
-                                &task_command_tx,
-                                &mut exec_results,
-                            )
-                            .await
-                            {
-                                disconnect_error = Some(
-                                    error.context("failed to time out SSH terminal exec request"),
-                                );
-                                break;
-                            }
+                        _ = wait_for_shell_integration_handshake(&mut shell_integration_handshake),
+                            if shell_integration_handshake.is_some() =>
+                        {
+                            SshRuntimeInput::ShellIntegrationHandshakeTimeout
                         }
-                        SshCommand::Resize(size) => {
-                            let _ = channel.resize_pty(size.cols as u32, size.rows as u32).await;
+                    }
+                };
+                let mut raw_terminal_data = None;
+
+                match runtime_input {
+                    SshRuntimeInput::FlushTerminalInput => {
+                        let (source, data) = pending_terminal_input
+                            .pop()
+                            .expect("pending terminal input should contain a chunk");
+                        if source == TerminalInputSource::User {
+                            // 侧边栏 SFTP 借用这条 SSH 连接时靠这个时钟让路；
+                            // 必须在发送前记录：发送本身也可能排在共享连接的上行队列里。
+                            note_user_input();
                         }
-                        SshCommand::Shutdown => {
-                            shutdown = true;
-                            parser_ingress.abort();
-                            let _ = channel.close().await;
-                            break;
-                        }
-                    },
-                    SshActorInput::TerminalResponse(data) => {
-                        let _ =
-                            exec_supervisor.on_input(TerminalInputSource::TerminalResponse, &data);
                         if let Err(error) = send_terminal_data(&mut channel, &data)
                             .await
-                            .context("failed to send terminal response over SSH")
+                            .context("failed to send terminal input over SSH")
                         {
                             disconnect_error = Some(error);
                             break;
                         }
+                        record_terminal_input(source, &data, recording_tap.as_ref());
                     }
-                    SshActorInput::Ingress(Ok(())) => {}
-                    SshActorInput::Ingress(Err(error)) => {
-                        disconnect_error = Some(
-                            anyhow::Error::new(error)
-                                .context("SSH terminal parser ingress rejected or closed"),
-                        );
-                        break;
+                    SshRuntimeInput::FlushZmodemProbe => {
+                        zmodem_probe_flush.take();
+                        raw_terminal_data = Some(zmodem_detector.flush_plain_asterisk_prefix());
                     }
-                    SshActorInput::Channel(event) => {
-                        match event {
-                            Some(ChannelEvent::Data(data))
-                            | Some(ChannelEvent::ExtendedData { data, .. }) => {
-                                // A zero-length SSH event carries no terminal
-                                // bytes and must not be turned into a queue
-                                // error that disconnects an otherwise valid
-                                // session.
-                                if data.is_empty() {
+                    SshRuntimeInput::ShellIntegrationTimeout => {
+                        shell_integration_timeout.take();
+                        let elapsed_ms = shell_integration_injected_at
+                            .take()
+                            .map(|started_at| started_at.elapsed().as_millis() as u64);
+                        let suppressed_bytes = shell_integration.suppressed_output().len();
+                        let saw_injection_echo = shell_integration.saw_injection_echo();
+                        let suppressed_snapshot = shell_integration.suppressed_output().to_vec();
+                        let phase_at_timeout = shell_integration.phase_name();
+                        if shell_integration.on_timeout() {
+                            let tail_start = suppressed_snapshot.len().saturating_sub(400);
+                            tracing::warn!(
+                                target: "terminal.ssh.setup",
+                                connection_id,
+                                elapsed_ms,
+                                suppressed_bytes,
+                                saw_injection_echo,
+                                phase = phase_at_timeout,
+                                tail = %String::from_utf8_lossy(&suppressed_snapshot[tail_start..]).escape_debug(),
+                                "运行时 Shell Integration 初始化超时，发送 Ctrl+C 并降级为裸终端"
+                            );
+                            if let Err(error) = send_terminal_data(&mut channel, &[0x03])
+                                .await
+                                .context("failed to interrupt timed-out shell integration")
+                            {
+                                disconnect_error = Some(error);
+                                break;
+                            }
+                            // 已发送 Ctrl+C 并切到 Plain，立即放行用户输入；
+                            // 不再等下一段输出才解除 deferred 队列。
+                            shell_ready = true;
+                            shell_integration_handshake.take();
+                        }
+                    }
+                    SshRuntimeInput::ShellIntegrationHandshakeTimeout => {
+                        shell_integration_handshake.take();
+                        if release_stalled_shell_integration_handshake(&mut shell_integration) {
+                            // 降级为裸终端后，初始化命令不再等 OSC prompt 信号。
+                            shell_ready = true;
+                        }
+                    }
+                    SshRuntimeInput::Actor(input) => match input {
+                        SshActorInput::Command(cmd) => match cmd {
+                            SshCommand::Write { source, data } => {
+                                if !shell_integration.accepts_terminal_input() {
+                                    tracing::debug!(
+                                        target: "terminal.ssh.runtime",
+                                        connection_id,
+                                        phase = shell_integration.phase_name(),
+                                        queued = deferred_actor_inputs.len(),
+                                        bytes = data.len(),
+                                        "Shell Integration 就绪前暂存用户输入"
+                                    );
+                                    deferred_actor_inputs.push_back(
+                                        DeferredSshActorInput::Command(SshCommand::Write {
+                                            source,
+                                            data,
+                                        }),
+                                    );
                                     continue;
                                 }
-                                let routed = zmodem_detector.push(&data);
-                                let mut raw_terminal_data = routed.terminal;
-                                if let Some(detected) = routed.transfer {
-                                    match run_transfer(
-                                        &mut channel,
-                                        detected,
-                                        &zmodem_responder,
-                                        &task_transfer_cancellation,
-                                    )
-                                    .await
-                                    {
-                                        Ok(trailing) if !trailing.is_empty() => {
-                                            append_terminal_data(&mut raw_terminal_data, trailing);
-                                        }
-                                        Ok(_) => {}
-                                        Err(error) => {
-                                            let channel_closed = is_channel_closed(&error);
-                                            tracing::warn!(
-                                                target: "terminal.ssh.runtime",
-                                                error = %format!("{error:#}"),
-                                                error_debug = ?error,
-                                                "SSH ZMODEM transfer failed"
-                                            );
-                                            if channel_closed {
-                                                disconnect_error = Some(error.context(
-                                                    "SSH ZMODEM transfer stopped because the channel closed",
-                                                ));
-                                                graceful_ingress_close = true;
-                                                break 'actor;
-                                            }
-                                        }
-                                    }
-                                }
-                                if raw_terminal_data.is_empty() {
-                                    continue;
-                                }
-                                let data = output_decoder.decode(&raw_terminal_data);
-                                if data.is_empty() {
-                                    continue;
-                                }
-                                // 解析所有 OSC 事件
-                                let osc_events = osc_parser.push(&data);
                                 let effects = encode_exec_effects(
                                     terminal_encoding,
-                                    exec_supervisor.on_terminal_chunk(&data, &osc_events),
-                                );
-                                tracing::trace!(
-                                    readiness = ?exec_supervisor.readiness(),
-                                    "SSH terminal exec readiness updated"
+                                    exec_supervisor.on_input(source, &data),
                                 );
                                 if let Err(error) = apply_exec_effects(
                                     effects,
@@ -852,96 +1069,456 @@ impl SshBackend {
                                 .await
                                 {
                                     disconnect_error = Some(
-                                        error
-                                            .context("failed to apply SSH terminal output effects"),
+                                        error.context("failed to apply SSH terminal input effects"),
                                     );
-                                    break 'actor;
+                                    break;
                                 }
-                                for osc_event in &osc_events {
-                                    match osc_event {
-                                        OscEvent::WorkingDirChanged(path) => {
-                                            let _ = event_tx.send(
-                                                TerminalEvent::WorkingDirChanged(path.clone()),
-                                            );
-                                        }
-                                        OscEvent::PromptStart => {
-                                            let _ = event_tx.send(TerminalEvent::PromptStart);
-                                        }
-                                        OscEvent::InputStart => {
-                                            let _ = event_tx.send(TerminalEvent::InputStart);
-                                            // 133;B: prompt 渲染完，用户可以输入了
-                                            // 第一次收到时发送 init_commands
-                                            if !shell_ready {
-                                                shell_ready = true;
+                                let encoded =
+                                    encode_terminal_input(terminal_encoding, source, &data);
+                                pending_terminal_input.push(source, encoded.into_owned());
+                            }
+                            SshCommand::InterruptForeground {
+                                request,
+                                cancellation,
+                                result,
+                            } => {
+                                if cancellation.is_cancelled() {
+                                    let _ = result.send(Err(TerminalControlError::Cancelled));
+                                    continue;
+                                }
+                                match request.action {
+                                    TerminalControlAction::Interrupt => {
+                                        let readiness = exec_supervisor.interrupt_foreground();
+                                        match readiness {
+                                            Ok(readiness_before) => {
+                                                match send_terminal_data(&mut channel, &[0x03])
+                                                    .await
+                                                    .context("failed to send Ctrl-C over SSH")
+                                                {
+                                                    Ok(()) => {
+                                                        let _ = result.send(Ok(
+                                                            TerminalControlOutput {
+                                                                action: request.action,
+                                                                sent: true,
+                                                                readiness_before: Some(
+                                                                    readiness_before,
+                                                                ),
+                                                            },
+                                                        ));
+                                                    }
+                                                    Err(error) => {
+                                                        let _ = result.send(Err(
+                                                            TerminalControlError::Disconnected,
+                                                        ));
+                                                        disconnect_error = Some(error);
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            Err(error) => {
+                                                let _ = result.send(Err(error));
                                             }
                                         }
-                                        OscEvent::CommandStart => {
-                                            let _ = event_tx.send(TerminalEvent::CommandStart);
-                                        }
-                                        OscEvent::CommandFinished { exit_code } => {
-                                            // 133;D: 命令执行完毕
-                                            let _ = event_tx.send(TerminalEvent::CommandFinished {
-                                                exit_code: *exit_code,
-                                            });
-                                        }
-                                        OscEvent::CommandRecorded(command) => {
-                                            let _ = event_tx.send(TerminalEvent::CommandRecorded(
-                                                command.clone(),
-                                            ));
-                                        }
                                     }
                                 }
-
-                                // shell ready 后发送 init_commands（只发一次）
-                                if shell_ready && !init_sent {
-                                    init_sent = true;
-                                    if let Some(ref commands) = pending_init {
-                                        let inter_command_delay = (!shell_integration_active)
-                                            .then_some(PLAIN_INIT_COMMAND_DELAY);
-                                        if let Err(error) = send_init_commands(
-                                            &mut channel,
-                                            terminal_encoding,
-                                            commands,
-                                            inter_command_delay,
-                                            &mut exec_supervisor,
-                                            &task_command_tx,
-                                            &mut exec_results,
-                                        )
-                                        .await
-                                        {
-                                            disconnect_error = Some(error);
-                                            break 'actor;
-                                        }
-                                    }
-                                }
-
-                                pending_ingress = Some(parser_ingress.pending(data));
                             }
-                            Some(ChannelEvent::Eof) | Some(ChannelEvent::Close) | None => {
-                                graceful_ingress_close = true;
+                            SshCommand::StartExec {
+                                id,
+                                request,
+                                result,
+                            } => {
+                                exec_results.insert(id, result);
                                 let effects = encode_exec_effects(
                                     terminal_encoding,
-                                    exec_supervisor.disconnect(),
+                                    exec_supervisor.start(id, request),
                                 );
-                                let _ = apply_exec_effects(
+                                if let Err(error) = apply_exec_effects(
                                     effects,
                                     &mut channel,
                                     &task_command_tx,
                                     &mut exec_results,
                                 )
-                                .await;
+                                .await
+                                {
+                                    disconnect_error = Some(
+                                        error.context("failed to start SSH terminal exec request"),
+                                    );
+                                    break;
+                                }
+                            }
+                            SshCommand::CancelExec { id } => {
+                                exec_results.remove(&id);
+                                let effects = encode_exec_effects(
+                                    terminal_encoding,
+                                    exec_supervisor.cancel(id),
+                                );
+                                if let Err(error) = apply_exec_effects(
+                                    effects,
+                                    &mut channel,
+                                    &task_command_tx,
+                                    &mut exec_results,
+                                )
+                                .await
+                                {
+                                    disconnect_error = Some(
+                                        error.context("failed to cancel SSH terminal exec request"),
+                                    );
+                                    break;
+                                }
+                            }
+                            SshCommand::ExecTimeout { id, phase } => {
+                                let effects = encode_exec_effects(
+                                    terminal_encoding,
+                                    exec_supervisor.timeout(id, phase),
+                                );
+                                if let Err(error) = apply_exec_effects(
+                                    effects,
+                                    &mut channel,
+                                    &task_command_tx,
+                                    &mut exec_results,
+                                )
+                                .await
+                                {
+                                    disconnect_error =
+                                        Some(error.context(
+                                            "failed to time out SSH terminal exec request",
+                                        ));
+                                    break;
+                                }
+                            }
+                            SshCommand::Resize(size) => {
+                                let _ =
+                                    channel.resize_pty(size.cols as u32, size.rows as u32).await;
+                            }
+                            SshCommand::Shutdown => {
+                                shutdown = true;
+                                task_transfer_cancellation.cancel();
+                                parser_ingress.abort();
+                                let _ = channel.close().await;
                                 break;
                             }
-                            _ => {}
+                        },
+                        SshActorInput::TerminalResponse(data) => {
+                            if !shell_integration.accepts_terminal_input() {
+                                deferred_actor_inputs
+                                    .push_back(DeferredSshActorInput::TerminalResponse(data));
+                                continue;
+                            }
+                            let _ = exec_supervisor
+                                .on_input(TerminalInputSource::TerminalResponse, &data);
+                            if let Err(error) = send_terminal_data(&mut channel, &data)
+                                .await
+                                .context("failed to send terminal response over SSH")
+                            {
+                                disconnect_error = Some(error);
+                                break;
+                            }
+                        }
+                        SshActorInput::Ingress(Ok(())) => {}
+                        SshActorInput::Ingress(Err(error)) => {
+                            disconnect_error = Some(
+                                anyhow::Error::new(error)
+                                    .context("SSH terminal parser ingress rejected or closed"),
+                            );
+                            break;
+                        }
+                        SshActorInput::Channel(event) => {
+                            match event {
+                                Some(ChannelEvent::Data(data))
+                                | Some(ChannelEvent::ExtendedData { data, .. }) => {
+                                    // A zero-length SSH event carries no terminal
+                                    // bytes and must not be turned into a queue
+                                    // error that disconnects an otherwise valid
+                                    // session.
+                                    if data.is_empty() {
+                                        continue;
+                                    }
+                                    let routed = zmodem_detector.push(&data);
+                                    sync_zmodem_probe_flush(
+                                        &zmodem_detector,
+                                        &mut zmodem_probe_flush,
+                                    );
+                                    let mut routed_terminal_data = routed.terminal;
+                                    if let Some(detected) = routed.transfer {
+                                        let active_transfer = task_transfer_cancellation.begin();
+                                        let transfer = run_zmodem_transfer_while_servicing_actor(
+                                            &mut channel,
+                                            detected,
+                                            &zmodem_responder,
+                                            active_transfer.token(),
+                                            &mut command_rx,
+                                            &mut pty_write_rx,
+                                            &mut deferred_actor_inputs,
+                                        )
+                                        .await;
+                                        if transfer.shutdown_requested {
+                                            shutdown = true;
+                                            parser_ingress.abort();
+                                            let _ = channel.close().await;
+                                            break 'actor;
+                                        }
+                                        match transfer.result {
+                                            Ok(trailing) if !trailing.is_empty() => {
+                                                append_terminal_data(
+                                                    &mut routed_terminal_data,
+                                                    trailing,
+                                                );
+                                            }
+                                            Ok(_) => {}
+                                            Err(error) => {
+                                                let channel_closed = is_channel_closed(&error);
+                                                tracing::warn!(
+                                                    target: "terminal.ssh.runtime",
+                                                    error = %format!("{error:#}"),
+                                                    error_debug = ?error,
+                                                    "SSH ZMODEM transfer failed"
+                                                );
+                                                if channel_closed {
+                                                    disconnect_error = Some(error.context(
+                                                    "SSH ZMODEM transfer stopped because the channel closed",
+                                                ));
+                                                    graceful_ingress_close = true;
+                                                    break 'actor;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    raw_terminal_data = Some(routed_terminal_data);
+                                }
+                                Some(ChannelEvent::Eof) | Some(ChannelEvent::Close) | None => {
+                                    graceful_ingress_close = true;
+                                    let effects = encode_exec_effects(
+                                        terminal_encoding,
+                                        exec_supervisor.disconnect(),
+                                    );
+                                    let _ = apply_exec_effects(
+                                        effects,
+                                        &mut channel,
+                                        &task_command_tx,
+                                        &mut exec_results,
+                                    )
+                                    .await;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    },
+                }
+
+                let Some(raw_terminal_data) = raw_terminal_data else {
+                    continue;
+                };
+                if raw_terminal_data.is_empty() {
+                    continue;
+                }
+                let data = output_decoder.decode(&raw_terminal_data);
+                if data.is_empty() {
+                    continue;
+                }
+                let expect_sends = login_expect.advance(&data);
+                let expect_responded = !expect_sends.is_empty();
+                for send in expect_sends {
+                    if let Err(error) = send_terminal_data(&mut channel, &send)
+                        .await
+                        .context("failed to send SSH expect response")
+                    {
+                        disconnect_error = Some(error);
+                        break 'actor;
+                    }
+                }
+                if session_password.is_enabled() {
+                    let observed = String::from_utf8_lossy(&data);
+                    if let Some(send) =
+                        session_password.observe(&observed, std::time::Instant::now())
+                    {
+                        if let Err(error) = send_terminal_data(&mut channel, &send)
+                            .await
+                            .context("failed to send SSH session password response")
+                        {
+                            disconnect_error = Some(error);
+                            break 'actor;
                         }
                     }
                 }
+                let was_injecting = shell_integration.is_injecting();
+                let (data, integration_ready) = match shell_integration.filter_output(data) {
+                    FilteredShellOutput::Suppressed => continue,
+                    FilteredShellOutput::BootstrapReady => {
+                        shell_integration_timeout.take();
+                        if let Err(error) =
+                            send_terminal_data(&mut channel, shell_integration.injection_command())
+                                .await
+                                .context("failed to inject runtime shell integration")
+                        {
+                            disconnect_error = Some(error);
+                            break 'actor;
+                        }
+                        shell_integration.begin_injection();
+                        tracing::debug!(
+                            target: "terminal.ssh.setup",
+                            connection_id,
+                            elapsed_ms = setup_started_at.elapsed().as_millis() as u64,
+                            injection_len = shell_integration.injection_command().len(),
+                            "已发送运行时 Shell Integration 注入命令"
+                        );
+                        shell_integration_injected_at = Some(Instant::now());
+                        shell_integration_timeout = Some(Box::pin(tokio::time::sleep(
+                            SHELL_INTEGRATION_RUNTIME_TIMEOUT,
+                        )));
+                        continue;
+                    }
+                    FilteredShellOutput::Forward { data, ready } => (data, ready),
+                };
+                if was_injecting && !shell_integration.is_injecting() {
+                    shell_integration_timeout.take();
+                }
+                match integration_ready {
+                    ShellIntegrationReady::Integrated => {
+                        if let Some(started_at) = shell_integration_injected_at.take() {
+                            tracing::debug!(
+                                target: "terminal.ssh.setup",
+                                connection_id,
+                                elapsed_ms = started_at.elapsed().as_millis() as u64,
+                                total_ms = setup_started_at.elapsed().as_millis() as u64,
+                                "运行时 Shell Integration 已就绪"
+                            );
+                        }
+                        shell_ready = true;
+                        shell_integration_handshake.take();
+                    }
+                    ShellIntegrationReady::Failed => {
+                        if let Some(started_at) = shell_integration_injected_at.take() {
+                            tracing::warn!(
+                                target: "terminal.ssh.setup",
+                                connection_id,
+                                elapsed_ms = started_at.elapsed().as_millis() as u64,
+                                "运行时 Shell Integration 注入命令执行失败，立即降级为裸终端"
+                            );
+                        }
+                        shell_ready = true;
+                        shell_integration_handshake.take();
+                    }
+                    ShellIntegrationReady::Plain => {
+                        shell_ready = true;
+                        shell_integration_handshake.take();
+                    }
+                    ShellIntegrationReady::None => {}
+                }
+                if data.is_empty() {
+                    continue;
+                }
+                // 解析所有 OSC 事件
+                let osc_events = osc_parser.push(&data);
+                let effects = encode_exec_effects(
+                    terminal_encoding,
+                    exec_supervisor.on_terminal_chunk(&data, &osc_events),
+                );
+                tracing::trace!(
+                    readiness = ?exec_supervisor.readiness(),
+                    "SSH terminal exec readiness updated"
+                );
+                if let Err(error) =
+                    apply_exec_effects(effects, &mut channel, &task_command_tx, &mut exec_results)
+                        .await
+                {
+                    disconnect_error =
+                        Some(error.context("failed to apply SSH terminal output effects"));
+                    break 'actor;
+                }
+                for osc_event in &osc_events {
+                    match osc_event {
+                        OscEvent::WorkingDirChanged(reported) => {
+                            let _ =
+                                event_tx.send(TerminalEvent::WorkingDirChanged(reported.clone()));
+                        }
+                        OscEvent::PromptStart => {
+                            let _ = event_tx.send(TerminalEvent::PromptStart);
+                        }
+                        OscEvent::InputStart => {
+                            let _ = event_tx.send(TerminalEvent::InputStart);
+                            // 133;B: prompt 已渲染。运行时注入会在 ready marker
+                            // 时更早放行输入，这里仍负责 legacy 检测与 init_commands。
+                            shell_integration.on_input_start();
+                            // 已经可以输入，握手看门狗没必要留着了。
+                            shell_integration_handshake.take();
+                            if !shell_ready {
+                                shell_ready = true;
+                            }
+                        }
+                        OscEvent::CommandStart => {
+                            let _ = event_tx.send(TerminalEvent::CommandStart);
+                        }
+                        OscEvent::CommandFinished { exit_code } => {
+                            // 133;D: 命令执行完毕
+                            let _ = event_tx.send(TerminalEvent::CommandFinished {
+                                exit_code: *exit_code,
+                            });
+                        }
+                        OscEvent::CommandRecorded(command) => {
+                            let _ = event_tx.send(TerminalEvent::CommandRecorded(command.clone()));
+                        }
+                        OscEvent::NavopTty(tty) => {
+                            let _ = event_tx.send(TerminalEvent::NavopTty(tty.clone()));
+                        }
+                        OscEvent::Notification(notification) => {
+                            let _ = event_tx.send(TerminalEvent::Notification(notification.clone()));
+                        }
+                    }
+                }
+
+                if shell_integration.should_inject(
+                    &data,
+                    login_expect.is_complete(),
+                    expect_responded,
+                ) {
+                    if let Err(error) =
+                        send_terminal_data(&mut channel, shell_integration.bootstrap_command())
+                            .await
+                            .context("failed to bootstrap runtime shell integration")
+                    {
+                        disconnect_error = Some(error);
+                        break 'actor;
+                    }
+                    shell_integration.begin_bootstrap();
+                    shell_integration_injected_at = Some(Instant::now());
+                    shell_integration_timeout = Some(Box::pin(tokio::time::sleep(
+                        SHELL_INTEGRATION_RUNTIME_TIMEOUT,
+                    )));
+                }
+
+                // 自动登录完成且本轮没有刚发送应答时，再发送 init_commands。
+                // 避免用户名/密码应答和初始化命令落在同一轮输出中，被设备误当成登录输入。
+                if shell_ready && login_expect.is_complete() && !expect_responded && !init_sent {
+                    init_sent = true;
+                    if let Some(ref commands) = pending_init {
+                        let inter_command_delay = (!shell_integration.is_integrated())
+                            .then_some(PLAIN_INIT_COMMAND_DELAY);
+                        if let Err(error) = send_init_commands(
+                            &mut channel,
+                            terminal_encoding,
+                            commands,
+                            inter_command_delay,
+                            &mut exec_supervisor,
+                            &task_command_tx,
+                            &mut exec_results,
+                        )
+                        .await
+                        {
+                            disconnect_error = Some(error);
+                            break 'actor;
+                        }
+                    }
+                }
+
+                pending_ingress = Some(parser_ingress.pending(data));
             }
 
             if !graceful_ingress_close {
                 parser_ingress.abort();
             } else {
-                let trailing = output_decoder.finish();
+                let mut trailing = output_decoder.decode(&zmodem_detector.flush_pending());
+                append_terminal_data(&mut trailing, output_decoder.finish());
                 if !trailing.is_empty() {
                     let mut trailing_ingress = parser_ingress.pending(trailing);
                     if let Err(error) = trailing_ingress.wait().await {
@@ -1006,12 +1583,13 @@ impl SshBackend {
             exec_ids,
             performance_metrics,
             transfer_cancellation,
+            x11_status,
         })
     }
 
-    /// 获取一个 interactive channel，封装了"channel open 失败时失效当前 transport generation
-    /// 并重试一次"的重连逻辑。
-    /// 同时把首次 setup 成功的 `ShellIntegrationSetup` 写回 manager，供其他 terminal 复用。
+    /// 获取一个 interactive channel，封装了"channel open 失败时失效当前 transport
+    /// generation，退避后以单个裸交互 channel 重连"的有界重试逻辑。
+    /// Shell integration 通过运行时注入生效，这里只返回"是否请求了集成"。
     async fn establish_channel(
         session_manager: &Arc<SshSessionManager>,
         pty_config: &PtyConfig,
@@ -1021,6 +1599,7 @@ impl SshBackend {
         Arc<tokio::sync::Mutex<ssh::RusshClient>>,
         ssh::RusshChannel,
         bool,
+        Option<ssh::X11ForwardingStatus>,
     )> {
         Self::establish_channel_with_manager(
             session_manager.as_ref(),
@@ -1040,52 +1619,80 @@ impl SshBackend {
         Arc<tokio::sync::Mutex<M::Client>>,
         <M::Client as SshClient>::Channel,
         bool,
+        Option<ssh::X11ForwardingStatus>,
     )> {
         let mut attempt = 0usize;
         let mut plain_channel_only = disable_shell_integration;
         loop {
             let client = session_manager.client().await?;
-            let cached = session_manager.cached_shell_integration().await;
 
+            let mut probe_killed_transport = false;
             let result = {
                 let mut guard = client.lock().await;
-                if plain_channel_only {
+                let shell_integration_requested = if plain_channel_only {
+                    false
+                } else {
+                    let requested =
+                        Self::probe_shell_integration_support(&mut *guard, connection_id).await;
+                    // 受限设备（如仅允许单个会话的嵌入式防火墙/交换机）会在探测
+                    // 通道上直接回 SSH_MSG_DISCONNECT，把整个传输层掐断。此时再
+                    // 在死 transport 上开交互通道只会得到 SendError，因此探测后
+                    // 必须先确认传输层仍然存活，死了就走降级重连。
+                    if !guard.is_connected() {
+                        probe_killed_transport = true;
+                        tracing::warn!(
+                            target: "terminal.ssh.setup",
+                            connection_id,
+                            "shell integration 探测导致传输层断开（受限设备），重建连接并跳过探测"
+                        );
+                    }
+                    requested
+                };
+                if probe_killed_transport {
+                    Err(anyhow::anyhow!(
+                        "SSH transport disconnected during shell integration probe"
+                    ))
+                } else {
                     Self::prepare_plain_ssh_channel(&mut *guard, pty_config)
                         .await
-                        .map(|channel| (channel, None, false))
-                } else {
-                    let cached_setup_available = cached.is_some();
-                    Self::prepare_ssh_channel(&mut *guard, pty_config, connection_id, cached, false)
-                        .await
-                        .map(|(channel, new_setup)| {
-                            let shell_integration_active =
-                                cached_setup_available || new_setup.is_some();
-                            (channel, new_setup, shell_integration_active)
+                        .map(|(channel, x11_status)| {
+                            (channel, shell_integration_requested, x11_status)
                         })
                 }
             };
 
+            // 受限设备可能在「探测通道之后、交互通道打开时」才把传输层捆断：russh 会报
+            // `Error::Disconnect` / 死 transport 上的 `Error::SendError`，而此时
+            // `is_connected()` 可能仍是 true（设备的 SSH_MSG_DISCONNECT 还没落到本地状态），
+            // 单看 `probe_killed_transport` 会漏判——这正是同一台设备「有时连上、有时直接
+            // 报 Disconnected」的竞态来源。此类错误因此与 channel open 被拒同等处理：失效
+            // 该 transport generation，并用单个裸交互 channel 重连一次（重连时跳过探测）。
             match result {
-                Ok((channel, new_setup, shell_integration_active)) => {
-                    if let Some(setup) = new_setup {
-                        session_manager.set_shell_integration(&client, setup).await;
-                    }
-                    return Ok((client, channel, shell_integration_active));
+                Ok((channel, shell_integration_requested, x11_status)) => {
+                    return Ok((client, channel, shell_integration_requested, x11_status));
                 }
-                Err(err) if attempt == 0 && is_channel_open_failure(&err) => {
-                    tracing::warn!(
-                        target: "terminal.ssh.connect",
-                        error = %err,
-                        "SSH session channel 被拒绝，重建连接并降级为单个裸交互 channel"
-                    );
+                Err(err)
+                    if attempt < DEGRADED_RECONNECT_BACKOFFS.len()
+                        && (probe_killed_transport
+                            || is_channel_open_failure(&err)
+                            || is_transport_disconnect_failure(&err)) =>
+                {
                     let invalidated = session_manager.invalidate_client(&client).await;
-                    tracing::debug!(
-                        target: "terminal.ssh.connect",
-                        invalidated,
-                        "已报告被拒绝 channel 所属的 SSH transport generation"
-                    );
+                    let backoff = DEGRADED_RECONNECT_BACKOFFS[attempt];
                     attempt += 1;
                     plain_channel_only = true;
+                    tracing::warn!(
+                        target: "terminal.ssh.connect",
+                        attempt,
+                        invalidated,
+                        probe_killed_transport,
+                        backoff = ?backoff,
+                        error = %err,
+                        "SSH session channel 建立失败，退避后以单个裸交互 channel 重连（跳过 shell integration 探测）"
+                    );
+                    // 设备侧旧会话可能还没回收：等一小段再重连，否则重连会被同一原因
+                    // 再掐一次，最终把错误抛给用户（Issue #183 的残留场景）。
+                    tokio::time::sleep(backoff).await;
                     continue;
                 }
                 Err(err) => return Err(err),
@@ -1093,99 +1700,75 @@ impl SshBackend {
         }
     }
 
-    async fn prepare_ssh_channel<C: SshClient>(
-        client: &mut C,
-        pty_config: &PtyConfig,
-        connection_id: Option<i64>,
-        cached: Option<ShellIntegrationSetup>,
-        disable_shell_integration: bool,
-    ) -> anyhow::Result<(C::Channel, Option<ShellIntegrationSetup>)> {
-        if disable_shell_integration {
-            let channel = Self::prepare_plain_ssh_channel(client, pty_config).await?;
-            return Ok((channel, None));
-        }
-
-        let (setup, new_setup) = if let Some(cached) = cached {
-            (Some(cached), None)
-        } else {
-            // 首次连接：尝试安装 integration，失败降级为"无 integration"分支。
-            let setup = Self::try_install_shell_integration(client, connection_id).await;
-            (setup.clone(), setup)
-        };
-
-        let mut channel = client.open_channel().await?;
-        Self::start_interactive_shell(client, &mut channel, pty_config, setup.as_ref()).await?;
-        Ok((channel, new_setup))
-    }
-
     async fn prepare_plain_ssh_channel<C: SshClient>(
         client: &mut C,
         pty_config: &PtyConfig,
-    ) -> anyhow::Result<C::Channel> {
+    ) -> anyhow::Result<(C::Channel, Option<ssh::X11ForwardingStatus>)> {
         let mut channel = client.open_channel().await?;
-        Self::start_interactive_shell(client, &mut channel, pty_config, None).await?;
-        Ok(channel)
+        let x11_status = Self::start_interactive_shell(client, &mut channel, pty_config).await?;
+        Ok((channel, x11_status))
     }
 
-    /// 打开一个临时 channel 跑 integration 安装脚本。任何失败（open 失败 / setup 出错 / 超时）
-    /// 都只记 warn 日志并返回 `None`，不阻断 SSH 连接。
-    async fn try_install_shell_integration<C: SshClient>(
+    /// 通过独立 exec channel 只读探测登录 shell 是否支持运行时注入。
+    /// 任何失败（open 失败 / 探测出错 / 超时）都只记 warn 日志并返回 `false`，
+    /// 不阻断 SSH 连接，也不向远端写入任何文件。
+    async fn probe_shell_integration_support<C: SshClient>(
         client: &mut C,
         connection_id: Option<i64>,
-    ) -> Option<ShellIntegrationSetup> {
-        Self::try_install_shell_integration_with_timeout(
+    ) -> bool {
+        Self::probe_shell_integration_support_with_timeout(
             client,
             connection_id,
-            SHELL_INTEGRATION_SETUP_TIMEOUT,
+            SHELL_INTEGRATION_PROBE_TIMEOUT,
         )
         .await
     }
 
-    async fn try_install_shell_integration_with_timeout<C: SshClient>(
+    async fn probe_shell_integration_support_with_timeout<C: SshClient>(
         client: &mut C,
         connection_id: Option<i64>,
         timeout: Duration,
-    ) -> Option<ShellIntegrationSetup> {
-        let mut setup_channel = match client.open_channel().await {
+    ) -> bool {
+        let mut probe_channel = match client.open_channel().await {
             Ok(ch) => ch,
             Err(err) => {
                 tracing::warn!(
                     target: "terminal.ssh.setup",
                     connection_id,
                     error = %err,
-                    "打开 shell integration 安装通道失败，降级为无 integration 模式"
+                    "打开 shell integration 探测通道失败，降级为无 integration 模式"
                 );
-                return None;
+                return false;
             }
         };
 
-        let setup_future = Self::run_shell_integration_setup(&mut setup_channel, connection_id);
-        let result = match tokio::time::timeout(timeout, setup_future).await {
+        let probe_future = Self::run_shell_integration_probe(&mut probe_channel);
+        let result = match tokio::time::timeout(timeout, probe_future).await {
             Ok(r) => r,
             Err(_) => {
                 tracing::warn!(
                     target: "terminal.ssh.setup",
                     connection_id,
                     timeout_secs = timeout.as_secs(),
-                    "shell integration 安装超时，降级为无 integration 模式"
+                    "shell integration 探测超时，降级为无 integration 模式"
                 );
-                let _ = setup_channel.close().await;
-                return None;
+                let _ = probe_channel.close().await;
+                return false;
             }
         };
-        let _ = setup_channel.close().await;
+        let _ = probe_channel.close().await;
 
         match result {
-            Ok(setup) => Some(setup),
+            Ok(supported) => supported,
             Err(err) => {
                 tracing::warn!(
                     target: "terminal.ssh.setup",
                     connection_id,
                     error = %err,
-                    "shell integration 安装失败，降级为无 integration 模式（终端仍可使用，\
+                    "shell integration 探测失败，降级为无 integration 模式（终端仍可使用，\
                      但无 prompt hook / 命令记录）"
                 );
-                None
+                false
             }
         }
     }
@@ -1246,78 +1829,23 @@ impl SshBackend {
         }
     }
 
-    /// 在 PTY 之前写入 integration 脚本。
-    async fn run_shell_integration_setup(
-        channel: &mut dyn SshChannel,
-        connection_id: Option<i64>,
-    ) -> anyhow::Result<ShellIntegrationSetup> {
-        const SUCCESS_MARKER: &str = "__ONETCLI_SETUP_OK__";
-        const HOME_MARKER: &str = "__ONETCLI_HOME__=";
-        const SESSION_MARKER: &str = "__ONETCLI_SESSION_DIR__=";
-        const SHELL_MARKER: &str = "__ONETCLI_LOGIN_SHELL__=";
-        let script = embedded_shell_integration_script();
-        let setup_script = build_shell_integration_setup_script(
-            &script,
-            SUCCESS_MARKER,
-            HOME_MARKER,
-            SESSION_MARKER,
-            SHELL_MARKER,
-        );
-        let cmd = format!("sh -c {}", shell_single_quote(&setup_script));
+    /// 只读探测登录 shell：bash/zsh 才支持运行时注入，其余（ash/fish/受限 CLI）直接跳过。
+    /// 完整排空探测 channel（包括对端 Close），避免急切关闭与后续交互 channel 竞争复用。
+    async fn run_shell_integration_probe(channel: &mut dyn SshChannel) -> anyhow::Result<bool> {
+        const SUPPORTED_MARKER: &str = "__ONETCLI_SHELL_SUPPORTED__=1";
+        let cmd = "case \"${SHELL:-}\" in *bash*|*zsh*) printf '%s\\n' '__ONETCLI_SHELL_SUPPORTED__=1';; esac";
+        channel.exec(cmd).await?;
 
-        channel.exec(&cmd).await?;
-
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-
+        let mut output = String::new();
         loop {
             match channel.recv().await {
-                Some(ChannelEvent::Data(data)) => stdout.extend(data),
-                Some(ChannelEvent::ExtendedData { data, .. }) => {
-                    stderr.extend(data);
-                }
-                Some(ChannelEvent::ExitStatus(code)) => {
-                    let context = format_setup_failure_context(&setup_script, &stdout, &stderr);
-                    if code != 0 {
-                        tracing::error!(
-                            target: "terminal.ssh.setup",
-                            connection_id,
-                            exit_code = code,
-                            %context,
-                            "shell integration setup failed"
-                        );
+                Some(ChannelEvent::Data(data)) => {
+                    if output.len() < 256 {
+                        output.push_str(&String::from_utf8_lossy(&data));
                     }
-                    anyhow::ensure!(
-                        code == 0,
-                        "shell integration setup failed with exit code {code}: {context}",
-                    );
                 }
                 Some(ChannelEvent::Eof) | Some(ChannelEvent::Close) | None => {
-                    let output = String::from_utf8_lossy(&stdout);
-                    let context = format_setup_failure_context(&setup_script, &stdout, &stderr);
-                    if !output.contains(SUCCESS_MARKER) {
-                        tracing::error!(
-                            target: "terminal.ssh.setup",
-                            connection_id,
-                            %context,
-                            "shell integration setup ended before success marker"
-                        );
-                    }
-                    anyhow::ensure!(
-                        output.contains(SUCCESS_MARKER),
-                        "shell integration setup ended before confirming completion: {context}",
-                    );
-                    let home_dir = extract_marker_value(&output, HOME_MARKER)
-                        .ok_or_else(|| anyhow::anyhow!("missing setup home directory marker"))?;
-                    let session_dir = extract_marker_value(&output, SESSION_MARKER)
-                        .ok_or_else(|| anyhow::anyhow!("missing setup session directory marker"))?;
-                    let login_shell = extract_marker_value(&output, SHELL_MARKER)
-                        .filter(|value| !value.trim().is_empty());
-                    return Ok(ShellIntegrationSetup {
-                        home_dir,
-                        session_dir,
-                        login_shell,
-                    });
+                    return Ok(output.contains(SUPPORTED_MARKER));
                 }
                 _ => {}
             }
@@ -1328,30 +1856,81 @@ impl SshBackend {
         client: &C,
         channel: &mut C::Channel,
         pty_config: &PtyConfig,
-        _setup: Option<&ShellIntegrationSetup>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<ssh::X11ForwardingStatus>> {
         channel.request_pty(pty_config).await?;
-        Self::maybe_request_x11_forwarding(client, channel).await;
+        let x11_status = Self::maybe_request_x11_forwarding(client, channel).await;
+        Self::maybe_request_agent_forwarding(client, channel).await;
         channel.request_shell().await?;
-        Ok(())
+        Ok(x11_status)
     }
 
     /// 连接启用了 X11 转发时在 pty 之后、shell 之前发送 x11-req。
-    /// 服务端拒绝（如 sshd 未开 X11Forwarding）只告警降级，不影响终端使用。
-    async fn maybe_request_x11_forwarding<C: SshClient>(client: &C, channel: &mut C::Channel) {
+    /// 服务端拒绝只降级当前会话，并把检查项暴露给会话信息面板。
+    async fn maybe_request_x11_forwarding<C: SshClient>(
+        client: &C,
+        channel: &mut C::Channel,
+    ) -> Option<ssh::X11ForwardingStatus> {
         let Some(proxy) = client.x11_forwarding() else {
-            return;
+            return client.x11_status();
         };
         let request = proxy.issue_request(false);
-        if let Err(error) = channel.request_x11_forwarding(&request).await {
-            proxy.retract_request(&request);
+        match channel.request_x11_forwarding(&request).await {
+            Ok(()) => client.x11_status(),
+            Err(error) => {
+                let remote_rejected = error.downcast_ref::<ssh::X11RequestRejected>().is_some();
+                proxy.retract_request(&request);
+                let status = x11_request_error_status(&error);
+                if remote_rejected {
+                    tracing::warn!(
+                        target: "terminal.ssh.x11",
+                        error = %error,
+                        "服务端拒绝 X11 转发请求，本会话停用 X11 转发"
+                    );
+                } else {
+                    tracing::warn!(
+                        target: "terminal.ssh.x11",
+                        error = %error,
+                        "X11 转发请求发送或等待响应失败，本会话停用 X11 转发"
+                    );
+                }
+                Some(status)
+            }
+        }
+    }
+
+    /// 连接启用了 ForwardAgent 时在 pty 之后、shell 之前发送 auth-agent-req。
+    /// 服务端拒绝（如 sshd 未开 AllowAgentForwarding）只告警降级，不影响终端使用。
+    async fn maybe_request_agent_forwarding<C: SshClient>(client: &C, channel: &mut C::Channel) {
+        if !client.forward_agent() {
+            return;
+        }
+        if let Err(error) = channel.request_agent_forwarding().await {
             tracing::warn!(
-                target: "terminal.ssh.x11",
+                target: "terminal.ssh.agent",
                 error = %error,
-                "服务端拒绝 X11 转发请求，本会话停用 X11 转发"
+                "服务端拒绝 ForwardAgent 请求，本会话停用 agent 转发"
             );
         }
     }
+}
+
+fn x11_request_error_status(error: &anyhow::Error) -> ssh::X11ForwardingStatus {
+    if error.downcast_ref::<ssh::X11RequestRejected>().is_some() {
+        return x11_rejection_status(error);
+    }
+    let reason = format!(
+        "X11 转发请求未完成（本地发送失败、等待响应超时或通道提前关闭）：{error:#}。\
+         这不是远端 CHANNEL_FAILURE；请检查连接后重试。"
+    );
+    ssh::X11ForwardingStatus::Disabled { reason }
+}
+
+fn x11_rejection_status(error: &anyhow::Error) -> ssh::X11ForwardingStatus {
+    let reason = format!(
+        "远端拒绝了 x11-req：{error:#}。请检查 sshd_config 的 X11Forwarding yes、\
+         X11DisplayOffset 与 xauth；本应用使用 trusted (-Y)，不要用不支持 SECURITY 扩展的 ssh -X 代替。"
+    );
+    ssh::X11ForwardingStatus::Disabled { reason }
 }
 
 #[cfg(test)]
@@ -1363,12 +1942,260 @@ mod tests {
     use async_trait::async_trait;
     use ssh::SshConnectConfig;
     use std::collections::VecDeque;
-    use std::fs;
-    use std::process::Command;
     use std::sync::atomic::AtomicU64;
     use std::sync::{Arc, Mutex};
     use tokio::time::sleep;
     use tokio_util::sync::CancellationToken;
+
+    fn backend_with_x11_status(x11_status: Option<ssh::X11ForwardingStatus>) -> SshBackend {
+        let (command_tx, _command_rx) = unbounded_channel();
+        SshBackend {
+            command_tx,
+            exec_ids: Arc::new(AtomicU64::new(1)),
+            performance_metrics: Arc::new(TerminalPerformanceMetrics::enabled()),
+            transfer_cancellation: ActiveTransferCancellation::default(),
+            x11_status,
+        }
+    }
+
+    #[test]
+    fn x11_rejection_status_contains_remote_and_trusted_checks() {
+        let status = x11_rejection_status(&anyhow!("administratively prohibited"));
+        let ssh::X11ForwardingStatus::Disabled { reason } = status else {
+            panic!("x11-req 拒绝必须进入可见停用状态");
+        };
+        assert!(reason.contains("X11Forwarding yes"));
+        assert!(reason.contains("trusted"));
+        assert!(reason.contains("administratively prohibited"));
+    }
+
+    #[tokio::test]
+    async fn x11_rejection_is_scoped_to_the_requesting_session() {
+        let (mut channel, state) = MockChannel::new([], false);
+        state.lock().unwrap().x11_remote_rejection = true;
+        let proxy = ssh::X11Proxy::for_endpoint(
+            ssh::ServerEndpoint::Inet {
+                host: "127.0.0.1".to_string(),
+                port: 6137,
+            },
+            ssh::MagicCookie::generate(),
+        );
+        let ready = ssh::X11ForwardingStatus::External {
+            server: "test X server".to_string(),
+        };
+        let client = MockClient {
+            x11_proxy: Some(proxy),
+            x11_status: Some(ready.clone()),
+            ..MockClient::new([])
+        };
+
+        let status = SshBackend::maybe_request_x11_forwarding(&client, &mut channel)
+            .await
+            .expect("拒绝原因必须返回给当前会话");
+        let ssh::X11ForwardingStatus::Disabled { reason } = status else {
+            panic!("x11-req 拒绝必须停用当前会话的 X11 状态");
+        };
+        assert!(reason.contains("x11-req"));
+        assert_eq!(client.x11_status(), Some(ready));
+    }
+
+    #[tokio::test]
+    async fn x11_transport_error_is_not_reported_as_remote_rejection() {
+        let (mut channel, state) = MockChannel::new([], false);
+        state.lock().unwrap().x11_error = Some("local send failed".to_string());
+        let proxy = ssh::X11Proxy::for_endpoint(
+            ssh::ServerEndpoint::Inet {
+                host: "127.0.0.1".to_string(),
+                port: 6137,
+            },
+            ssh::MagicCookie::generate(),
+        );
+        let ready = ssh::X11ForwardingStatus::External {
+            server: "test X server".to_string(),
+        };
+        let client = MockClient {
+            x11_proxy: Some(proxy),
+            x11_status: Some(ready.clone()),
+            ..MockClient::new([])
+        };
+
+        let status = SshBackend::maybe_request_x11_forwarding(&client, &mut channel)
+            .await
+            .expect("本地错误必须返回给当前会话");
+        let ssh::X11ForwardingStatus::Disabled { reason } = status else {
+            panic!("X11 请求失败必须进入可见停用状态");
+        };
+        assert!(reason.contains("local send failed"));
+        assert!(!reason.contains("远端拒绝"));
+        assert!(!reason.contains("sshd_config"));
+        assert_eq!(client.x11_status(), Some(ready));
+    }
+
+    #[tokio::test]
+    async fn successful_request_uses_transport_resolved_x11_status() {
+        let (mut channel, _) = MockChannel::new([], false);
+        let proxy = ssh::X11Proxy::for_endpoint(
+            ssh::ServerEndpoint::Inet {
+                host: "127.0.0.1".to_string(),
+                port: 6137,
+            },
+            ssh::MagicCookie::generate(),
+        );
+        let ready = ssh::X11ForwardingStatus::External {
+            server: "test X server".to_string(),
+        };
+        let client = MockClient {
+            x11_proxy: Some(proxy),
+            x11_status: Some(ready.clone()),
+            ..MockClient::new([])
+        };
+
+        let status = SshBackend::maybe_request_x11_forwarding(&client, &mut channel).await;
+
+        assert_eq!(status, Some(ready));
+    }
+
+    #[tokio::test]
+    async fn shared_client_x11_results_are_isolated_per_backend() {
+        let (mut rejected_channel, rejected_state) = MockChannel::new([], false);
+        rejected_state.lock().unwrap().x11_remote_rejection = true;
+        let (mut accepted_channel, _) = MockChannel::new([], false);
+        let ready = ssh::X11ForwardingStatus::External {
+            server: "shared X server".to_string(),
+        };
+        let client = MockClient {
+            x11_proxy: Some(ssh::X11Proxy::for_endpoint(
+                ssh::ServerEndpoint::Inet {
+                    host: "127.0.0.1".to_string(),
+                    port: 6137,
+                },
+                ssh::MagicCookie::generate(),
+            )),
+            x11_status: Some(ready.clone()),
+            ..MockClient::new([])
+        };
+
+        let rejected = SshBackend::maybe_request_x11_forwarding(&client, &mut rejected_channel)
+            .await
+            .expect("tab A 必须保留自己的拒绝状态");
+        let accepted = SshBackend::maybe_request_x11_forwarding(&client, &mut accepted_channel)
+            .await
+            .expect("tab B 必须保留自己的成功状态");
+        let backend_a = backend_with_x11_status(Some(rejected));
+        let backend_b = backend_with_x11_status(Some(accepted));
+
+        assert!(matches!(
+            TerminalBackend::x11_status(&backend_a),
+            Some(ssh::X11ForwardingStatus::Disabled { .. })
+        ));
+        assert_eq!(TerminalBackend::x11_status(&backend_b), Some(ready.clone()));
+        assert_eq!(
+            client.x11_status(),
+            Some(ready),
+            "任一页签的请求结果都不能改写共享 transport 的已解析状态"
+        );
+    }
+
+    #[tokio::test]
+    async fn zmodem_probe_flush_arms_only_for_plain_asterisk_prefixes() {
+        let mut detector = ZmodemDetector::default();
+        let mut pending_flush = None;
+
+        let routed = detector.push(b"*");
+        assert!(routed.terminal.is_empty());
+        sync_zmodem_probe_flush(&detector, &mut pending_flush);
+        assert!(pending_flush.is_some());
+        assert!(should_poll_zmodem_probe_flush(&pending_flush, false));
+        assert!(!should_poll_zmodem_probe_flush(&pending_flush, true));
+
+        let routed = detector.push(b"\x18A");
+        assert!(routed.terminal.is_empty());
+        assert!(routed.transfer.is_none());
+        sync_zmodem_probe_flush(&detector, &mut pending_flush);
+        assert!(pending_flush.is_none());
+        assert!(detector.flush_plain_asterisk_prefix().is_empty());
+    }
+
+    #[tokio::test]
+    async fn active_zmodem_transfer_keeps_actor_shutdown_responsive() {
+        let (mut channel, state) =
+            MockChannel::new_with_delay([], false, Some(Duration::from_secs(30)));
+        let (event_tx, _event_rx) = unbounded_channel();
+        let responder = ZmodemResponder::new(event_tx);
+        let cancellation = CancellationToken::new();
+        let (command_tx, mut command_rx) = unbounded_channel();
+        let (_terminal_response_tx, mut terminal_response_rx) = unbounded_channel();
+        let mut deferred_inputs = VecDeque::new();
+
+        command_tx
+            .send(SshCommand::Write {
+                source: TerminalInputSource::User,
+                data: b"defer-until-transfer-finishes".to_vec(),
+            })
+            .unwrap();
+        command_tx.send(SshCommand::Shutdown).unwrap();
+
+        let transfer = tokio::time::timeout(
+            Duration::from_millis(250),
+            run_zmodem_transfer_while_servicing_actor(
+                &mut channel,
+                DetectedZmodem {
+                    direction: crate::zmodem::ZmodemDirection::Upload,
+                    wire: Vec::new(),
+                },
+                &responder,
+                &cancellation,
+                &mut command_rx,
+                &mut terminal_response_rx,
+                &mut deferred_inputs,
+            ),
+        )
+        .await
+        .expect("shutdown should cancel an active transfer without waiting for channel input");
+
+        assert!(transfer.shutdown_requested);
+        assert!(transfer.result.is_err());
+        assert!(cancellation.is_cancelled());
+        assert!(matches!(
+            deferred_inputs.pop_front(),
+            Some(DeferredSshActorInput::Command(SshCommand::Write {
+                source: TerminalInputSource::User,
+                data,
+            })) if data == b"defer-until-transfer-finishes"
+        ));
+        assert!(deferred_inputs.is_empty());
+        assert!(
+            state
+                .lock()
+                .unwrap()
+                .ops
+                .iter()
+                .any(|op| matches!(op, ChannelOp::SendData(data) if data.as_slice() == crate::zmodem::ZCAN)),
+            "cancelled transfer should still notify the remote rz/sz process with ZCAN"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_exec_is_removed_from_zmodem_deferred_inputs() {
+        let mut deferred_inputs = VecDeque::new();
+        let (result_tx, result_rx) = oneshot::channel();
+        defer_zmodem_actor_command(
+            &mut deferred_inputs,
+            SshCommand::StartExec {
+                id: 42,
+                request: request("must-not-run"),
+                result: result_tx,
+            },
+        );
+
+        defer_zmodem_actor_command(&mut deferred_inputs, SshCommand::CancelExec { id: 42 });
+
+        assert!(deferred_inputs.is_empty());
+        assert_eq!(
+            Err(TerminalExecError::CancelledBeforeSubmit),
+            result_rx.await.expect("deferred result")
+        );
+    }
 
     #[test]
     fn ssh_backend_records_direct_and_handle_input_without_double_counting() {
@@ -1378,7 +2205,8 @@ mod tests {
             command_tx,
             exec_ids: Arc::new(AtomicU64::new(1)),
             performance_metrics: metrics.clone(),
-            transfer_cancellation: CancellationToken::new(),
+            transfer_cancellation: ActiveTransferCancellation::default(),
+            x11_status: None,
         };
 
         TerminalBackend::write(&backend, b"direct".to_vec());
@@ -1424,6 +2252,8 @@ mod tests {
         exec_consumes_session: bool,
         recv_delay: Option<Duration>,
         send_data_error: bool,
+        x11_error: Option<String>,
+        x11_remote_rejection: bool,
     }
 
     struct MockChannel {
@@ -1449,6 +2279,8 @@ mod tests {
                 exec_consumes_session,
                 recv_delay,
                 send_data_error: false,
+                x11_error: None,
+                x11_remote_rejection: false,
             }));
             (
                 Self {
@@ -1506,6 +2338,17 @@ mod tests {
             }
         }
 
+        async fn request_x11_forwarding(&mut self, _request: &ssh::ForwardRequest) -> Result<()> {
+            let state = self.state.lock().expect("mock channel state should lock");
+            if state.x11_remote_rejection {
+                return Err(anyhow::Error::new(ssh::X11RequestRejected));
+            }
+            match state.x11_error.clone() {
+                Some(error) => Err(anyhow!(error)),
+                None => Ok(()),
+            }
+        }
+
         async fn resize_pty(&mut self, _width: u32, _height: u32) -> Result<()> {
             Ok(())
         }
@@ -1544,6 +2387,10 @@ mod tests {
     struct MockClient {
         channels: VecDeque<MockChannel>,
         open_error: Option<&'static str>,
+        disconnect_on_open_error: bool,
+        connected: bool,
+        x11_proxy: Option<ssh::X11Proxy>,
+        x11_status: Option<ssh::X11ForwardingStatus>,
     }
 
     impl MockClient {
@@ -1551,6 +2398,10 @@ mod tests {
             Self {
                 channels: channels.into_iter().collect(),
                 open_error: None,
+                disconnect_on_open_error: false,
+                connected: true,
+                x11_proxy: None,
+                x11_status: None,
             }
         }
 
@@ -1561,6 +2412,26 @@ mod tests {
             Self {
                 channels: channels.into_iter().collect(),
                 open_error: Some(open_error),
+                disconnect_on_open_error: false,
+                connected: true,
+                x11_proxy: None,
+                x11_status: None,
+            }
+        }
+
+        /// 模拟受限设备（如华为 USG 防火墙）：通道 open 被拒时直接回
+        /// SSH_MSG_DISCONNECT，把整个传输层一起掐断。
+        fn new_disconnected_on_open_error(
+            channels: impl IntoIterator<Item = MockChannel>,
+            open_error: &'static str,
+        ) -> Self {
+            Self {
+                channels: channels.into_iter().collect(),
+                open_error: Some(open_error),
+                disconnect_on_open_error: true,
+                connected: true,
+                x11_proxy: None,
+                x11_status: None,
             }
         }
     }
@@ -1581,6 +2452,9 @@ mod tests {
                 return Ok(channel);
             }
             if let Some(error) = self.open_error.take() {
+                if self.disconnect_on_open_error {
+                    self.connected = false;
+                }
                 return Err(anyhow!(error));
             }
             Err(anyhow!("no more mock channels"))
@@ -1591,7 +2465,15 @@ mod tests {
         }
 
         fn is_connected(&self) -> bool {
-            true
+            self.connected
+        }
+
+        fn x11_forwarding(&self) -> Option<&ssh::X11Proxy> {
+            self.x11_proxy.as_ref()
+        }
+
+        fn x11_status(&self) -> Option<ssh::X11ForwardingStatus> {
+            self.x11_status.clone()
         }
     }
 
@@ -1635,17 +2517,6 @@ mod tests {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             true
         }
-
-        async fn cached_shell_integration(&self) -> Option<ShellIntegrationSetup> {
-            None
-        }
-
-        async fn set_shell_integration(
-            &self,
-            _client: &Arc<tokio::sync::Mutex<Self::Client>>,
-            _setup: ShellIntegrationSetup,
-        ) {
-        }
     }
 
     fn recorded_ops(state: &Arc<Mutex<MockChannelState>>) -> Vec<ChannelOp> {
@@ -1683,6 +2554,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn pending_terminal_input_splits_large_paste_without_reordering_bytes() {
+        let data = (0..SSH_TERMINAL_INPUT_CHUNK_BYTES * 3 + 17)
+            .map(|index| (index % 251) as u8)
+            .collect::<Vec<_>>();
+        let mut pending = PendingTerminalInput::default();
+
+        pending.push(TerminalInputSource::User, data.clone());
+
+        let mut restored = Vec::new();
+        let mut chunk_sizes = Vec::new();
+        while let Some((source, chunk)) = pending.pop() {
+            assert_eq!(TerminalInputSource::User, source);
+            chunk_sizes.push(chunk.len());
+            restored.extend(chunk);
+        }
+        assert_eq!(data, restored);
+        assert_eq!(
+            vec![
+                SSH_TERMINAL_INPUT_CHUNK_BYTES,
+                SSH_TERMINAL_INPUT_CHUNK_BYTES,
+                SSH_TERMINAL_INPUT_CHUNK_BYTES,
+                17,
+            ],
+            chunk_sizes
+        );
+        assert!(pending.is_empty());
+    }
+
     #[tokio::test]
     async fn ssh_input_recording_captures_only_successfully_sent_user_bytes() {
         let recording = crate::recording::test_support::TestRecording::start(
@@ -1692,42 +2592,36 @@ mod tests {
         let tap = recording.tap();
         let (mut channel, state) = MockChannel::new([], false);
 
-        assert!(
-            send_terminal_input(
-                &mut channel,
-                crate::encoding::TerminalEncoding::EucJp,
-                TerminalInputSource::User,
-                "あ".as_bytes(),
-                Some(&tap),
-            )
-            .await
-            .is_ok()
+        let user = encode_terminal_input(
+            crate::encoding::TerminalEncoding::EucJp,
+            TerminalInputSource::User,
+            "あ".as_bytes(),
         );
-        assert!(
-            send_terminal_input(
-                &mut channel,
-                crate::encoding::TerminalEncoding::EucJp,
-                TerminalInputSource::ExternalInput,
-                "い".as_bytes(),
-                Some(&tap),
-            )
+        send_terminal_data(&mut channel, user.as_ref())
             .await
-            .is_ok()
+            .unwrap();
+        record_terminal_input(TerminalInputSource::User, user.as_ref(), Some(&tap));
+        let external = encode_terminal_input(
+            crate::encoding::TerminalEncoding::EucJp,
+            TerminalInputSource::ExternalInput,
+            "い".as_bytes(),
+        );
+        send_terminal_data(&mut channel, external.as_ref())
+            .await
+            .unwrap();
+        record_terminal_input(
+            TerminalInputSource::ExternalInput,
+            external.as_ref(),
+            Some(&tap),
         );
         state
             .lock()
             .expect("mock channel state should lock")
             .send_data_error = true;
         assert!(
-            send_terminal_input(
-                &mut channel,
-                crate::encoding::TerminalEncoding::EucJp,
-                TerminalInputSource::User,
-                b"failed input",
-                Some(&tap),
-            )
-            .await
-            .is_err()
+            send_terminal_data(&mut channel, b"failed input")
+                .await
+                .is_err()
         );
 
         drop(tap);
@@ -1842,262 +2736,17 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn prepare_ssh_channel_uses_plain_request_shell_for_zsh_after_setup() {
-        let (setup_channel, setup_state) = MockChannel::new(
+    #[tokio::test(start_paused = true)]
+    async fn establish_channel_reconnects_with_one_plain_channel_after_russh_open_failure() {
+        let (probe_channel, probe_state) = MockChannel::new(
             [
-                ChannelEvent::Data(
-                    b"__ONETCLI_HOME__=/tmp/home\n__ONETCLI_SESSION_DIR__=/tmp/home/.config/onetcli\n__ONETCLI_LOGIN_SHELL__=/bin/zsh\n__ONETCLI_SETUP_OK__\n"
-                        .to_vec(),
-                ),
-                ChannelEvent::ExitStatus(0),
-            ],
-            true,
-        );
-        let (interactive_channel, interactive_state) = MockChannel::new([], false);
-        let mut client = MockClient::new([setup_channel, interactive_channel]);
-
-        let result = SshBackend::prepare_ssh_channel(
-            &mut client,
-            &PtyConfig::default(),
-            Some(42),
-            None,
-            false,
-        )
-        .await;
-
-        let (_channel, new_setup) =
-            result.expect("安装 shell integration 不应占用交互 shell 的 channel");
-        assert!(
-            new_setup.is_some(),
-            "首次成功安装应返回新 setup 以便写入 manager 缓存"
-        );
-        assert_eq!(
-            recorded_ops(&setup_state),
-            vec![ChannelOp::Exec, ChannelOp::Close]
-        );
-        assert_eq!(
-            recorded_ops(&interactive_state),
-            vec![ChannelOp::RequestPty, ChannelOp::RequestShell]
-        );
-    }
-
-    #[tokio::test]
-    async fn prepare_ssh_channel_uses_plain_request_shell_for_bash_after_setup() {
-        let (setup_channel, setup_state) = MockChannel::new(
-            [
-                ChannelEvent::Data(
-                    b"__ONETCLI_HOME__=/tmp/home\n__ONETCLI_SESSION_DIR__=/tmp/home/.config/onetcli\n__ONETCLI_LOGIN_SHELL__=/bin/bash\n__ONETCLI_SETUP_OK__\n"
-                        .to_vec(),
-                ),
-                ChannelEvent::ExitStatus(0),
-            ],
-            true,
-        );
-        let (interactive_channel, interactive_state) = MockChannel::new([], false);
-        let mut client = MockClient::new([setup_channel, interactive_channel]);
-
-        let result = SshBackend::prepare_ssh_channel(
-            &mut client,
-            &PtyConfig::default(),
-            Some(42),
-            None,
-            false,
-        )
-        .await;
-
-        let (_channel, new_setup) = result.expect("bash shell wrapper 应通过独立交互 channel 启动");
-        assert!(new_setup.is_some());
-        assert_eq!(
-            recorded_ops(&setup_state),
-            vec![ChannelOp::Exec, ChannelOp::Close]
-        );
-        assert_eq!(
-            recorded_ops(&interactive_state),
-            vec![ChannelOp::RequestPty, ChannelOp::RequestShell]
-        );
-    }
-
-    #[tokio::test]
-    async fn run_shell_integration_setup_fails_without_success_signal() {
-        let (mut channel, _) = MockChannel::new([ChannelEvent::Close], false);
-
-        let result = SshBackend::run_shell_integration_setup(&mut channel, Some(42)).await;
-
-        assert!(
-            result.is_err(),
-            "仅收到 Close 不能视为 shell integration 安装成功"
-        );
-    }
-
-    #[tokio::test]
-    async fn run_shell_integration_setup_accepts_success_marker_before_close() {
-        let (mut channel, _) = MockChannel::new(
-            [
-                ChannelEvent::Data(
-                    b"__ONETCLI_HOME__=/tmp/home\n__ONETCLI_SESSION_DIR__=/tmp/home/.config/onetcli\n__ONETCLI_LOGIN_SHELL__=/bin/zsh\n__ONETCLI_SETUP_OK__\n"
-                        .to_vec(),
-                ),
+                ChannelEvent::Data(b"__ONETCLI_SHELL_SUPPORTED__=1\n".to_vec()),
                 ChannelEvent::Close,
             ],
             false,
         );
-
-        let result = SshBackend::run_shell_integration_setup(&mut channel, Some(42)).await;
-
-        assert!(result.is_ok(), "收到成功标记后应接受无 ExitStatus 的 Close");
-    }
-
-    #[tokio::test]
-    async fn run_shell_integration_setup_exit_status_error_includes_numbered_script_context() {
-        let (mut channel, _) = MockChannel::new(
-            [
-                ChannelEvent::ExtendedData {
-                    ext: 1,
-                    data: b"sh: 7: cannot create /tmp/x: Directory nonexistent".to_vec(),
-                },
-                ChannelEvent::ExitStatus(1),
-            ],
-            false,
-        );
-
-        let error = SshBackend::run_shell_integration_setup(&mut channel, Some(42))
-            .await
-            .expect_err("exit code 1 应返回带上下文的错误");
-        let message = error.to_string();
-
-        assert!(
-            message.contains("sh: 7: cannot create /tmp/x: Directory nonexistent"),
-            "错误消息应保留远端 stderr，实际: {message}"
-        );
-        assert!(
-            message.contains("setup script:"),
-            "错误消息应包含编号后的 setup script，实际: {message}"
-        );
-        assert!(
-            message.contains("7 |"),
-            "错误消息应包含脚本行号，实际: {message}"
-        );
-    }
-
-    #[tokio::test]
-    async fn prepare_ssh_channel_falls_back_to_plain_shell_when_setup_fails() {
-        // setup 通道返回 exit 1，应该被降级路径捕获：interactive 通道不 set_env、只 pty+shell。
-        let (setup_channel, setup_state) = MockChannel::new(
-            [
-                ChannelEvent::ExtendedData {
-                    ext: 1,
-                    data:
-                        b"mkdir: cannot create directory '/root/.config/onetcli': Permission denied"
-                            .to_vec(),
-                },
-                ChannelEvent::ExitStatus(1),
-            ],
-            false,
-        );
-        let (interactive_channel, interactive_state) = MockChannel::new([], false);
-        let mut client = MockClient::new([setup_channel, interactive_channel]);
-
-        let (_ch, new_setup) = SshBackend::prepare_ssh_channel(
-            &mut client,
-            &PtyConfig::default(),
-            Some(42),
-            None,
-            false,
-        )
-        .await
-        .expect("setup 失败时 prepare_ssh_channel 不应整体失败");
-
-        assert!(
-            new_setup.is_none(),
-            "失败降级不应向 manager 写入任何 integration 缓存"
-        );
-        assert_eq!(
-            recorded_ops(&setup_state),
-            vec![ChannelOp::Exec, ChannelOp::Close],
-            "setup 通道仍应正常跑完 exec + close"
-        );
-        assert_eq!(
-            recorded_ops(&interactive_state),
-            vec![ChannelOp::RequestPty, ChannelOp::RequestShell],
-            "降级路径绝对不能调 set_env，也不能走 bash wrapper exec"
-        );
-    }
-
-    #[tokio::test]
-    async fn prepare_ssh_channel_skips_setup_when_cache_hit() {
-        // 命中缓存：只应打开 1 个 channel（interactive）。mock client 只提供 1 个 channel。
-        let (interactive_channel, interactive_state) = MockChannel::new([], false);
-        let mut client = MockClient::new([interactive_channel]);
-
-        let cached = ShellIntegrationSetup {
-            home_dir: "/tmp/home".into(),
-            session_dir: "/tmp/home/.config/onetcli".into(),
-            login_shell: Some("/bin/zsh".into()),
-        };
-
-        let (_ch, new_setup) = SshBackend::prepare_ssh_channel(
-            &mut client,
-            &PtyConfig::default(),
-            Some(42),
-            Some(cached),
-            false,
-        )
-        .await
-        .expect("缓存命中时应直接复用 setup 结果");
-
-        assert!(
-            new_setup.is_none(),
-            "缓存命中不应再向 manager 写入新的 integration"
-        );
-        assert_eq!(
-            recorded_ops(&interactive_state),
-            vec![ChannelOp::RequestPty, ChannelOp::RequestShell]
-        );
-    }
-
-    #[tokio::test]
-    async fn prepare_ssh_channel_skips_setup_when_disabled() {
-        // 交换机等受限设备可能只允许一个 session channel。显式禁用时必须直接用这个
-        // channel 请求 PTY + shell，不能先开安装或卸载 channel。
-        let (interactive_channel, interactive_state) = MockChannel::new([], false);
-        let mut client = MockClient::new([interactive_channel]);
-
-        let (_ch, new_setup) = SshBackend::prepare_ssh_channel(
-            &mut client,
-            &PtyConfig::default(),
-            Some(42),
-            None,
-            true,
-        )
-        .await
-        .expect("禁用 shell integration 时仍应建立 interactive channel");
-
-        assert!(
-            new_setup.is_none(),
-            "禁用路径不应向 manager 写入任何 integration 缓存"
-        );
-        assert_eq!(
-            recorded_ops(&interactive_state),
-            vec![ChannelOp::RequestPty, ChannelOp::RequestShell],
-            "禁用路径必须只打开一个 channel，并且只跑 PTY + shell"
-        );
-    }
-
-    #[tokio::test]
-    async fn establish_channel_reconnects_with_one_plain_channel_after_russh_open_failure() {
-        let (setup_channel, setup_state) = MockChannel::new(
-            [
-                ChannelEvent::Data(
-                    b"__ONETCLI_HOME__=/tmp/home\n__ONETCLI_SESSION_DIR__=/tmp/home/.config/onetcli\n__ONETCLI_LOGIN_SHELL__=/bin/zsh\n__ONETCLI_SETUP_OK__\n"
-                        .to_vec(),
-                ),
-                ChannelEvent::ExitStatus(0),
-            ],
-            false,
-        );
         let first_client = MockClient::new_with_open_error(
-            [setup_channel],
+            [probe_channel],
             "Failed to open channel (AdministrativelyProhibited)",
         );
 
@@ -2105,7 +2754,7 @@ mod tests {
         let second_client = MockClient::new([fallback_channel]);
         let manager = MockSessionManager::new([first_client, second_client]);
 
-        let (_client, _channel, shell_integration_active) =
+        let (_client, _channel, shell_integration_requested, _x11_status) =
             SshBackend::establish_channel_with_manager(
                 &manager,
                 &PtyConfig::default(),
@@ -2116,7 +2765,7 @@ mod tests {
             .expect("russh open channel 错误后应以单通道模式重连");
 
         assert!(
-            !shell_integration_active,
+            !shell_integration_requested,
             "单通道降级后不能继续等待 OSC Shell Integration 信号"
         );
         assert_eq!(
@@ -2125,9 +2774,9 @@ mod tests {
             "首次失败后只应失效发生错误的 transport generation"
         );
         assert_eq!(
-            recorded_ops(&setup_state),
+            recorded_ops(&probe_state),
             vec![ChannelOp::Exec, ChannelOp::Close],
-            "首次连接仍按默认配置尝试 integration"
+            "首次连接仍按默认配置尝试 integration 探测"
         );
         assert_eq!(
             recorded_ops(&fallback_state),
@@ -2136,23 +2785,25 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn establish_channel_reports_shell_integration_active_after_successful_setup() {
-        let (setup_channel, _) = MockChannel::new(
+    #[tokio::test(start_paused = true)]
+    async fn establish_channel_reconnects_when_interactive_open_reports_disconnect() {
+        // 设备在探测通道之后才把传输层捆断：`is_connected()` 可能还没更新（用
+        // `new_with_open_error` 而非 `new_disconnected_on_open_error`），于是探测只降级，
+        // 真正失败的是交互通道 open，且错误是 russh 的 `Disconnected`。
+        let (probe_channel, probe_state) = MockChannel::new(
             [
-                ChannelEvent::Data(
-                    b"__ONETCLI_HOME__=/tmp/home\n__ONETCLI_SESSION_DIR__=/tmp/home/.config/onetcli\n__ONETCLI_LOGIN_SHELL__=/bin/zsh\n__ONETCLI_SETUP_OK__\n"
-                        .to_vec(),
-                ),
-                ChannelEvent::ExitStatus(0),
+                ChannelEvent::Data(b"__ONETCLI_SHELL_SUPPORTED__=1\n".to_vec()),
+                ChannelEvent::Close,
             ],
             false,
         );
-        let (interactive_channel, _) = MockChannel::new([], false);
-        let manager =
-            MockSessionManager::new([MockClient::new([setup_channel, interactive_channel])]);
+        let first_client = MockClient::new_with_open_error([probe_channel], "Disconnected");
 
-        let (_client, _channel, shell_integration_active) =
+        let (fallback_channel, fallback_state) = MockChannel::new([], false);
+        let second_client = MockClient::new([fallback_channel]);
+        let manager = MockSessionManager::new([first_client, second_client]);
+
+        let (_client, _channel, shell_integration_requested, _x11_status) =
             SshBackend::establish_channel_with_manager(
                 &manager,
                 &PtyConfig::default(),
@@ -2160,32 +2811,315 @@ mod tests {
                 false,
             )
             .await
-            .expect("标准 Shell 应完成 integration setup");
+            .expect("交互通道 open 报 Disconnected 时应失效重建，而不是直接失败");
 
         assert!(
-            shell_integration_active,
-            "安装成功后应继续等待 OSC 133;B 再发送初始化脚本"
+            !shell_integration_requested,
+            "传输层断开后重连必须以纯裸终端模式建立交互通道"
+        );
+        assert_eq!(
+            manager.invalidation_count(),
+            1,
+            "应失效报 Disconnected 的 transport generation"
+        );
+        assert_eq!(
+            recorded_ops(&probe_state),
+            vec![ChannelOp::Exec, ChannelOp::Close],
+            "首次连接仍按默认配置尝试 integration 探测"
+        );
+        assert_eq!(
+            recorded_ops(&fallback_state),
+            vec![ChannelOp::RequestPty, ChannelOp::RequestShell],
+            "重连后只开一个交互 channel，不再探测"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn establish_channel_reconnects_with_one_plain_channel_when_probe_kills_transport() {
+        // 模拟华为 USG 等受限设备：探测通道 open 直接被设备回
+        // SSH_MSG_DISCONNECT，传输层被一起掐断。
+        let first_client = MockClient::new_disconnected_on_open_error([], "Disconnected");
+
+        let (fallback_channel, fallback_state) = MockChannel::new([], false);
+        let second_client = MockClient::new([fallback_channel]);
+        let manager = MockSessionManager::new([first_client, second_client]);
+
+        let (_client, _channel, shell_integration_requested, _x11_status) =
+            SshBackend::establish_channel_with_manager(
+                &manager,
+                &PtyConfig::default(),
+                Some(42),
+                false,
+            )
+            .await
+            .expect("探测断开传输层后应以单裸通道模式重连成功");
+
+        assert!(
+            !shell_integration_requested,
+            "传输层被探测掐断后重连，必须以纯裸终端模式建立交互通道"
+        );
+        assert_eq!(
+            manager.invalidation_count(),
+            1,
+            "应失效被探测掐断的 transport generation"
+        );
+        assert_eq!(
+            recorded_ops(&fallback_state),
+            vec![ChannelOp::RequestPty, ChannelOp::RequestShell],
+            "重连后只开一个交互 channel，不再探测"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn establish_channel_reconnects_when_probe_execution_drops_transport() {
+        // 模拟探测 exec 执行期间设备掐断传输层：探测本身"成功"返回，
+        // 但传输层已死，交互通道不能再在原 transport 上打开。
+        let (probe_channel, probe_state) = MockChannel::new(
+            [
+                ChannelEvent::Data(b"__ONETCLI_SHELL_SUPPORTED__=1\n".to_vec()),
+                ChannelEvent::Close,
+            ],
+            false,
+        );
+        let mut first_client = MockClient::new([probe_channel]);
+        first_client.connected = false;
+
+        let (fallback_channel, fallback_state) = MockChannel::new([], false);
+        let second_client = MockClient::new([fallback_channel]);
+        let manager = MockSessionManager::new([first_client, second_client]);
+
+        let (_client, _channel, shell_integration_requested, _x11_status) =
+            SshBackend::establish_channel_with_manager(
+                &manager,
+                &PtyConfig::default(),
+                Some(42),
+                false,
+            )
+            .await
+            .expect("探测期间传输层断开后应以单裸通道模式重连成功");
+
+        assert!(!shell_integration_requested);
+        assert_eq!(
+            recorded_ops(&probe_state),
+            vec![ChannelOp::Exec, ChannelOp::Close],
+            "探测仍按只读方式完成（exec + close）"
+        );
+        assert_eq!(
+            manager.invalidation_count(),
+            1,
+            "应失效被探测期间断开的 transport generation"
+        );
+        assert_eq!(
+            recorded_ops(&fallback_state),
+            vec![ChannelOp::RequestPty, ChannelOp::RequestShell],
+            "重连后只开一个交互 channel，不再探测"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn establish_channel_retries_degraded_channel_until_device_releases_session() {
+        // 受限设备掐断传输层后不会立刻回收自己那边的会话记录：探测和紧接着的
+        // 立即重连都被同一原因掐断，只有退避后的那次重试才拿到交互 channel。
+        let first_client = MockClient::new_disconnected_on_open_error([], "Disconnected");
+        let second_client = MockClient::new_disconnected_on_open_error([], "Disconnected");
+        let (interactive_channel, interactive_state) = MockChannel::new([], false);
+        let third_client = MockClient::new([interactive_channel]);
+        let manager = MockSessionManager::new([first_client, second_client, third_client]);
+
+        let (_client, _channel, shell_integration_requested, _x11_status) =
+            SshBackend::establish_channel_with_manager(
+                &manager,
+                &PtyConfig::default(),
+                Some(42),
+                false,
+            )
+            .await
+            .expect("退避重试应在设备回收旧会话后建立交互通道");
+
+        assert!(!shell_integration_requested);
+        assert_eq!(
+            manager.invalidation_count(),
+            2,
+            "被掐断的 transport generation 每次都要失效，不能复用死 transport"
+        );
+        assert_eq!(
+            recorded_ops(&interactive_state),
+            vec![ChannelOp::RequestPty, ChannelOp::RequestShell],
+            "退化重连只开一个交互 channel，不再探测"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn establish_channel_reports_disconnect_after_degraded_retries_are_exhausted() {
+        // 重试预算有界：设备始终回收不了旧会话时要如实报错（带可诊断上下文），
+        // 不能无限重连把用户挂在「连接中」。
+        let manager = MockSessionManager::new([
+            MockClient::new_disconnected_on_open_error([], "Disconnected"),
+            MockClient::new_disconnected_on_open_error([], "Disconnected"),
+            MockClient::new_disconnected_on_open_error([], "Disconnected"),
+        ]);
+
+        let result = SshBackend::establish_channel_with_manager(
+            &manager,
+            &PtyConfig::default(),
+            Some(42),
+            false,
+        )
+        .await;
+
+        // 连接建立路径在调用方用 add_connect_error_context 补可诊断上下文，
+        // 重试耗尽后的错误必须能被它识别并附上提示。
+        let raw = result.err().expect("退化重试耗尽后必须返回错误");
+        let message = format!("{:#}", add_connect_error_context(raw));
+        assert_eq!(
+            manager.invalidation_count(),
+            DEGRADED_RECONNECT_BACKOFFS.len() as u64,
+            "重试预算用尽后不再失效新的 transport generation"
+        );
+        assert!(
+            message.contains("dropped the SSH transport"),
+            "耗尽重试后仍要给出可诊断的上下文，实际: {message}"
+        );
+        assert!(
+            message.contains("Disconnected"),
+            "错误链必须保留设备断开传输层的原始错误，实际: {message}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn establish_channel_reports_shell_integration_requested_after_supported_probe() {
+        let (probe_channel, probe_state) = MockChannel::new(
+            [
+                ChannelEvent::Data(b"__ONETCLI_SHELL_SUPPORTED__=1\n".to_vec()),
+                ChannelEvent::Close,
+            ],
+            false,
+        );
+        let (interactive_channel, interactive_state) = MockChannel::new([], false);
+        let manager =
+            MockSessionManager::new([MockClient::new([probe_channel, interactive_channel])]);
+
+        let (_client, _channel, shell_integration_requested, _x11_status) =
+            SshBackend::establish_channel_with_manager(
+                &manager,
+                &PtyConfig::default(),
+                Some(42),
+                false,
+            )
+            .await
+            .expect("支持的 shell 应通过只读探测后建立交互通道");
+
+        assert!(
+            shell_integration_requested,
+            "探测到 bash/zsh 后应请求运行时注入"
+        );
+        assert_eq!(
+            recorded_ops(&probe_state),
+            vec![ChannelOp::Exec, ChannelOp::Close],
+            "探测通道必须只读：exec 探测命令 + close，不写任何远端文件"
+        );
+        assert_eq!(
+            recorded_ops(&interactive_state),
+            vec![ChannelOp::RequestPty, ChannelOp::RequestShell]
         );
         assert_eq!(manager.invalidation_count(), 0);
     }
 
     #[tokio::test]
-    async fn try_install_shell_integration_respects_configured_timeout() {
-        // 测试里用短 timeout 验证逻辑；生产自动探测走 3s，显式卸载仍走 10s。
-        let (setup_channel, _) = MockChannel::new_with_delay(
+    async fn establish_channel_skips_runtime_injection_when_probe_reports_unsupported_shell() {
+        let (probe_channel, probe_state) = MockChannel::new(
+            [ChannelEvent::Data(b"\n".to_vec()), ChannelEvent::Close],
+            false,
+        );
+        let (interactive_channel, interactive_state) = MockChannel::new([], false);
+        let manager =
+            MockSessionManager::new([MockClient::new([probe_channel, interactive_channel])]);
+
+        let (_client, _channel, shell_integration_requested, _x11_status) =
+            SshBackend::establish_channel_with_manager(
+                &manager,
+                &PtyConfig::default(),
+                Some(42),
+                false,
+            )
+            .await
+            .expect("不支持的 shell 仍应建立交互通道");
+
+        assert!(
+            !shell_integration_requested,
+            "ash/fish/受限 CLI 不能注入 bash/zsh 语法脚本"
+        );
+        assert_eq!(
+            recorded_ops(&probe_state),
+            vec![ChannelOp::Exec, ChannelOp::Close]
+        );
+        assert_eq!(
+            recorded_ops(&interactive_state),
+            vec![ChannelOp::RequestPty, ChannelOp::RequestShell]
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_shell_integration_support_respects_configured_timeout() {
+        // 测试里用短 timeout 验证逻辑；生产探测 1s。
+        let (probe_channel, _) = MockChannel::new_with_delay(
             [ChannelEvent::Data(b"pending...".to_vec())],
             false,
             Some(Duration::from_millis(20)),
         );
-        let mut client = MockClient::new([setup_channel]);
+        let mut client = MockClient::new([probe_channel]);
 
-        let res = SshBackend::try_install_shell_integration_with_timeout(
+        let res = SshBackend::probe_shell_integration_support_with_timeout(
             &mut client,
             Some(42),
             Duration::from_millis(1),
         )
         .await;
-        assert!(res.is_none(), "探测超时后应降级为 None");
+        assert!(!res, "探测超时后应降级为不注入");
+    }
+
+    #[tokio::test]
+    async fn handshake_watchdog_arms_exactly_when_input_is_deferred() {
+        // 请求了运行时注入 → 启动即处于 WaitingForFirstOutput，输入被暂存，必须武装看门狗。
+        // 反向条件（写成 accepts_terminal_input().then(..)）会让看门狗永不生效，
+        // 而 release 测试只覆盖兜底函数本身，覆盖不到这处接线。
+        let integration = RuntimeShellIntegration::new(true);
+        assert!(!integration.accepts_terminal_input());
+        assert!(
+            arm_shell_integration_handshake_watchdog(&integration).is_some(),
+            "握手期间必须武装看门狗，否则 Issue #206 的输入暂存无法自动解除"
+        );
+
+        // 未请求注入（裸终端）→ 输入从不被暂存，不该多养一个定时器。
+        let integration = RuntimeShellIntegration::new(false);
+        assert!(integration.accepts_terminal_input());
+        assert!(arm_shell_integration_handshake_watchdog(&integration).is_none());
+    }
+
+    #[test]
+    fn stalled_shell_integration_handshake_releases_deferred_input_once() {
+        // 握手态会暂存用户输入；看门狗必须把它推回可输入态，且只生效一次。
+        let mut integration = RuntimeShellIntegration::new(true);
+        assert!(!integration.accepts_terminal_input());
+
+        assert!(release_stalled_shell_integration_handshake(
+            &mut integration
+        ));
+        assert!(
+            integration.accepts_terminal_input(),
+            "看门狗到期后用户输入必须立刻可发送"
+        );
+        assert!(
+            !release_stalled_shell_integration_handshake(&mut integration),
+            "已放行的会话不应重复触发兜底"
+        );
+
+        // 未请求注入（纯裸终端）的会话不适用看门狗。
+        let mut integration = RuntimeShellIntegration::new(false);
+        assert!(!release_stalled_shell_integration_handshake(
+            &mut integration
+        ));
+        assert!(integration.accepts_terminal_input());
     }
 
     #[test]
@@ -2194,7 +3128,7 @@ mod tests {
         let message = add_connect_error_context(err).to_string();
 
         assert!(
-            message.contains("服务器拒绝打开 SSH 会话 channel"),
+            message.contains("the server refused to open an SSH session channel"),
             "channel open 错误应补充设备权限和会话限制提示，实际: {message}"
         );
     }
@@ -2210,496 +3144,108 @@ mod tests {
     }
 
     #[test]
+    fn transport_disconnect_failure_recognizes_russh_error_text() {
+        assert!(
+            is_transport_disconnect_failure(&anyhow!("Channel send error")),
+            "应识别死 transport 上的 russh SendError 文本"
+        );
+        assert!(
+            is_transport_disconnect_failure(&anyhow!("Disconnected")),
+            "应识别 russh Disconnect 文本"
+        );
+        assert!(
+            !is_transport_disconnect_failure(&anyhow!(
+                "Failed to open channel (AdministrativelyProhibited)"
+            )),
+            "channel open 拒绝不应被误判为传输层断开"
+        );
+        assert!(
+            !is_transport_disconnect_failure(&anyhow!("dial tcp 10.0.0.8:22: i/o timeout")),
+            "超时错误不应被误判为传输层断开"
+        );
+    }
+
+    #[test]
+    fn add_connect_error_context_wraps_transport_disconnect_failures() {
+        for raw in ["Channel send error", "Disconnected"] {
+            let message = add_connect_error_context(anyhow!(raw)).to_string();
+            assert!(
+                message.contains("dropped the SSH transport"),
+                "russh「{raw}」错误应补充受限设备会话限制排查提示，实际: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn auth_transport_closed_failure_recognizes_russh_recv_error_text() {
+        assert!(
+            is_auth_transport_closed_failure(&anyhow!(
+                "Unable to receive more messages from the channel"
+            )),
+            "应识别截图中的 russh RecvError 文本"
+        );
+        assert!(
+            !is_auth_transport_closed_failure(&anyhow!("Channel send error")),
+            "SendError 不应被误判为认证阶段 RecvError"
+        );
+    }
+
+    #[test]
+    fn auth_transport_closed_failure_recognizes_contextualized_error_chain() {
+        let err = anyhow!("Unable to receive more messages from the channel")
+            .context("SSH keyboard-interactive response failed");
+
+        assert!(
+            is_auth_transport_closed_failure(&err),
+            "认证步骤 context 不应影响 RecvError 的识别"
+        );
+    }
+
+    #[test]
+    fn keyboard_interactive_transport_closed_failure_requires_keyboard_interactive_context() {
+        let keyboard_interactive = anyhow!("Unable to receive more messages from the channel")
+            .context("SSH keyboard-interactive response failed");
+        assert!(
+            is_keyboard_interactive_transport_closed_failure(&keyboard_interactive),
+            "keyboard-interactive 步骤的 RecvError 应触发降级兜底"
+        );
+
+        let password = anyhow!("Unable to receive more messages from the channel")
+            .context("SSH password authentication exchange failed");
+        assert!(
+            !is_keyboard_interactive_transport_closed_failure(&password),
+            "密码认证步骤的 RecvError 不应触发 keyboard-interactive 降级"
+        );
+
+        let required = anyhow!("server requires keyboard-interactive authentication");
+        assert!(
+            !is_keyboard_interactive_transport_closed_failure(&required),
+            "没有传输层中断的「需要 keyboard-interactive」提示不应触发降级"
+        );
+    }
+
+    #[test]
+    fn add_connect_error_context_wraps_auth_transport_closed_failures() {
+        let err = anyhow!("Unable to receive more messages from the channel")
+            .context("SSH password authentication exchange failed");
+        let message = add_connect_error_context(err).to_string();
+
+        assert!(
+            message
+                .contains("closed the SSH connection while authentication was still in progress"),
+            "认证阶段传输被关闭应补充设备侧排查提示，实际: {message}"
+        );
+    }
+
+    #[test]
     fn add_connect_error_context_wraps_timeout_failures() {
         let err = anyhow!("dial tcp 10.0.0.8:22: i/o timeout");
         let message = add_connect_error_context(err).to_string();
 
         assert!(
-            message.contains("连接超时"),
+            message.contains("connection timed out"),
             "timeout 错误应补充网络/代理排查提示，实际: {message}"
         );
-    }
-
-    #[test]
-    fn build_shell_integration_setup_command_writes_bash_managed_blocks_idempotently() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "onetcli-shell-setup-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("system time should be after unix epoch")
-                .as_nanos()
-        ));
-        fs::create_dir_all(&temp_dir).expect("应创建临时目录");
-
-        let home_dir = temp_dir.join("home");
-        fs::create_dir_all(&home_dir).expect("应创建 home 目录");
-        let bashrc_path = home_dir.join(".bashrc");
-        let bash_profile_path = home_dir.join(".bash_profile");
-        fs::write(
-            &bashrc_path,
-            "# user bashrc\n# BEGIN ONETCLI SHELL INTEGRATION\nold\n# END ONETCLI SHELL INTEGRATION\n",
-        )
-        .expect("应写入用户 bashrc");
-        fs::write(&bash_profile_path, "# user bash_profile\n").expect("应写入用户 bash_profile");
-        let script = "echo 'quoted'\nPS1='prompt'\n";
-        let command = build_shell_integration_setup_script(
-            script,
-            "__TEST_OK__",
-            "__HOME__=",
-            "__SESSION__=",
-            "__SHELL__=",
-        );
-
-        for _ in 0..2 {
-            let output = Command::new("sh")
-                .arg("-c")
-                .arg(&command)
-                .env("HOME", &home_dir)
-                .env("SHELL", "/bin/bash")
-                .output()
-                .expect("应能执行本地 shell setup 命令");
-
-            assert!(
-                output.status.success(),
-                "shell setup 命令应成功执行: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let lines = stdout.trim().lines().collect::<Vec<_>>();
-            let reported_home = lines
-                .first()
-                .and_then(|line| line.strip_prefix("__HOME__="))
-                .expect("应输出 shell 看到的 HOME");
-            assert!(!reported_home.is_empty());
-            let expected_session = format!("__SESSION__={reported_home}/.config/onetcli");
-            assert_eq!(lines.get(1).copied(), Some(expected_session.as_str()));
-            assert_eq!(lines.get(2).copied(), Some("__SHELL__=/bin/bash"));
-            assert_eq!(lines.get(3).copied(), Some("__TEST_OK__"));
-        }
-
-        let integration_path = home_dir.join(".config/onetcli/shell_integration.sh");
-        assert_eq!(
-            fs::read_to_string(&integration_path).expect("应写入 integration 文件"),
-            script
-        );
-
-        let bashrc = fs::read_to_string(&bashrc_path).expect("应读取用户 bashrc");
-        assert!(
-            bashrc.starts_with("# user bashrc\n"),
-            "应保留用户 bashrc 原内容，实际: {bashrc}"
-        );
-        assert!(
-            !bashrc.contains("\nold\n"),
-            "再次安装应替换旧 managed block，实际: {bashrc}"
-        );
-        assert_eq!(
-            bashrc.matches("# BEGIN ONETCLI SHELL INTEGRATION").count(),
-            1,
-            "重复安装不应追加多个 begin marker: {bashrc}"
-        );
-        assert_eq!(
-            bashrc.matches("# END ONETCLI SHELL INTEGRATION").count(),
-            1,
-            "重复安装不应追加多个 end marker: {bashrc}"
-        );
-        assert!(
-            bashrc.contains("case \"$-\" in"),
-            "managed block 应先判断是否交互 shell，避免 rsync/scp 等非交互通道被 OSC 污染: {bashrc}"
-        );
-        assert!(
-            bashrc.contains("shell_integration.sh"),
-            "managed block 应 source 持久 integration 脚本: {bashrc}"
-        );
-
-        let bash_profile = fs::read_to_string(&bash_profile_path).expect("应读取用户 bash_profile");
-        assert!(
-            bash_profile.starts_with("# user bash_profile\n"),
-            "应保留用户 bash_profile 原内容，实际: {bash_profile}"
-        );
-        assert!(
-            bash_profile.contains("# BEGIN ONETCLI SHELL INTEGRATION"),
-            "bash login shell 启动文件也应写入 managed block: {bash_profile}"
-        );
-
-        let _ = fs::remove_dir_all(&temp_dir);
-    }
-
-    #[test]
-    fn build_shell_integration_setup_command_normalizes_crlf_script_contents() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "onetcli-shell-setup-crlf-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("system time should be after unix epoch")
-                .as_nanos()
-        ));
-        fs::create_dir_all(&temp_dir).expect("应创建临时目录");
-
-        let home_dir = temp_dir.join("home");
-        fs::create_dir_all(&home_dir).expect("应创建 home 目录");
-
-        let command = build_shell_integration_setup_script(
-            "echo one\r\necho two\r\n",
-            "__TEST_OK__",
-            "__HOME__=",
-            "__SESSION__=",
-            "__SHELL__=",
-        );
-
-        let output = Command::new("sh")
-            .arg("-c")
-            .arg(&command)
-            .env("HOME", &home_dir)
-            .output()
-            .expect("应能执行本地 shell setup 命令");
-
-        assert!(
-            output.status.success(),
-            "shell setup 命令应成功执行: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-
-        let integration_path = home_dir.join(".config/onetcli/shell_integration.sh");
-        assert_eq!(
-            fs::read_to_string(&integration_path).expect("应写入 integration 文件"),
-            "echo one\necho two\n",
-            "session integration 脚本应统一写成 LF，避免远端 bash 解析 $'\\r'"
-        );
-
-        let _ = fs::remove_dir_all(&temp_dir);
-    }
-
-    #[test]
-    fn build_shell_integration_setup_command_replaces_directory_at_script_path() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "onetcli-shell-setup-directory-collision-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("system time should be after unix epoch")
-                .as_nanos()
-        ));
-        let home_dir = temp_dir.join("home");
-        let integration_path = home_dir.join(".config/onetcli/shell_integration.sh");
-        fs::create_dir_all(&integration_path).expect("应创建冲突的 integration 目录");
-        fs::write(integration_path.join("stale"), "stale\n").expect("应写入冲突目录内容");
-
-        let command = build_shell_integration_setup_script(
-            "echo recovered\n",
-            "__TEST_OK__",
-            "__HOME__=",
-            "__SESSION__=",
-            "__SHELL__=",
-        );
-        let output = Command::new("sh")
-            .arg("-c")
-            .arg(&command)
-            .env("HOME", &home_dir)
-            .env("SHELL", "/bin/bash")
-            .output()
-            .expect("应能执行本地 shell setup 命令");
-
-        assert!(
-            output.status.success(),
-            "setup 应清理占用脚本路径的目录并继续安装: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(
-            fs::read_to_string(&integration_path).expect("integration 路径应恢复为普通文件"),
-            "echo recovered\n"
-        );
-        assert!(
-            String::from_utf8_lossy(&output.stdout).contains("__TEST_OK__"),
-            "恢复安装后应输出成功标记"
-        );
-
-        let _ = fs::remove_dir_all(&temp_dir);
-    }
-
-    #[test]
-    fn build_shell_integration_uninstall_command_removes_managed_blocks_and_scripts() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "onetcli-shell-uninstall-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("system time should be after unix epoch")
-                .as_nanos()
-        ));
-        let home_dir = temp_dir.join("home");
-        let config_dir = home_dir.join(".config/onetcli");
-        fs::create_dir_all(config_dir.join("sessions/42")).expect("应创建 legacy sessions");
-        fs::write(
-            config_dir.join("shell_integration.sh"),
-            "echo integration\n",
-        )
-        .expect("应写入 integration 脚本");
-        fs::write(
-            config_dir.join("sessions/42/shell_integration.sh"),
-            "legacy\n",
-        )
-        .expect("应写入 legacy session 脚本");
-
-        let managed = managed_shell_integration_block();
-        fs::write(
-            home_dir.join(".bashrc"),
-            format!("before bash\n{managed}after bash\n"),
-        )
-        .expect("应写入 bashrc");
-        fs::write(
-            home_dir.join(".bash_profile"),
-            format!("before profile\n{managed}after profile\n"),
-        )
-        .expect("应写入 bash_profile");
-        fs::write(
-            home_dir.join(".zshrc"),
-            format!("before zsh\n{managed}after zsh\n"),
-        )
-        .expect("应写入 zshrc");
-
-        let command =
-            build_shell_integration_uninstall_script("__TEST_UNINSTALL_OK__", "__HOME__=");
-        let output = Command::new("sh")
-            .arg("-c")
-            .arg(&command)
-            .env("HOME", &home_dir)
-            .output()
-            .expect("应能执行本地 uninstall 命令");
-
-        assert!(
-            output.status.success(),
-            "uninstall 命令应成功执行: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let lines = stdout.trim().lines().collect::<Vec<_>>();
-        let reported_home = lines
-            .first()
-            .and_then(|line| line.strip_prefix("__HOME__="))
-            .expect("应输出 shell 看到的 HOME");
-        assert!(!reported_home.is_empty());
-        assert_eq!(lines.get(1).copied(), Some("__TEST_UNINSTALL_OK__"));
-        assert_eq!(
-            fs::read_to_string(home_dir.join(".bashrc")).expect("应读取 bashrc"),
-            "before bash\nafter bash\n"
-        );
-        assert_eq!(
-            fs::read_to_string(home_dir.join(".bash_profile")).expect("应读取 bash_profile"),
-            "before profile\nafter profile\n"
-        );
-        assert_eq!(
-            fs::read_to_string(home_dir.join(".zshrc")).expect("应读取 zshrc"),
-            "before zsh\nafter zsh\n"
-        );
-        assert!(!config_dir.join("shell_integration.sh").exists());
-        assert!(!config_dir.join("sessions").exists());
-
-        let _ = fs::remove_dir_all(&temp_dir);
-    }
-
-    #[test]
-    fn build_shell_integration_uninstall_command_removes_directory_collision_idempotently() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "onetcli-shell-uninstall-directory-collision-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("system time should be after unix epoch")
-                .as_nanos()
-        ));
-        let home_dir = temp_dir.join("home");
-        let integration_path = home_dir.join(".config/onetcli/shell_integration.sh");
-        fs::create_dir_all(&integration_path).expect("应创建冲突的 integration 目录");
-        fs::write(integration_path.join("stale"), "stale\n").expect("应写入冲突目录内容");
-
-        let command =
-            build_shell_integration_uninstall_script("__TEST_UNINSTALL_OK__", "__HOME__=");
-        for _ in 0..2 {
-            let output = Command::new("sh")
-                .arg("-c")
-                .arg(&command)
-                .env("HOME", &home_dir)
-                .output()
-                .expect("应能执行本地 uninstall 命令");
-
-            assert!(
-                output.status.success(),
-                "uninstall 应清理占用脚本路径的目录，并允许重复执行: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(
-                String::from_utf8_lossy(&output.stdout).contains("__TEST_UNINSTALL_OK__"),
-                "每次幂等卸载都应输出成功标记"
-            );
-        }
-        assert!(!integration_path.exists());
-
-        let _ = fs::remove_dir_all(&temp_dir);
-    }
-
-    #[tokio::test]
-    async fn run_shell_integration_uninstall_accepts_success_marker_before_close() {
-        let (mut channel, _) = MockChannel::new(
-            [
-                ChannelEvent::Data(
-                    b"__ONETCLI_UNINSTALL_HOME__=/tmp/home\n__ONETCLI_UNINSTALL_OK__\n".to_vec(),
-                ),
-                ChannelEvent::Close,
-            ],
-            false,
-        );
-
-        let result = SshBackend::run_shell_integration_uninstall(&mut channel).await;
-
-        assert!(
-            result.is_ok(),
-            "收到卸载成功标记后应接受无 ExitStatus 的 Close"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn bash_managed_block_sources_integration_only_for_onetcli_interactive_shells() {
-        if Command::new("bash").arg("--version").output().is_err() {
-            eprintln!("跳过 bash managed block 测试：当前环境未安装 bash");
-            return;
-        }
-        let temp_dir = std::env::temp_dir().join(format!(
-            "onetcli-bash-managed-block-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("system time should be after unix epoch")
-                .as_nanos()
-        ));
-        fs::create_dir_all(&temp_dir).expect("应创建临时目录");
-
-        let home_dir = temp_dir.join("home");
-        fs::create_dir_all(&home_dir).expect("应创建 home 目录");
-
-        let script = "export __ONETCLI_INTEGRATION_LOADED=1\n";
-        let command = build_shell_integration_setup_script(
-            script,
-            "__TEST_OK__",
-            "__HOME__=",
-            "__SESSION__=",
-            "__SHELL__=",
-        );
-        let setup = Command::new("sh")
-            .arg("-c")
-            .arg(&command)
-            .env("HOME", &home_dir)
-            .env("SHELL", "/bin/bash")
-            .output()
-            .expect("应执行 setup 脚本");
-        assert!(
-            setup.status.success(),
-            "setup 脚本应成功: {}",
-            String::from_utf8_lossy(&setup.stderr)
-        );
-
-        let non_interactive = Command::new("bash")
-            .arg("-c")
-            .arg(". \"$HOME/.bashrc\"; echo loaded=${__ONETCLI_INTEGRATION_LOADED:-0}")
-            .env("HOME", &home_dir)
-            .output()
-            .expect("应执行非交互 bash");
-        assert!(
-            non_interactive.status.success(),
-            "非交互 bash 应成功: {}",
-            String::from_utf8_lossy(&non_interactive.stderr)
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&non_interactive.stdout).trim(),
-            "loaded=0",
-            "非交互 shell 不应 source integration"
-        );
-
-        let interactive = Command::new("bash")
-            .arg("-i")
-            .arg("-c")
-            .arg("echo loaded=${__ONETCLI_INTEGRATION_LOADED:-0}")
-            .env("HOME", &home_dir)
-            .output()
-            .expect("应执行交互 bash");
-
-        assert!(
-            interactive.status.success(),
-            "交互 bash 应成功执行: {}",
-            String::from_utf8_lossy(&interactive.stderr)
-        );
-        assert!(
-            String::from_utf8_lossy(&interactive.stdout).contains("loaded=1"),
-            "OnetCli 交互 bash 应 source integration，实际 stdout: {}",
-            String::from_utf8_lossy(&interactive.stdout)
-        );
-
-        let _ = fs::remove_dir_all(&temp_dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn zsh_setup_writes_zshrc_managed_block() {
-        if Command::new("zsh").arg("--version").output().is_err() {
-            eprintln!("跳过 zsh managed block 测试：当前环境未安装 zsh");
-            return;
-        }
-        let temp_dir = std::env::temp_dir().join(format!(
-            "onetcli-zsh-managed-block-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("system time should be after unix epoch")
-                .as_nanos()
-        ));
-        fs::create_dir_all(&temp_dir).expect("应创建临时目录");
-
-        let home_dir = temp_dir.join("home");
-        fs::create_dir_all(&home_dir).expect("应创建 home 目录");
-        fs::write(home_dir.join(".zshrc"), "# user zshrc\n").expect("应写入用户 .zshrc");
-
-        let script = "export __ONETCLI_INTEGRATION_LOADED=1\n";
-        let command = build_shell_integration_setup_script(
-            script,
-            "__TEST_OK__",
-            "__HOME__=",
-            "__SESSION__=",
-            "__SHELL__=",
-        );
-        let setup = Command::new("sh")
-            .arg("-c")
-            .arg(&command)
-            .env("HOME", &home_dir)
-            .env("SHELL", "zsh")
-            .output()
-            .expect("应执行 setup 脚本");
-        assert!(
-            setup.status.success(),
-            "setup 脚本应成功: {}",
-            String::from_utf8_lossy(&setup.stderr)
-        );
-
-        let zshrc = fs::read_to_string(home_dir.join(".zshrc")).expect("应读取 zshrc");
-        assert!(
-            zshrc.starts_with("# user zshrc\n"),
-            "应保留用户 zshrc 原内容，实际: {zshrc}"
-        );
-        assert!(
-            zshrc.contains("# BEGIN ONETCLI SHELL INTEGRATION"),
-            "zshrc 应包含 managed block: {zshrc}"
-        );
-        assert!(
-            zshrc.contains("case \"$-\" in"),
-            "zshrc managed block 应保护非交互 shell: {zshrc}"
-        );
-        assert!(
-            !home_dir.join(".zprofile").exists(),
-            "zsh 不需要通过 ZDOTDIR/session wrapper 改写 .zprofile"
-        );
-
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
@@ -2730,6 +3276,51 @@ mod tests {
             events.get(2),
             Some(OscEvent::CommandFinished { exit_code: 0 })
         ));
+    }
+
+    #[test]
+    fn ssh_backend_cancel_transfer_is_immediate_and_reusable() {
+        let (command_tx, mut command_rx) = unbounded_channel();
+        let transfer_cancellation = ActiveTransferCancellation::default();
+        let backend = SshBackend {
+            command_tx,
+            exec_ids: Arc::new(AtomicU64::new(1)),
+            performance_metrics: Arc::new(TerminalPerformanceMetrics::enabled()),
+            transfer_cancellation: transfer_cancellation.clone(),
+            x11_status: None,
+        };
+
+        let first = transfer_cancellation.begin();
+        assert!(TerminalBackend::cancel_transfer(&backend));
+        assert!(first.token().is_cancelled());
+        assert!(
+            command_rx.try_recv().is_err(),
+            "transfer cancellation must not wait for the SSH actor command loop"
+        );
+        drop(first);
+
+        assert!(!TerminalBackend::cancel_transfer(&backend));
+        let stale = transfer_cancellation.begin();
+        let stale_handle =
+            TerminalBackend::transfer_cancel_handle(&backend).expect("active transfer handle");
+        let current = transfer_cancellation.begin();
+        assert!(stale.token().is_cancelled());
+        assert!(!current.token().is_cancelled());
+        assert!(
+            !stale_handle.cancel(),
+            "a handle captured for an older transfer must reject cancellation"
+        );
+        assert!(
+            !current.token().is_cancelled(),
+            "a stale task callback must not cancel the replacement transfer"
+        );
+
+        drop(stale);
+        assert!(TerminalBackend::cancel_transfer(&backend));
+        assert!(
+            current.token().is_cancelled(),
+            "dropping a stale guard must not clear the newer transfer token"
+        );
     }
 
     #[tokio::test]
@@ -2819,7 +3410,7 @@ mod tests {
         let output = TerminalControlOutput {
             action: TerminalControlAction::Interrupt,
             sent: true,
-            readiness_before: TerminalControlReadiness::CommandRunning,
+            readiness_before: Some(TerminalControlReadiness::CommandRunning),
         };
         match command_rx.recv().await {
             Some(SshCommand::InterruptForeground { result, .. }) => {
@@ -2898,6 +3489,18 @@ impl TerminalBackend for SshBackend {
         Some(build_terminal_control_handle(self.command_tx.clone()))
     }
 
+    fn transfer_cancel_handle(&self) -> Option<TerminalTransferCancelHandle> {
+        self.transfer_cancellation.cancel_handle()
+    }
+
+    fn x11_status(&self) -> Option<ssh::X11ForwardingStatus> {
+        self.x11_status.clone()
+    }
+
+    fn cancel_transfer(&self) -> bool {
+        self.transfer_cancellation.cancel()
+    }
+
     fn resize(&self, size: TerminalSize) {
         tracing::info!(
             "SshBackend::resize: 发送 resize 命令到远程 PTY: {}x{}",
@@ -2910,5 +3513,11 @@ impl TerminalBackend for SshBackend {
     fn shutdown(&self) {
         self.transfer_cancellation.cancel();
         let _ = self.command_tx.send(SshCommand::Shutdown);
+    }
+}
+
+impl Drop for SshBackend {
+    fn drop(&mut self) {
+        self.transfer_cancellation.cancel();
     }
 }

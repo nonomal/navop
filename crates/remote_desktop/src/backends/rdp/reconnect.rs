@@ -9,6 +9,10 @@ const RECONNECT_DELAYS: [Duration; 4] = [
     Duration::from_secs(5),
     Duration::from_secs(10),
 ];
+/// A session that drops earlier than this is treated as flapping rather than as
+/// a healthy connection that was lost, so the reconnect backoff keeps growing
+/// instead of restarting at one second.
+const STABLE_SESSION_DURATION: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ReconnectDecision {
@@ -115,6 +119,16 @@ pub(super) fn reconnect_delay(attempt: usize) -> Duration {
     RECONNECT_DELAYS[attempt.min(RECONNECT_DELAYS.len() - 1)]
 }
 
+/// Whether a finished session ran long enough to restart the reconnect backoff.
+///
+/// Restarting on `was_connected` alone makes a flapping session reconnect once
+/// per second for as long as the fault lasts, which reads as the client
+/// "hammering" the server with reconnects (issue #171). Only a session that
+/// stayed up counts as progress.
+pub(super) fn session_is_stable(was_connected: bool, connected_for: Option<Duration>) -> bool {
+    was_connected && connected_for.is_some_and(|elapsed| elapsed >= STABLE_SESSION_DURATION)
+}
+
 pub(super) fn reconnect_event(
     reason: RemoteDesktopReconnectReason,
     delay: Duration,
@@ -129,7 +143,37 @@ pub(super) fn reconnect_decision(
     reason: &str,
     was_connected: bool,
     disconnect_kind: Option<HelperDisconnectKind>,
+    failure: Option<crate::helper_protocol::RdpFailureKind>,
 ) -> ReconnectDecision {
+    use crate::helper_protocol::RdpFailureKind;
+
+    match failure {
+        Some(RdpFailureKind::Authentication) => {
+            return ReconnectDecision::ConnectionFailure(
+                RemoteDesktopFailure::AuthenticationFailed,
+            );
+        }
+        Some(RdpFailureKind::Certificate | RdpFailureKind::Tls | RdpFailureKind::Negotiation) => {
+            return ReconnectDecision::ConnectionFailure(RemoteDesktopFailure::ConnectionFailed);
+        }
+        Some(RdpFailureKind::Timeout | RdpFailureKind::ConnectionRefused) => {
+            return ReconnectDecision::ConnectionFailure(RemoteDesktopFailure::HostUnreachable);
+        }
+        Some(RdpFailureKind::SessionTakenOver) => {
+            return ReconnectDecision::Terminated(RemoteDesktopFailure::SessionTakenOver);
+        }
+        Some(RdpFailureKind::ServerEndedSession) => {
+            return ReconnectDecision::Terminated(RemoteDesktopFailure::ServerEndedSession);
+        }
+        Some(RdpFailureKind::Transport) if was_connected => {
+            return ReconnectDecision::Retry(RemoteDesktopReconnectReason::ConnectionLost);
+        }
+        Some(RdpFailureKind::Transport | RdpFailureKind::Protocol | RdpFailureKind::Internal) => {
+            return ReconnectDecision::ConnectionFailure(RemoteDesktopFailure::ConnectionFailed);
+        }
+        Some(RdpFailureKind::Other) | None => {}
+    }
+
     let normalized = reason.to_ascii_lowercase();
     if contains_any(
         &normalized,

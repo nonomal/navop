@@ -1,6 +1,7 @@
 use crate::cache::CacheContext;
-use crate::cache_manager::GlobalNodeCache;
-use crate::clickhouse::ClickHousePlugin;
+use crate::cache_manager::{
+    GlobalNodeCache, SchemaInvalidationPlan, SchemaInvalidationScope, SqlInvalidationContext,
+};
 use crate::connection::{DbConnection, DbError, StreamingProgress};
 use crate::connection_config_resolver::ConnectionConfigResolver;
 #[cfg(feature = "builtin-duckdb")]
@@ -13,22 +14,25 @@ use crate::ipc::{ExternalDatabasePlugin, IpcDriverRegistry};
 use crate::mssql::MsSqlPlugin;
 use crate::mysql::MySqlPlugin;
 use crate::oracle::OraclePlugin;
-use crate::plugin::DatabasePlugin;
+use crate::plugin::{ConnectionLifecycle, DatabasePlugin};
 use crate::plugin_manifest::DatabaseCapabilities;
 use crate::postgresql::PostgresPlugin;
 use crate::runtime_contract::require_tokio_runtime;
 use crate::sqlite::SqlitePlugin;
 use crate::{
     DbNode, DbNodeType, ExecOptions, SqlErrorInfo, SqlResult, SqlSource, TableDesign,
-    TableSaveResponse,
+    TableObjectType, TableSaveResponse,
 };
 use dashmap::DashMap;
-use gpui::{AppContext, AsyncApp, Global, Task};
-use one_core::connection_notifier::{ConnectionDataEvent, GlobalConnectionNotifier};
+use gpui::{AppContext, AsyncApp, Context, Global, Task};
+use one_core::connection_notifier::{
+    ConnectionDataEvent, ConnectionDataNotifier, GlobalConnectionNotifier,
+};
 use one_core::gpui_tokio::Tokio;
 use one_core::storage::{ConnectionRepository, DatabaseType, DbConnectionConfig};
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::sync::{Arc, Mutex as StdMutex};
 
 type ExternalRegistryReloader = dyn Fn() -> IpcDriverRegistry + Send + Sync;
 use std::time::{Duration, Instant};
@@ -157,13 +161,28 @@ async fn cached_foreign_keys(
     .await
 }
 
+/// TDengine 经外部 IPC 驱动(driver_id "tdengine")提供实现,
+/// 主仓不再内置原生插件;历史连接的 `DatabaseType::TDengine` 在
+/// `get_plugin` 中路由到同一外部驱动解析路径。
+const TDENGINE_IPC_DRIVER_ID: &str = "tdengine";
+
+/// ClickHouse 同样经外部 IPC 驱动(driver_id "clickhouse")提供实现,
+/// 历史内置连接在 `get_plugin` 中按同一路径解析。
+const CLICKHOUSE_IPC_DRIVER_ID: &str = "clickhouse";
+
 /// Database manager - creates database plugins
+/// 例程列表要取哪一类对象；用于把函数/过程两条路径收敛到同一段会话管理代码。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RoutineListKind {
+    Function,
+    Procedure,
+}
+
 pub struct DbManager {
     mysql: Arc<dyn DatabasePlugin>,
     postgresql: Arc<dyn DatabasePlugin>,
     sqlite: Arc<dyn DatabasePlugin>,
     duckdb: Arc<dyn DatabasePlugin>,
-    clickhouse: Arc<dyn DatabasePlugin>,
     mssql: Arc<dyn DatabasePlugin>,
     oracle: Arc<dyn DatabasePlugin>,
     external_drivers: HashMap<String, Arc<dyn DatabasePlugin>>,
@@ -200,7 +219,6 @@ impl DbManager {
             postgresql: Arc::new(PostgresPlugin::new()),
             sqlite: Arc::new(SqlitePlugin::new()),
             duckdb: default_duckdb_plugin(&registry),
-            clickhouse: Arc::new(ClickHousePlugin::new()),
             mssql: Arc::new(MsSqlPlugin::new()),
             oracle: Arc::new(OraclePlugin::new()),
             external_drivers,
@@ -214,23 +232,29 @@ impl DbManager {
             DatabaseType::PostgreSQL => Ok(Arc::clone(&self.postgresql)),
             DatabaseType::SQLite => Ok(Arc::clone(&self.sqlite)),
             DatabaseType::DuckDB => Ok(Arc::clone(&self.duckdb)),
-            DatabaseType::ClickHouse => Ok(Arc::clone(&self.clickhouse)),
+            // ClickHouse 无原生插件,与 External 一致按 driver_id 解析 IPC 外部驱动。
+            DatabaseType::ClickHouse => self.resolve_external_plugin(CLICKHOUSE_IPC_DRIVER_ID),
+            // TDengine 无原生插件,与 External 一致按 driver_id 解析 IPC 外部驱动。
+            DatabaseType::TDengine => self.resolve_external_plugin(TDENGINE_IPC_DRIVER_ID),
             DatabaseType::MSSQL => Ok(Arc::clone(&self.mssql)),
             DatabaseType::Oracle => Ok(Arc::clone(&self.oracle)),
-            DatabaseType::External { driver_id } => {
-                if let Some(driver) = (self.external_registry_reloader)().find(driver_id) {
-                    return Ok(Arc::new(ExternalDatabasePlugin::for_driver(driver))
-                        as Arc<dyn DatabasePlugin>);
-                }
-                if let Some(plugin) = self.external_drivers.get(driver_id).cloned() {
-                    return Ok(plugin);
-                }
-                Err(DbError::connection(format!(
-                    "external driver '{}' not found",
-                    driver_id
-                )))
-            }
+            DatabaseType::External { driver_id } => self.resolve_external_plugin(driver_id),
         }
+    }
+
+    /// 按 driver_id 解析外部 IPC 驱动插件:优先实时重载注册表,回退构造时快照。
+    fn resolve_external_plugin(&self, driver_id: &str) -> Result<Arc<dyn DatabasePlugin>, DbError> {
+        if let Some(driver) = (self.external_registry_reloader)().find(driver_id) {
+            return Ok(
+                Arc::new(ExternalDatabasePlugin::for_driver(driver)) as Arc<dyn DatabasePlugin>
+            );
+        }
+        if let Some(plugin) = self.external_drivers.get(driver_id).cloned() {
+            return Ok(plugin);
+        }
+        Err(DbError::connection(format!(
+            "external driver '{driver_id}' not found"
+        )))
     }
 }
 
@@ -260,7 +284,6 @@ impl Clone for DbManager {
             postgresql: Arc::clone(&self.postgresql),
             sqlite: Arc::clone(&self.sqlite),
             duckdb: Arc::clone(&self.duckdb),
-            clickhouse: Arc::clone(&self.clickhouse),
             mssql: Arc::clone(&self.mssql),
             oracle: Arc::clone(&self.oracle),
             external_drivers: self.external_drivers.clone(),
@@ -270,13 +293,104 @@ impl Clone for DbManager {
 }
 
 /// Connection session - represents a single database connection
+///
+/// The physical connection lives behind its own mutex, so a running statement only
+/// locks the connection it uses. Bookkeeping lives in [`SessionState`] instead of the
+/// session itself so status reads never wait for an in-flight statement. Reuse checks
+/// read the cached [`DatabaseIdentity`] for the same reason: picking a candidate must
+/// not wait for a session that is busy with a statement.
 struct ConnectionSession {
-    connection: Box<dyn DbConnection + Send + Sync>,
+    connection: Arc<AsyncMutex<Box<dyn DbConnection + Send + Sync>>>,
     close_on_release: bool,
-    last_active: Instant,
     created_at: Instant,
     session_id: String,
-    in_use: bool,
+    state: StdMutex<SessionState>,
+    identity: StdMutex<DatabaseIdentity>,
+    /// Schema 最近一次成功对齐到这条物理连接的记录（`switch_session_schema`）。
+    ///
+    /// 粘性会话重连后必须在新连接上重放，否则未限定表名的查询会悄悄退回服务端
+    /// 默认 schema —— 与 issue #433 是同一类问题。
+    applied_schema: StdMutex<Option<String>>,
+}
+
+/// Mutable per-session bookkeeping kept separate from the connection lock.
+struct SessionState {
+    /// Statements currently holding this session.
+    ///
+    /// A bool would lose a claim: a release that finishes after the next statement
+    /// already took the session would mark a busy session idle, and the cleanup task
+    /// could then recycle the connection of a running statement.
+    in_flight: usize,
+    /// Set when a session is handed to a caller that has not taken the connection yet
+    /// (`create_session`). The matching `get_session_connection` consumes it, so one
+    /// statement is never counted twice while the hand-off stays protected against
+    /// concurrent reuse.
+    reserved: bool,
+    last_active: Instant,
+}
+
+/// Identity fields that decide whether a session can serve a request.
+///
+/// Cached on the session so the pool can pick a reuse candidate without waiting for
+/// the connection lock. `verify_and_sync_database` is the only place that rewrites
+/// `DbConnectionConfig::database`, and it refreshes this snapshot, so the cache cannot
+/// silently drift from the live connection.
+struct DatabaseIdentity {
+    database_type: DatabaseType,
+    database: Option<String>,
+    sid: Option<String>,
+    service_name: Option<String>,
+}
+
+impl DatabaseIdentity {
+    fn from_config(config: &DbConnectionConfig) -> Self {
+        Self {
+            database_type: config.database_type.clone(),
+            database: config.database.clone(),
+            sid: config.sid.clone(),
+            service_name: config.service_name.clone(),
+        }
+    }
+
+    /// Whether a session with this identity can serve `config`.
+    fn matches(&self, config: &DbConnectionConfig) -> bool {
+        match self.database_type {
+            DatabaseType::Oracle => {
+                (self.sid.is_some() && self.sid == config.sid)
+                    || (self.service_name.is_some() && self.service_name == config.service_name)
+            }
+            _ => self.database.is_some() && self.database == config.database,
+        }
+    }
+}
+
+/// 空闲期被中间设备丢弃的 TCP 连接不会回包：任何验证/关闭网络调用都必须有界，
+/// 否则复用或退出路径会永久挂起（issue：长时间挂机后查询转圈、关不掉）。
+pub(crate) mod network_deadline {
+    use std::future::Future;
+    use std::time::Duration;
+
+    use crate::connection::DbError;
+
+    /// 复用前 ping 的上限；超时即判死，直接丢弃会话。
+    pub(crate) const VALIDATE_PING_TIMEOUT: Duration = Duration::from_secs(10);
+    /// 关闭连接的上限；超时放弃优雅断开，等 socket drop 强制回收。
+    pub(crate) const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// 包装一次空闲期网络调用，超时映射为连接错误而不是永久挂起。
+    pub(crate) async fn bound(
+        what: &'static str,
+        timeout: Duration,
+        fut: impl Future<Output = Result<(), DbError>>,
+    ) -> Result<(), DbError> {
+        match tokio::time::timeout(timeout, fut).await {
+            Ok(result) => result,
+            Err(_) => Err(DbError::connection(format!(
+                "{what} timed out after {}s (connection likely dropped while idle)",
+                timeout.as_secs()
+            ))),
+        }
+    }
 }
 
 impl ConnectionSession {
@@ -285,58 +399,173 @@ impl ConnectionSession {
         session_id: String,
         close_on_release: bool,
     ) -> Self {
+        let identity = DatabaseIdentity::from_config(connection.config());
         let now = Instant::now();
         Self {
-            connection,
+            connection: Arc::new(AsyncMutex::new(connection)),
             close_on_release,
-            last_active: now,
             created_at: now,
             session_id,
-            in_use: false,
+            state: StdMutex::new(SessionState {
+                in_flight: 0,
+                reserved: false,
+                last_active: now,
+            }),
+            identity: StdMutex::new(identity),
+            applied_schema: StdMutex::new(None),
         }
     }
 
-    fn mark_in_use(&mut self) {
-        self.in_use = true;
-        self.update_last_active();
+    fn state(&self) -> std::sync::MutexGuard<'_, SessionState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn release(&mut self) {
-        self.in_use = false;
-        self.update_last_active();
+    /// Cached identity used to pick reuse candidates without the connection lock.
+    fn identity(&self) -> std::sync::MutexGuard<'_, DatabaseIdentity> {
+        self.identity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn update_last_active(&mut self) {
-        self.last_active = Instant::now();
+    /// Refresh the cached identity from the live connection config.
+    fn refresh_identity(&self, connection: &(dyn DbConnection + Send + Sync)) {
+        *self.identity() = DatabaseIdentity::from_config(connection.config());
     }
 
+    /// Whether the cached identity says this session can serve `config`.
+    fn can_serve(&self, config: &DbConnectionConfig) -> bool {
+        self.identity().matches(config)
+    }
+
+    /// 记住最近一次对齐到这条物理连接的 schema；`None` 表示清空（会话被复用）。
+    fn remember_schema(&self, schema: Option<&str>) {
+        *self
+            .applied_schema
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = schema.map(str::to_string);
+    }
+
+    fn applied_schema(&self) -> Option<String> {
+        self.applied_schema
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// 原地换掉物理连接，会话 id、池内位置和 `close_on_release` 都不变。
+    ///
+    /// 断连重连必须保持会话身份：持有它的页签（粘性查询会话、手动事务、表数据
+    /// 会话）都按 session id 取连接，换 id 会连带丢掉它们的状态。
+    async fn replace_connection(&self, connection: Box<dyn DbConnection + Send + Sync>) {
+        let mut guard = self.lock_connection().await;
+        *guard = connection;
+        self.refresh_identity(&**guard);
+    }
+
+    /// Hand the session to a statement that is about to take its connection.
+    fn reserve(&self) {
+        let mut state = self.state();
+        state.reserved = true;
+        state.last_active = Instant::now();
+    }
+
+    /// Claim the session for the statement that is taking its connection now.
+    ///
+    /// Consumes a reservation made by [`Self::reserve`], so create_session and the
+    /// following statement do not count the same use twice.
+    fn mark_in_use(&self) {
+        let mut state = self.state();
+        state.reserved = false;
+        state.in_flight += 1;
+        state.last_active = Instant::now();
+    }
+
+    /// Release one claim (or undo one reservation).
+    fn release(&self) {
+        let mut state = self.state();
+        state.reserved = false;
+        state.in_flight = state.in_flight.saturating_sub(1);
+        state.last_active = Instant::now();
+    }
+
+    fn in_use(&self) -> bool {
+        let state = self.state();
+        state.in_flight > 0 || state.reserved
+    }
+
+    fn last_active(&self) -> Instant {
+        self.state().last_active
+    }
+
+    /// Idle long enough to be recycled.
+    ///
+    /// Ignores `reserved` on purpose: a reservation that is never consumed (its caller
+    /// died in between) must not pin the session forever. A live reservation is young,
+    /// so it is still protected by the timeout.
     fn is_expired(&self, timeout: Duration) -> bool {
-        if self.in_use {
-            return false;
-        }
-        self.last_active.elapsed() > timeout
+        let state = self.state();
+        state.in_flight == 0 && state.last_active.elapsed() > timeout
     }
 
     fn is_lifetime_expired(&self, max_lifetime: Duration) -> bool {
         self.created_at.elapsed() > max_lifetime
     }
 
+    /// Lock the physical connection for one exclusive statement.
+    async fn lock_connection(&self) -> OwnedMutexGuard<Box<dyn DbConnection + Send + Sync>> {
+        Arc::clone(&self.connection).lock_owned().await
+    }
+
+    /// Try to lock the connection without waiting; `Err(())` when a statement is
+    /// holding it (the connection is busy and therefore alive).
+    fn try_lock_connection(
+        &self,
+    ) -> Result<OwnedMutexGuard<Box<dyn DbConnection + Send + Sync>>, ()> {
+        Arc::clone(&self.connection).try_lock_owned().map_err(|_| ())
+    }
+
+    /// Validate that this session can serve `config` before it is reused.
+    ///
+    /// Takes the connection lock, so the caller must not hold the session table lock.
+    /// Returns `Ok(false)` when the live database no longer matches `config`, in which
+    /// case the refreshed identity is kept so the next loop can pick another candidate.
+    ///
+    /// 空闲期死连接的 ping 永远不回包，必须按超时判死，由调用方丢弃会话。
+    async fn validate_reuse(&self, config: &DbConnectionConfig) -> Result<bool, DbError> {
+        let connection = self.lock_connection().await;
+        self.refresh_identity(&**connection);
+        if !self.can_serve(config) {
+            return Ok(false);
+        }
+        network_deadline::bound(
+            "reuse ping",
+            network_deadline::VALIDATE_PING_TIMEOUT,
+            connection.ping(),
+        )
+        .await?;
+        Ok(true)
+    }
+
     /// Check if current database matches config database
     /// Returns Ok(true) if consistent, Ok(false) if updated config, Err if check failed
-    async fn verify_and_sync_database(&mut self) -> Result<bool, DbError> {
+    async fn verify_and_sync_database(&self) -> Result<bool, DbError> {
+        let mut connection = self.lock_connection().await;
         // Skip check for databases that don't support switching
-        if !self.connection.supports_database_switch() {
+        if !connection.supports_database_switch() {
             return Ok(true);
         }
 
-        let config_db = self.connection.config().database.clone();
-        let current_db = self.connection.current_database().await?;
+        let config_db = connection.config().database.clone();
+        let current_db = connection.current_database().await?;
 
         if config_db == current_db {
             Ok(true)
         } else {
-            // Database changed, update config
-            self.connection.set_config_database(current_db.clone());
+            // Database changed: update the config together with the cached identity
+            connection.set_config_database(current_db.clone());
+            self.refresh_identity(&**connection);
             info!(
                 "Session {} database changed: {:?} -> {:?}",
                 self.session_id, config_db, current_db
@@ -345,11 +574,20 @@ impl ConnectionSession {
         }
     }
 
-    async fn close(&mut self) {
-        if let Err(e) = self.connection.disconnect().await {
-            error!("Failed to disconnect session {}: {}", self.session_id, e);
-        } else {
-            info!("Closed session: {}", self.session_id);
+    async fn close(&self) {
+        let mut connection = self.lock_connection().await;
+        let disconnect = connection.disconnect();
+        let outcome = tokio::time::timeout(network_deadline::DISCONNECT_TIMEOUT, disconnect).await;
+        match outcome {
+            Ok(Ok(())) => info!("Closed session: {}", self.session_id),
+            Ok(Err(e)) => error!("Failed to disconnect session {}: {}", self.session_id, e),
+            // 死连接的优雅断开不会回包：放弃等待，锁随 guard drop 释放，
+            // socket 由驱动在 drop 时强制回收。
+            Err(_) => warn!(
+                "Disconnect of session {} timed out after {}s; abandoning graceful close",
+                self.session_id,
+                network_deadline::DISCONNECT_TIMEOUT.as_secs()
+            ),
         }
     }
 }
@@ -357,15 +595,18 @@ impl ConnectionSession {
 /// Connection manager - manages database connections for a client application
 pub struct ConnectionManager {
     /// config_id -> list of sessions for that config
-    sessions: Arc<RwLock<HashMap<String, Vec<ConnectionSession>>>>,
+    ///
+    /// The map lock only guards the pool itself. A running statement locks its own
+    /// session's connection instead, so sessions never serialize each other.
+    sessions: Arc<RwLock<HashMap<String, Vec<Arc<ConnectionSession>>>>>,
     /// Per file-backed database lock used to serialize physical opens before a session is visible.
     physical_open_locks: Arc<AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
     /// Converts stored connection configs into runtime configs before opening sessions.
     config_resolver: ConnectionConfigResolver,
     /// Connection idle timeout (default: 5 minutes)
-    idle_timeout: Duration,
+    pub(crate) idle_timeout: Duration,
     /// Maximum connection lifetime (default: 30 minutes)
-    max_lifetime: Duration,
+    pub(crate) max_lifetime: Duration,
     /// Session counter for generating unique IDs
     session_counter: Arc<tokio::sync::Mutex<u64>>,
 }
@@ -461,16 +702,19 @@ impl ConnectionManager {
             session_id, config.database
         );
 
-        // Store session
-        let mut session =
+        // Store session, reserved for the caller that is about to take its connection.
+        // The matching `get_session_connection` consumes the reservation, so every
+        // statement adds exactly one claim and its release brings the counter back to
+        // zero, while two concurrent create_session calls never share a session.
+        let session =
             ConnectionSession::new(connection, session_id.clone(), lifecycle.close_on_release);
-        session.mark_in_use();
+        session.reserve();
 
         let mut sessions = self.sessions.write().await;
         sessions
             .entry(config_id)
             .or_insert_with(Vec::new)
-            .push(session);
+            .push(Arc::new(session));
 
         info!(
             "[DB][Timing] create_session total database_type={:?} database={:?} session_id={} elapsed={}ms",
@@ -496,145 +740,258 @@ impl ConnectionManager {
         Some(lock.lock_owned().await)
     }
 
-    /// Get mutable access to a session's connection
-    /// Returns the connection wrapped in the write guard to maintain lock
+    /// 断连后就地重建一条会话的物理连接。
+    ///
+    /// 会话 id、池内位置、`close_on_release` 和缓存的 identity 都不变，持有它的
+    /// 页签（粘性查询会话、手动事务、表数据会话）因此不需要重建。旧连接在断连时
+    /// 已经被驱动判死，直接 drop 交给 socket 回收：死连接不会回包，优雅
+    /// `disconnect` 只会把重连拖满 [`network_deadline::DISCONNECT_TIMEOUT`]。
+    ///
+    /// `open` 收到的是活连接上的 config（包含页签切换过的 database），负责建好并
+    /// 返回新连接。会话上记录的 schema 会在换入新连接前重放。
+    pub async fn reconnect_session<F, Fut>(
+        &self,
+        session_id: &str,
+        lifecycle: ConnectionLifecycle,
+        open: F,
+    ) -> Result<(), DbError>
+    where
+        F: FnOnce(DbConnectionConfig) -> Fut,
+        Fut: Future<Output = Result<Box<dyn DbConnection + Send + Sync>, DbError>>,
+    {
+        let session = self
+            .find_session(session_id)
+            .await
+            .ok_or_else(|| DbError::Internal(format!("session not found: {}", session_id)))?;
+
+        let config = {
+            let connection = session.lock_connection().await;
+            connection.config().clone()
+        };
+        let config = self.config_resolver.resolve(config)?;
+
+        let _physical_open_guard = self
+            .physical_open_guard(lifecycle.physical_open_lock_key.as_deref())
+            .await;
+        let connection = open(config).await?;
+
+        if let Some(schema) = session.applied_schema() {
+            connection.switch_schema(&schema).await?;
+        }
+        let database = connection.config().database.clone();
+        session.replace_connection(connection).await;
+        info!(
+            "Reconnected lost session: {} (database: {:?})",
+            session_id, database
+        );
+        Ok(())
+    }
+
+    /// Get exclusive access to a session's connection for one statement
+    ///
+    /// The pool lock is only held long enough to locate the session and claim it;
+    /// the returned guard holds that session's connection lock, so another tab on
+    /// another connection keeps running in parallel.
     pub async fn get_session_connection(
         &self,
         session_id: &str,
-    ) -> Result<SessionConnectionGuard<'_>, DbError> {
-        let sessions = self.sessions.write().await;
+    ) -> Result<SessionConnectionGuard, DbError> {
+        let session = {
+            let sessions = self.sessions.read().await;
+            let session = sessions
+                .values()
+                .flat_map(|list| list.iter())
+                .find(|session| session.session_id == session_id)
+                .cloned()
+                .ok_or_else(|| DbError::Internal(format!("session not found: {}", session_id)))?;
+            // Claim it before dropping the pool lock so cleanup cannot close it underneath.
+            session.mark_in_use();
+            session
+        };
 
-        // Check if session exists
-        let exists = sessions
-            .values()
-            .any(|list| list.iter().any(|s| s.session_id == session_id));
-
-        if !exists {
+        // The session may have been detached (and its connection closed) while we queued
+        // behind a running statement; never hand out a connection the pool lost.
+        //
+        // This nests the connection lock and the session table lock. It cannot deadlock:
+        // no path holds the session table lock while awaiting a connection lock
+        // (`try_acquire_session` releases it before validating a candidate).
+        let connection = session.lock_connection().await;
+        if !self.is_pooled(session_id).await {
+            session.release();
             return Err(DbError::Internal(format!(
                 "session not found: {}",
                 session_id
             )));
         }
 
-        Ok(SessionConnectionGuard {
-            sessions,
-            session_id: session_id.to_string(),
-        })
+        Ok(SessionConnectionGuard { connection })
     }
 
-    fn db_equals(db1: &DbConnectionConfig, db2: &DbConnectionConfig) -> bool {
-        match db1.database_type {
-            DatabaseType::Oracle => {
-                (db1.sid.is_some() && db1.sid == db2.sid)
-                    || (db1.service_name.is_some() && db1.service_name == db2.service_name)
+    /// Clone the shared handle of one session without holding the pool lock.
+    async fn find_session(&self, session_id: &str) -> Option<Arc<ConnectionSession>> {
+        let sessions = self.sessions.read().await;
+        sessions
+            .values()
+            .flat_map(|list| list.iter())
+            .find(|session| session.session_id == session_id)
+            .cloned()
+    }
+
+    /// Remove one session from the pool so no new statement can claim it.
+    ///
+    /// The caller owns closing the returned session outside the pool lock.
+    async fn detach_session(&self, session_id: &str) -> Option<Arc<ConnectionSession>> {
+        let mut sessions = self.sessions.write().await;
+        let mut detached = None;
+        for session_list in sessions.values_mut() {
+            if let Some(index) = session_list
+                .iter()
+                .position(|session| session.session_id == session_id)
+            {
+                detached = Some(session_list.remove(index));
+                break;
             }
-            _ => db1.database.is_some() && db1.database == db2.database,
         }
+        if detached.is_some() {
+            sessions.retain(|_, session_list| !session_list.is_empty());
+        }
+        detached
     }
 
     /// Try to acquire an existing idle session with matching database
+    ///
+    /// The session table lock is held only to pick and claim a candidate: every wait —
+    /// the live database check and the ping — happens after it is released. A session
+    /// busy with a long statement therefore never stalls the pool for other connections.
     async fn try_acquire_session(
         &self,
         config: &DbConnectionConfig,
     ) -> Result<Option<String>, DbError> {
-        loop {
-            let mut sessions = self.sessions.write().await;
-            let mut has_busy_close_on_release_session = false;
+        // Candidates already rejected by the out-of-lock checks below.
+        let mut rejected: HashSet<String> = HashSet::new();
 
-            let remove_config_entry = {
+        loop {
+            let (candidate, waiting_for_busy_session) = {
+                let mut sessions = self.sessions.write().await;
                 let Some(session_list) = sessions.get_mut(&config.id) else {
                     return Ok(None);
                 };
 
-                let mut index = 0;
-                while index < session_list.len() {
-                    let session = &session_list[index];
-                    let matches_database = Self::db_equals(session.connection.config(), config);
-                    if matches_database && session.in_use && session.close_on_release {
-                        has_busy_close_on_release_session = true;
-                        index += 1;
+                let mut candidate: Option<Arc<ConnectionSession>> = None;
+                let mut waiting_for_busy_session = false;
+
+                for session in session_list.iter() {
+                    if rejected.contains(&session.session_id) || !session.can_serve(config) {
                         continue;
                     }
-                    let matches_config = !session.in_use && matches_database;
-
-                    if !matches_config {
-                        index += 1;
+                    if session.in_use() {
+                        waiting_for_busy_session |= session.close_on_release;
                         continue;
                     }
-
-                    if let Err(error) = session.connection.ping().await {
-                        let mut session = session_list.remove(index);
-                        warn!(
-                            "Discarding stale session {} before reuse: {}",
-                            session.session_id, error
-                        );
-                        session.close().await;
-                        continue;
-                    }
-
-                    let session = &mut session_list[index];
-                    session.mark_in_use();
-
-                    debug!(
-                        "Reusing session: {} (database: {:?})",
-                        session.session_id, config.database
-                    );
-                    return Ok(Some(session.session_id.clone()));
+                    candidate = Some(Arc::clone(session));
+                    break;
                 }
 
-                session_list.is_empty()
+                if let Some(session) = &candidate {
+                    session.reserve();
+                }
+
+                let empty = session_list.is_empty();
+                if empty {
+                    sessions.remove(&config.id);
+                }
+
+                (candidate, waiting_for_busy_session)
             };
 
-            if remove_config_entry {
-                sessions.remove(&config.id);
+            let Some(session) = candidate else {
+                if waiting_for_busy_session {
+                    sleep(BUSY_CLOSE_ON_RELEASE_RETRY_DELAY).await;
+                    continue;
+                }
+                return Ok(None);
+            };
+
+            let session_id = session.session_id.clone();
+
+            match session.validate_reuse(config).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    // The live database drifted from the request; the refreshed identity
+                    // stays cached, so look for another candidate.
+                    session.release();
+                    rejected.insert(session_id);
+                    continue;
+                }
+                Err(error) => {
+                    warn!(
+                        "Discarding stale session {} before reuse: {}",
+                        session_id, error
+                    );
+                    session.release();
+                    self.detach_and_close(&session_id).await;
+                    continue;
+                }
             }
 
-            drop(sessions);
-
-            if has_busy_close_on_release_session {
-                sleep(BUSY_CLOSE_ON_RELEASE_RETRY_DELAY).await;
+            if !self.is_pooled(&session_id).await {
+                // Removed while we were waiting for the connection; never hand it out.
+                session.release();
                 continue;
             }
 
-            return Ok(None);
+            debug!(
+                "Reusing session: {} (database: {:?})",
+                session_id, config.database
+            );
+            // 新的使用方会自己对位 schema：清掉上一位使用者留下的记录，避免把别人的
+            // schema 在重连时重放到这条连接上。
+            session.remember_schema(None);
+            return Ok(Some(session_id));
         }
+    }
+
+    /// Whether a session is still part of the pool.
+    ///
+    /// Borrows the session table only, so a caller holding a connection lock can use it
+    /// to re-check ownership before handing the connection out.
+    async fn is_pooled(&self, session_id: &str) -> bool {
+        let sessions = self.sessions.read().await;
+        sessions
+            .values()
+            .any(|list| list.iter().any(|session| session.session_id == session_id))
+    }
+
+    /// Detach a session from the pool and close it.
+    ///
+    /// Returns `false` when another task detached it first: that task owns the close, so
+    /// the physical connection is disconnected exactly once.
+    async fn detach_and_close(&self, session_id: &str) -> bool {
+        let Some(session) = self.detach_session(session_id).await else {
+            return false;
+        };
+        session.close().await;
+        true
     }
 }
 
-/// Guard that holds the write lock and provides access to a session's connection
-pub struct SessionConnectionGuard<'a> {
-    sessions: tokio::sync::RwLockWriteGuard<'a, HashMap<String, Vec<ConnectionSession>>>,
-    session_id: String,
+/// Guard that locks one session's connection for the duration of a statement
+pub struct SessionConnectionGuard {
+    connection: OwnedMutexGuard<Box<dyn DbConnection + Send + Sync>>,
 }
 
-impl<'a> SessionConnectionGuard<'a> {
-    /// Get mutable reference to the connection and update last active time
+impl SessionConnectionGuard {
+    /// Get mutable reference to the connection
     pub fn connection(&mut self) -> Option<&mut (dyn DbConnection + Send + Sync)> {
-        for session_list in self.sessions.values_mut() {
-            if let Some(session) = session_list
-                .iter_mut()
-                .find(|s| s.session_id == self.session_id)
-            {
-                session.mark_in_use();
-                return Some(&mut *session.connection);
-            }
-        }
-        None
+        Some(&mut **self.connection)
     }
 }
 
 impl ConnectionManager {
     /// Get session config
     pub async fn get_session_config(&self, session_id: &str) -> Option<DbConnectionConfig> {
-        let sessions = self.sessions.read().await;
-
-        for session_list in sessions.values() {
-            if let Some(session) = session_list.iter().find(|s| s.session_id == session_id) {
-                return Some(session.connection.config().clone());
-            }
-        }
-
-        None
+        let session = self.find_session(session_id).await?;
+        Some(session.lock_connection().await.config().clone())
     }
 
     pub async fn release_session(&self, session_id: &str) -> Result<(), DbError> {
@@ -650,142 +1007,126 @@ impl ConnectionManager {
         session_id: &str,
         close_idle_file_connection: bool,
     ) -> Result<(), DbError> {
-        let mut sessions = self.sessions.write().await;
+        let Some(session) = self.find_session(session_id).await else {
+            return Err(DbError::Internal(format!(
+                "session not found: {}",
+                session_id
+            )));
+        };
 
-        let mut removed_session: Option<ConnectionSession> = None;
-        let mut empty_config_id: Option<String> = None;
-
-        for (config_id, session_list) in sessions.iter_mut() {
-            if let Some(pos) = session_list.iter().position(|s| s.session_id == session_id) {
-                let session = &mut session_list[pos];
-                match session.verify_and_sync_database().await {
-                    Ok(_) => {
-                        if close_idle_file_connection && session.close_on_release {
-                            removed_session = Some(session_list.remove(pos));
-                            if session_list.is_empty() {
-                                empty_config_id = Some(config_id.clone());
-                            }
-                            break;
-                        }
-                        session.release();
-                        debug!("Session {} released", session_id);
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        // Check failed, mark for closing
-                        warn!(
-                            "Session {} database check failed: {}, closing connection",
-                            session_id, e
-                        );
-                        removed_session = Some(session_list.remove(pos));
-                        if session_list.is_empty() {
-                            empty_config_id = Some(config_id.clone());
-                        }
-                        break;
-                    }
-                }
+        let should_close = match session.verify_and_sync_database().await {
+            Ok(_) => close_idle_file_connection && session.close_on_release,
+            Err(e) => {
+                // Check failed, mark for closing
+                warn!(
+                    "Session {} database check failed: {}, closing connection",
+                    session_id, e
+                );
+                true
             }
-        }
+        };
 
-        if let Some(config_id) = empty_config_id {
-            sessions.remove(&config_id);
-        }
+        let detached = should_close && self.detach_session(session_id).await.is_some();
 
-        if let Some(mut session) = removed_session {
+        if detached {
+            // This task removed the session from the pool, so it owns the disconnect.
             session.release();
             session.close().await;
             return Ok(());
         }
 
-        Err(DbError::Internal(format!(
-            "session not found: {}",
-            session_id
-        )))
+        session.release();
+        if should_close {
+            debug!("Session {} was already detached", session_id);
+        } else {
+            debug!("Session {} released", session_id);
+        }
+        Ok(())
     }
 
     /// Close a specific session
     pub async fn close_session(&self, session_id: &str) -> Result<(), DbError> {
-        let mut sessions = self.sessions.write().await;
+        let Some(session) = self.detach_session(session_id).await else {
+            return Err(DbError::Internal(format!(
+                "session not found: {}",
+                session_id
+            )));
+        };
 
-        let mut found_config_id: Option<String> = None;
-        let mut removed_session: Option<ConnectionSession> = None;
-
-        for (config_id, session_list) in sessions.iter_mut() {
-            if let Some(pos) = session_list.iter().position(|s| s.session_id == session_id) {
-                removed_session = Some(session_list.remove(pos));
-                if session_list.is_empty() {
-                    found_config_id = Some(config_id.clone());
-                }
-                break;
-            }
-        }
-
-        // Remove empty config entry after iteration
-        if let Some(config_id) = found_config_id {
-            sessions.remove(&config_id);
-        }
-
-        // Close session after releasing iteration
-        if let Some(mut session) = removed_session {
-            session.release();
-            session.close().await;
-            return Ok(());
-        }
-
-        Err(DbError::Internal(format!(
-            "session not found: {}",
-            session_id
-        )))
+        session.release();
+        session.close().await;
+        Ok(())
     }
 
     /// Remove all sessions for a connection config
     pub async fn remove_all_sessions(&self, config_id: &str) {
-        let mut sessions = self.sessions.write().await;
+        let session_list = {
+            let mut sessions = self.sessions.write().await;
+            sessions.remove(config_id)
+        };
 
-        if let Some(mut session_list) = sessions.remove(config_id) {
-            info!(
-                "Closing {} sessions for config: {}",
-                session_list.len(),
-                config_id
-            );
+        let Some(session_list) = session_list else {
+            return;
+        };
 
-            for session in session_list.iter_mut() {
-                session.close().await;
-            }
+        info!(
+            "Closing {} sessions for config: {}",
+            session_list.len(),
+            config_id
+        );
+
+        for session in session_list.iter() {
+            session.close().await;
         }
     }
 
     /// Clean up expired sessions
     async fn cleanup_expired_sessions(&self) {
-        let mut sessions = self.sessions.write().await;
         let idle_timeout = self.idle_timeout;
         let max_lifetime = self.max_lifetime;
 
-        for (config_id, session_list) in sessions.iter_mut() {
-            let mut i = 0;
-            while i < session_list.len() {
-                let should_remove = session_list[i].is_expired(idle_timeout)
-                    || session_list[i].is_lifetime_expired(max_lifetime);
+        let expired = {
+            let mut sessions = self.sessions.write().await;
+            let mut expired = Vec::new();
 
-                if should_remove {
-                    let mut session = session_list.remove(i);
-                    warn!(
-                        "Closing expired session {} for config {} (in_use: {}, idle: {}s, lifetime: {}s)",
-                        session.session_id,
-                        config_id,
-                        session.in_use,
-                        session.last_active.elapsed().as_secs(),
-                        session.created_at.elapsed().as_secs()
-                    );
-                    session.close().await;
-                } else {
-                    i += 1;
+            for (config_id, session_list) in sessions.iter_mut() {
+                let mut i = 0;
+                while i < session_list.len() {
+                    let session = &session_list[i];
+                    // lifetime 到期的在用会话不强拆：粘性查询/手动事务页签钉着它，
+                    // 摘除会让下一次执行报 `Session not found`（事务还会被静默回滚）。
+                    // 被钉住的会话由执行入口的前置探测处理：连接死了就地重连，
+                    // 活着就继续用（粘性会话的连接级状态比 lifetime 策略更重要）。
+                    // idle 超时已由 `is_expired` 内的 `in_flight == 0` 保护。
+                    let should_remove =
+                        (session.is_expired(idle_timeout) && !session.in_use())
+                            || (session.is_lifetime_expired(max_lifetime) && !session.in_use());
+
+                    if should_remove {
+                        let session = session_list.remove(i);
+                        warn!(
+                            "Closing expired session {} for config {} (in_use: {}, idle: {}s, lifetime: {}s)",
+                            session.session_id,
+                            config_id,
+                            session.in_use(),
+                            session.last_active().elapsed().as_secs(),
+                            session.created_at.elapsed().as_secs()
+                        );
+                        expired.push(session);
+                    } else {
+                        i += 1;
+                    }
                 }
             }
-        }
 
-        // Remove empty config entries
-        sessions.retain(|_, list| !list.is_empty());
+            // Remove empty config entries
+            sessions.retain(|_, list| !list.is_empty());
+            expired
+        };
+
+        for session in expired {
+            session.close().await;
+        }
     }
 
     /// Get connection statistics
@@ -796,7 +1137,7 @@ impl ConnectionManager {
 
         for session_list in sessions.values() {
             total += session_list.len();
-            in_use_count += session_list.iter().filter(|s| s.in_use).count();
+            in_use_count += session_list.iter().filter(|s| s.in_use()).count();
         }
 
         ConnectionStats {
@@ -808,22 +1149,25 @@ impl ConnectionManager {
 
     /// List all sessions for a config
     pub async fn list_sessions(&self, config_id: &str) -> Vec<SessionInfo> {
-        let sessions = self.sessions.read().await;
+        let session_list = {
+            let sessions = self.sessions.read().await;
+            sessions.get(config_id).cloned().unwrap_or_default()
+        };
 
-        sessions
-            .get(config_id)
-            .map(|list| {
-                list.iter()
-                    .map(|s| SessionInfo {
-                        session_id: s.session_id.clone(),
-                        database: s.connection.config().database.clone(),
-                        in_use: s.in_use,
-                        idle_time: s.last_active.elapsed(),
-                        lifetime: s.created_at.elapsed(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        let mut infos = Vec::with_capacity(session_list.len());
+        for session in session_list {
+            let last_active = session.last_active();
+            infos.push(SessionInfo {
+                session_id: session.session_id.clone(),
+                // Cached identity instead of the live config: listing sessions must not
+                // wait for a session that is busy with a statement.
+                database: session.identity().database.clone(),
+                in_use: session.in_use(),
+                idle_time: last_active.elapsed(),
+                lifetime: session.created_at.elapsed(),
+            });
+        }
+        infos
     }
 }
 
@@ -873,6 +1217,15 @@ pub struct DbConnectionSummary {
     pub database: Option<String>,
 }
 
+/// 会话探活结果（`GlobalDbState::probe_session_dead`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionLiveness {
+    /// 连接可用（或无法判定：正忙于执行说明活着，驱动不支持探活则保守执行）。
+    Alive,
+    /// 连接已死：语句从未发出，可以安全地就地重连后执行。
+    Dead,
+}
+
 /// Global database state - stores DbManager and ConnectionManager
 #[derive(Clone)]
 pub struct GlobalDbState {
@@ -886,21 +1239,26 @@ struct StreamingExecutionRequest {
     state: GlobalDbState,
     config: DbConnectionConfig,
     source: Option<SqlSource>,
+    /// Keep the original source available after `execute_on_session` consumes
+    /// the execution source. Script sources can use precise DDL invalidation;
+    /// file sources must retain the conservative connection-wide behavior.
+    invalidation_source: SqlSource,
     schema: Option<String>,
     opts: ExecOptions,
     tx: mpsc::Sender<StreamingProgress>,
     cache: Option<GlobalNodeCache>,
-    cache_invalidation: StreamingCacheInvalidation,
     cancellation: CancellationToken,
 }
 
-enum StreamingCacheInvalidation {
-    Script(String),
-    Connection,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamingExecutionOutcome {
+    Success,
+    Error,
+    Cancelled,
 }
 
 impl StreamingExecutionRequest {
-    async fn run(mut self) -> Option<(String, String, Option<String>)> {
+    async fn run(mut self) -> Vec<SchemaInvalidationScope> {
         let total_size = self
             .source
             .as_ref()
@@ -915,7 +1273,7 @@ impl StreamingExecutionRequest {
                     total_size,
                 )
                 .await;
-                return None;
+                return Vec::new();
             }
         };
         let session_id = match self
@@ -932,36 +1290,135 @@ impl StreamingExecutionRequest {
                     total_size,
                 )
                 .await;
-                return None;
+                return Vec::new();
             }
         };
 
-        let cancellation = self.cancellation.clone();
-        let exec_result = tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => None,
-            result = self.execute_on_session(&session_id, plugin.as_ref()) => Some(result),
+        let source = match self.source.take() {
+            Some(source) => source,
+            None => {
+                send_streaming_error(
+                    &self.tx,
+                    "Streaming source already consumed".to_string(),
+                    total_size,
+                )
+                .await;
+                return Vec::new();
+            }
         };
-        let _ = self
+        let (driver_tx, mut driver_rx) = mpsc::channel::<StreamingProgress>(100);
+        let cancellation = self.cancellation.clone();
+        let mut execution =
+            Box::pin(self.execute_on_session(&session_id, plugin.as_ref(), source, driver_tx));
+        let mut exec_result = None;
+        let mut outcome: StreamingExecutionOutcome;
+        let mut confirmed_plan = SchemaInvalidationPlan::default();
+        let mut had_successful_progress = false;
+        let mut had_error_progress = false;
+        let mut driver_progress_open = true;
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => {
+                    outcome = StreamingExecutionOutcome::Cancelled;
+                    break;
+                }
+                progress = driver_rx.recv(), if driver_progress_open => {
+                    let Some(progress) = progress else {
+                        driver_progress_open = false;
+                        continue;
+                    };
+                    self.observe_streaming_progress(
+                        &progress,
+                        &mut confirmed_plan,
+                        &mut had_successful_progress,
+                        &mut had_error_progress,
+                    );
+                    let forwarded = tokio::select! {
+                        biased;
+                        _ = cancellation.cancelled() => None,
+                        result = self.tx.send(progress) => Some(result),
+                    };
+                    match forwarded {
+                        Some(Ok(())) => {}
+                        Some(Err(_)) | None => {
+                            outcome = StreamingExecutionOutcome::Cancelled;
+                            break;
+                        }
+                    }
+                }
+                result = &mut execution => {
+                    outcome = if result.is_err() || had_error_progress {
+                        StreamingExecutionOutcome::Error
+                    } else {
+                        StreamingExecutionOutcome::Success
+                    };
+                    exec_result = Some(result);
+                    break;
+                }
+            }
+        }
+        drop(execution);
+
+        if exec_result.is_some() {
+            let mut forward_progress = outcome != StreamingExecutionOutcome::Cancelled;
+            while let Some(progress) = driver_rx.recv().await {
+                self.observe_streaming_progress(
+                    &progress,
+                    &mut confirmed_plan,
+                    &mut had_successful_progress,
+                    &mut had_error_progress,
+                );
+                if forward_progress {
+                    let forwarded = tokio::select! {
+                        biased;
+                        _ = cancellation.cancelled() => None,
+                        result = self.tx.send(progress) => Some(result),
+                    };
+                    if !matches!(forwarded, Some(Ok(()))) {
+                        forward_progress = false;
+                    }
+                }
+            }
+        } else {
+            while let Ok(progress) = driver_rx.try_recv() {
+                self.observe_streaming_progress(
+                    &progress,
+                    &mut confirmed_plan,
+                    &mut had_successful_progress,
+                    &mut had_error_progress,
+                );
+            }
+        }
+        if outcome == StreamingExecutionOutcome::Success && had_error_progress {
+            outcome = StreamingExecutionOutcome::Error;
+        }
+
+        if let Err(error) = self
             .state
             .connection_manager
             .close_session(&session_id)
-            .await;
+            .await
+        {
+            warn!("Failed to close streaming session {session_id}: {error}");
+        }
 
         if let Some(Err(error)) = exec_result {
             error!("Streaming execution error: {error}");
             send_streaming_error(&self.tx, error.to_string(), total_size).await;
         }
 
-        // Earlier statements may have applied DDL before a later streaming error.
-        // Invalidate conservatively even when execution reports an error.
-        self.invalidate_schema_cache().await
+        self.apply_streaming_invalidation(outcome, confirmed_plan, had_successful_progress)
+            .await
     }
 
     async fn execute_on_session(
-        &mut self,
+        &self,
         session_id: &str,
         plugin: &dyn DatabasePlugin,
+        source: SqlSource,
+        tx: mpsc::Sender<StreamingProgress>,
     ) -> anyhow::Result<()> {
         let mut guard = self
             .state
@@ -978,46 +1435,133 @@ impl StreamingExecutionRequest {
                 .map_err(|error| anyhow::anyhow!("Failed to switch schema: {error}"))?;
         }
 
-        let source = self
-            .source
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("Streaming source already consumed"))?;
-        conn.execute_streaming(plugin, source, self.opts.clone(), self.tx.clone())
+        conn.execute_streaming(plugin, source, self.opts.clone(), tx)
             .await
             .map_err(|error| anyhow::anyhow!("{error}"))
     }
 
-    async fn invalidate_schema_cache(&self) -> Option<(String, String, Option<String>)> {
-        let cache = self.cache.as_ref()?;
-        let current_database = self.config.database.as_deref().unwrap_or_default();
-        let cache_ctx = CacheContext::from_config(&self.config);
+    async fn apply_streaming_invalidation(
+        &self,
+        outcome: StreamingExecutionOutcome,
+        confirmed_plan: SchemaInvalidationPlan,
+        had_successful_progress: bool,
+    ) -> Vec<SchemaInvalidationScope> {
+        let Some(cache) = self.cache.as_ref() else {
+            return Vec::new();
+        };
+        let conservative = should_conservatively_invalidate_streaming(
+            &self.invalidation_source,
+            self.opts.transactional,
+            outcome,
+            had_successful_progress,
+        );
+        let plan = if conservative {
+            self.state.conservative_sql_cache_invalidation_plan(
+                &self.config.id,
+                self.config.database.as_deref(),
+                self.schema.as_deref(),
+            )
+        } else {
+            confirmed_plan
+        };
+        self.state
+            .apply_sql_cache_invalidation_plan(cache, &self.config.id, &plan)
+            .await
+    }
 
-        match &self.cache_invalidation {
-            StreamingCacheInvalidation::Script(script) => {
-                cache
-                    .process_sql_for_invalidation(
-                        &self.config.id,
-                        script,
-                        current_database,
-                        self.schema.as_deref(),
-                        &self.config.database_type,
-                        Some(&cache_ctx),
-                    )
-                    .await
-            }
-            StreamingCacheInvalidation::Connection => {
-                // SQL files are parsed incrementally, so avoid loading the full file
-                // solely for DDL detection and invalidate the connection conservatively.
-                cache.invalidate_connection_metadata(&self.config.id).await;
-                cache.clear_connection_cache(&cache_ctx).await;
-                Some((
-                    self.config.id.clone(),
-                    current_database.to_string(),
-                    self.schema.clone(),
-                ))
-            }
+    fn observe_streaming_progress(
+        &self,
+        progress: &StreamingProgress,
+        confirmed_plan: &mut SchemaInvalidationPlan,
+        had_successful_progress: &mut bool,
+        had_error_progress: &mut bool,
+    ) {
+        if matches!(progress.result, SqlResult::Error(_)) {
+            *had_error_progress = true;
+            return;
+        }
+        let Some(sql) = successful_streaming_sql(&progress.result) else {
+            return;
+        };
+        *had_successful_progress = true;
+        if let (Some(cache), SqlSource::Script(_)) =
+            (self.cache.as_ref(), &self.invalidation_source)
+        {
+            confirmed_plan.merge(self.state.plan_sql_cache_invalidation(
+                cache,
+                &self.config.id,
+                sql,
+                self.config.database.as_deref(),
+                self.schema.as_deref(),
+            ));
         }
     }
+}
+
+fn successful_streaming_sql(result: &SqlResult) -> Option<&str> {
+    match result {
+        SqlResult::Query(result) => Some(result.sql.as_str()),
+        SqlResult::Exec(result) => Some(result.sql.as_str()),
+        SqlResult::Error(_) => None,
+    }
+    .filter(|sql| !sql.trim().is_empty())
+}
+
+/// Streaming is mandatory for file sources because the executor reads them
+/// incrementally instead of loading the whole file into memory.
+fn streaming_exec_opts(source: &SqlSource, opts: Option<ExecOptions>) -> ExecOptions {
+    let mut opts = opts.unwrap_or_default();
+    if source.is_file() {
+        opts.streaming = true;
+    }
+    opts
+}
+
+fn should_conservatively_invalidate_streaming(
+    source: &SqlSource,
+    transactional: bool,
+    outcome: StreamingExecutionOutcome,
+    had_successful_progress: bool,
+) -> bool {
+    match source {
+        SqlSource::File(_) => {
+            outcome == StreamingExecutionOutcome::Cancelled || had_successful_progress
+        }
+        SqlSource::Script(_) if !transactional => false,
+        SqlSource::Script(_) => match outcome {
+            StreamingExecutionOutcome::Success => false,
+            StreamingExecutionOutcome::Error => had_successful_progress,
+            StreamingExecutionOutcome::Cancelled => true,
+        },
+    }
+}
+
+/// 根据失效范围发射对应的通知事件。
+///
+/// 数据级范围（TRUNCATE / 无 WHERE 的整表 DELETE，`data_only == true`）发
+/// `TableDataCleared`，让打开的表数据网格重新拉取；结构级范围发
+/// `SchemaChanged`，触发树/元数据刷新。`data_only` 但缺表名的异常范围
+/// 按结构级兜底，保证通知不丢。
+fn emit_invalidation_scope_event(
+    connection_id: &str,
+    scope: &SchemaInvalidationScope,
+    cx: &mut Context<ConnectionDataNotifier>,
+) {
+    if let (true, Some(table)) = (scope.data_only, scope.table.as_deref()) {
+        cx.emit(ConnectionDataEvent::TableDataCleared {
+            connection_id: connection_id.to_string(),
+            database: scope.database.clone(),
+            schema: scope.schema.clone(),
+            table: table.to_string(),
+        });
+        return;
+    }
+
+    cx.emit(ConnectionDataEvent::SchemaChanged {
+        connection_id: connection_id.to_string(),
+        database: scope.database.clone(),
+        schema: scope.schema.clone(),
+    });
 }
 
 async fn send_streaming_error(
@@ -1038,6 +1582,145 @@ async fn send_streaming_error(
 }
 
 impl GlobalDbState {
+    /// Build a reusable schema invalidation plan without mutating caches.
+    ///
+    /// Callers that own a longer-lived session (for example a manual
+    /// transaction) can accumulate plans and apply them at the correct
+    /// transaction boundary.
+    pub fn plan_sql_cache_invalidation(
+        &self,
+        cache: &GlobalNodeCache,
+        connection_id: &str,
+        script: &str,
+        database: Option<&str>,
+        schema: Option<&str>,
+    ) -> SchemaInvalidationPlan {
+        let Some(config) = self.get_config(connection_id) else {
+            return SchemaInvalidationPlan::default();
+        };
+        let current_database = database.or(config.database.as_deref()).unwrap_or_default();
+        cache.plan_sql_invalidation(
+            script,
+            SqlInvalidationContext {
+                database: current_database,
+                schema,
+                database_type: &config.database_type,
+            },
+        )
+    }
+
+    /// Build a connection-wide fallback plan for an execution whose final
+    /// transaction state cannot be determined.
+    pub fn conservative_sql_cache_invalidation_plan(
+        &self,
+        connection_id: &str,
+        database: Option<&str>,
+        schema: Option<&str>,
+    ) -> SchemaInvalidationPlan {
+        let current_database = database
+            .map(str::to_string)
+            .or_else(|| {
+                self.get_config(connection_id)
+                    .and_then(|config| config.database)
+            })
+            .unwrap_or_default();
+        SchemaInvalidationPlan::conservative_connection_wide(
+            current_database,
+            schema.map(str::to_string),
+        )
+    }
+
+    /// Apply a previously built schema invalidation plan and return every scope
+    /// that should emit a notification.
+    ///
+    /// 调用方按范围分类发事件：`data_only == true` 的范围发
+    /// `ConnectionDataEvent::TableDataCleared`（携带 `table`），
+    /// 其余发 `ConnectionDataEvent::SchemaChanged`。
+    pub async fn apply_sql_cache_invalidation_plan(
+        &self,
+        cache: &GlobalNodeCache,
+        connection_id: &str,
+        plan: &SchemaInvalidationPlan,
+    ) -> Vec<SchemaInvalidationScope> {
+        let cache_ctx = self
+            .get_config(connection_id)
+            .map(|config| CacheContext::from_config(&config));
+        cache
+            .apply_invalidation_plan(connection_id, plan, cache_ctx.as_ref())
+            .await
+    }
+
+    /// 在应用 Tokio 运行时上应用失效计划。
+    ///
+    /// 失效计划会删除文件缓存（`tokio::fs::remove_dir_all` / `remove_file`），
+    /// 而 `tokio::fs` 内部依赖 `spawn_blocking` → `Handle::current()`，必须在
+    /// Tokio 运行时上下文内轮询。GPUI 前台 executor（`cx.spawn`）没有运行时
+    /// 上下文，直接 await 会 panic；release 下 `panic = "abort"` 会直接崩溃进程。
+    pub async fn apply_sql_cache_invalidation_plan_on_runtime(
+        &self,
+        cx: &mut AsyncApp,
+        cache: GlobalNodeCache,
+        connection_id: String,
+        plan: SchemaInvalidationPlan,
+    ) -> Vec<SchemaInvalidationScope> {
+        let state = self.clone();
+        let applied = Tokio::spawn_result(cx, async move {
+            Ok(state
+                .apply_sql_cache_invalidation_plan(&cache, &connection_id, &plan)
+                .await)
+        })
+        .await;
+
+        match applied {
+            Ok(scopes) => scopes,
+            Err(error) => {
+                error!(?error, "Failed to apply SQL cache invalidation plan");
+                Vec::new()
+            }
+        }
+    }
+
+    /// Invalidate metadata for SQL executed on a caller-owned session.
+    ///
+    /// Session-bound execution cannot use `execute_with_session_internal` because
+    /// that method owns the session lifecycle. Keep cache invalidation separate so
+    /// manual-transaction callers can use the same DDL parser and invalidator.
+    pub async fn invalidate_sql_cache(
+        &self,
+        cache: &GlobalNodeCache,
+        connection_id: &str,
+        script: &str,
+        database: Option<&str>,
+        schema: Option<&str>,
+    ) -> Option<SchemaInvalidationScope> {
+        let plan = self.plan_sql_cache_invalidation(cache, connection_id, script, database, schema);
+        self.apply_sql_cache_invalidation_plan(cache, connection_id, &plan)
+            .await
+            .into_iter()
+            .next()
+    }
+
+    async fn finish_direct_metadata_session<T>(
+        &self,
+        session_id: &str,
+        result: anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let cleanup = self.connection_manager.release_session(session_id).await;
+        match (result, cleanup) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Err(error), Ok(())) => Err(error),
+            (Ok(_), Err(error)) => Err(anyhow::anyhow!(
+                "Failed to release metadata session: {error}"
+            )),
+            (Err(error), Err(cleanup_error)) => {
+                tracing::warn!(
+                    "Failed to release metadata session after metadata query error: {cleanup_error}"
+                );
+                Err(error)
+            }
+        }
+    }
+
     pub fn new() -> Self {
         Self::with_config_resolver(ConnectionConfigResolver::default())
     }
@@ -1151,11 +1834,39 @@ impl GlobalDbState {
         schema: Option<String>,
         table_name: String,
     ) -> anyhow::Result<SqlResult> {
+        self.drop_table_like(
+            cx,
+            config_id,
+            database,
+            schema,
+            table_name,
+            TableObjectType::Table,
+        )
+        .await
+    }
+
+    /// 删除「表」目录下的对象。
+    ///
+    /// 外部表必须使用 `DROP FOREIGN TABLE`，否则 PostgreSQL 会拒绝执行。
+    pub async fn drop_table_like(
+        &self,
+        cx: &mut AsyncApp,
+        config_id: String,
+        database: String,
+        schema: Option<String>,
+        table_name: String,
+        object_type: TableObjectType,
+    ) -> anyhow::Result<SqlResult> {
         let mut config = self
             .get_config(&config_id)
             .ok_or_else(|| anyhow::anyhow!("Connection not found: {}", config_id))?;
         let plugin = self.get_plugin(&config.database_type)?;
-        let sql = plugin.drop_table(&database, schema.as_deref(), &table_name);
+        let sql = match object_type {
+            TableObjectType::ForeignTable => {
+                plugin.drop_foreign_table(&database, schema.as_deref(), &table_name)
+            }
+            _ => plugin.drop_table(&database, schema.as_deref(), &table_name),
+        };
 
         // For non-Oracle databases, modify config.database to switch database
         if config.database_type != DatabaseType::Oracle {
@@ -1217,11 +1928,63 @@ impl GlobalDbState {
         old_name: String,
         new_name: String,
     ) -> anyhow::Result<SqlResult> {
+        self.rename_table_like(
+            cx,
+            config_id,
+            database,
+            None,
+            old_name,
+            new_name,
+            TableObjectType::Table,
+        )
+        .await
+    }
+
+    /// 重命名「表」目录下的对象（外部表需 `ALTER FOREIGN TABLE`）。
+    pub async fn rename_table_like(
+        &self,
+        cx: &mut AsyncApp,
+        config_id: String,
+        database: String,
+        schema: Option<String>,
+        old_name: String,
+        new_name: String,
+        object_type: TableObjectType,
+    ) -> anyhow::Result<SqlResult> {
         let mut config = self
             .get_config(&config_id)
             .ok_or_else(|| anyhow::anyhow!("Connection not found: {}", config_id))?;
         let plugin = self.get_plugin(&config.database_type)?;
-        let sql = plugin.rename_table(&database, &old_name, &new_name);
+        let sql = match object_type {
+            TableObjectType::ForeignTable => {
+                plugin.rename_foreign_table(&database, schema.as_deref(), &old_name, &new_name)
+            }
+            _ => plugin.rename_table(&database, &old_name, &new_name),
+        };
+
+        if config.database_type != DatabaseType::Oracle {
+            config.database = Some(database);
+        }
+
+        let result = self.execute_with_session(cx, config, sql, None).await?;
+
+        Self::wrapper_operation_result(result)
+    }
+
+    /// 删除物化视图（`DROP MATERIALIZED VIEW`）。
+    pub async fn drop_materialized_view(
+        &self,
+        cx: &mut AsyncApp,
+        config_id: String,
+        database: String,
+        schema: Option<String>,
+        view_name: String,
+    ) -> anyhow::Result<SqlResult> {
+        let mut config = self
+            .get_config(&config_id)
+            .ok_or_else(|| anyhow::anyhow!("Connection not found: {}", config_id))?;
+        let plugin = self.get_plugin(&config.database_type)?;
+        let sql = plugin.drop_materialized_view(&database, schema.as_deref(), &view_name);
 
         if config.database_type != DatabaseType::Oracle {
             config.database = Some(database);
@@ -1317,6 +2080,7 @@ impl GlobalDbState {
         connection_id: String,
         database: Option<String>,
     ) -> anyhow::Result<String> {
+        require_tokio_runtime("database session creation")?;
         let mut config = self
             .get_config(&connection_id)
             .ok_or_else(|| anyhow::anyhow!("Connection not found: {}", connection_id))?;
@@ -1391,22 +2155,211 @@ impl GlobalDbState {
         script: String,
         opts: Option<ExecOptions>,
     ) -> anyhow::Result<Vec<SqlResult>> {
+        require_tokio_runtime("database session execution")?;
+        let opts = opts.unwrap_or_default();
+
+        // 粘性查询会话的发送前自愈（参考 dbx 的 checkout 健康检查）：
+        // 执行前探活一次，连接已死就地重连后再执行。因为语句此时必然
+        // 尚未发出，重连后的执行不足重放，天然不会重复写入。
+        //
+        // 探活两段式：驱动本地判死（零网络往返，如 PG 的请求通道关闭）→
+        // 有界 ping（死连接不回包也不会挂死）。拿不到连接锁说明正在执行
+        // 语句，连接显然活着，直接执行。
+        //
+        // 执行后的错误**不再触发重试**：无论文案是什么，都无法区分语句是否
+        // 已被服务端执行；只靠 `looks_like_connection_lost` 让持有方在下一
+        // 次执行前重建会话（而下次执行又会走到这里的探活）。
+        //
+        // 显式事务不走此路径：新连接没有事务上下文，重跑会把语句挪到事务外。
+        if opts.reconnect_on_lost_connection
+            && self.probe_session_dead(&session_id).await == SessionLiveness::Dead
+        {
+            match self.reconnect_lost_session(&session_id).await {
+                Ok(()) => warn!(
+                    "Session {} connection was dead before send (liveness probe); \
+                     reconnected it in place and will run the script",
+                    session_id
+                ),
+                Err(error) => {
+                    // 重连失败（网络还没恢复）：照常执行，把死连接的真实错误
+                    // 交给 UI；探活信号让持有方下次执行前重建。
+                    warn!(
+                        "Failed to reconnect dead session {}, will run on the stale \
+                         connection and surface its real error: {}",
+                        session_id, error
+                    );
+                }
+            }
+        }
+
+        self.run_session_script(&session_id, &script, &opts).await
+    }
+
+    /// 执行前的两段式探活：本地判死（零网络往返）→ 驱动不支持时退回有界 ping。
+    ///
+    /// 不 await 连接锁（那会排在长语句后面）：拿不到锁视为活着。ping 用
+    /// `network_deadline::VALIDATE_PING_TIMEOUT` 做上界，空闲期被中间设备
+    /// 丢弃的连接不会回包，但会在超时后判死而不是挂死。
+    ///
+    /// 设计取舍（参考 dbx 的 checkout 健康检查）：ping 是统一可用的权威信号，
+    /// 但对已死连接要白等一个超时；驱动本地判死（如 PG 的请求通道关闭）
+    /// 零成本且权威，能命中就跳过 ping。两者是 or 关系：任一判死即 Dead。
+    async fn probe_session_dead(&self, session_id: &str) -> SessionLiveness {
+        let Some(session) = self.connection_manager.find_session(session_id).await else {
+            return SessionLiveness::Alive; // 会话不存在由执行路径报 Session not found
+        };
+        let Ok(guard) = session.try_lock_connection() else {
+            return SessionLiveness::Alive; // 正在执行语句：连接显然活着
+        };
+        // 第一段：驱动本地判死（零网络往返、权威）。`None` 表示驱动不支持。
+        if guard.connection_closed_locally() == Some(true) {
+            return SessionLiveness::Dead;
+        }
+        // 第二段：有界 ping。锁已被第一段确保空闲，这里不会再等长语句。
+        let alive = network_deadline::bound(
+            "session liveness ping",
+            network_deadline::VALIDATE_PING_TIMEOUT,
+            guard.ping(),
+        )
+        .await
+        .is_ok();
+        if alive {
+            SessionLiveness::Alive
+        } else {
+            SessionLiveness::Dead
+        }
+    }
+
+    /// 在一条会话上执行脚本，不处理断连重试。
+    async fn run_session_script(
+        &self,
+        session_id: &str,
+        script: &str,
+        opts: &ExecOptions,
+    ) -> anyhow::Result<Vec<SqlResult>> {
         let config = self
             .connection_manager
-            .get_session_config(&session_id)
+            .get_session_config(session_id)
             .await
             .ok_or_else(|| anyhow::anyhow!("Session not found: {}", session_id))?;
         let plugin = self.get_plugin(&config.database_type)?;
         let mut guard = self
             .connection_manager
-            .get_session_connection(&session_id)
+            .get_session_connection(session_id)
             .await?;
         let conn = guard
             .connection()
             .ok_or_else(|| anyhow::anyhow!("Session connection not found"))?;
-        conn.execute(plugin.as_ref(), &script, opts.unwrap_or_default())
+        conn.execute(plugin.as_ref(), script, opts.clone())
             .await
             .map_err(|e| anyhow::anyhow!("{}", e))
+    }
+
+    /// 就地重建一条会话的物理连接（会话 id 不变）。
+    /// 重连探测的上限：探测性质的建连不该让用户等默认 connect_timeout
+    /// （MySQL 默认 30s）；服务端真起不来时快速失败，把第一次的真实错误
+    /// 尽快交给 UI。
+    const RECONNECT_PROBE_CONNECT_TIMEOUT_SECS: u64 = 10;
+
+    /// 重连探测的 connect_timeout 钳制（纯函数，便于契约测试）：
+    /// 只缩短不放大（用户显式配置的更短值保留），未配置时设为探测上限。
+    fn clamp_reconnect_probe_timeout(config: DbConnectionConfig) -> DbConnectionConfig {
+        let mut probe_config = config;
+        let clamped = probe_config
+            .get_param_as::<u64>("connect_timeout")
+            .map_or(Self::RECONNECT_PROBE_CONNECT_TIMEOUT_SECS, |configured| {
+                configured.min(Self::RECONNECT_PROBE_CONNECT_TIMEOUT_SECS)
+            });
+        probe_config
+            .extra_params
+            .insert("connect_timeout".to_string(), clamped.to_string());
+        probe_config
+    }
+
+    async fn reconnect_lost_session(&self, session_id: &str) -> anyhow::Result<()> {
+        let config = self
+            .connection_manager
+            .get_session_config(session_id)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("Session not found: {}", session_id))?;
+        let plugin = self.get_plugin(&config.database_type)?;
+        let lifecycle = plugin.connection_lifecycle(&config);
+        let open_plugin = Arc::clone(&plugin);
+        self.connection_manager
+            .reconnect_session(session_id, lifecycle, move |config| async move {
+                let probe_config = Self::clamp_reconnect_probe_timeout(config);
+                open_plugin.create_connection(probe_config).await
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("{}", error))
+    }
+
+    /// Execute SQL on an existing session from a GPUI async task.
+    ///
+    /// Session connections may use Tokio I/O internally, so callers running on
+    /// GPUI's executor must cross the Tokio runtime boundary explicitly.
+    pub async fn execute_session_on_runtime(
+        &self,
+        cx: &mut AsyncApp,
+        session_id: String,
+        script: String,
+        opts: Option<ExecOptions>,
+    ) -> anyhow::Result<Vec<SqlResult>> {
+        let clone_self = self.clone();
+        Tokio::spawn_result(cx, async move {
+            clone_self.execute_session(session_id, script, opts).await
+        })
+        .await
+    }
+
+    /// Query table data on an already-acquired session.
+    ///
+    /// Unlike `query_table_data`, this does not create or release a session.
+    /// Callers that need connection-scoped state such as a read transaction can
+    /// therefore keep COUNT, page queries, and terminal probes on one physical
+    /// connection.
+    pub async fn query_table_data_session(
+        &self,
+        session_id: &str,
+        request: crate::types::TableDataRequest,
+    ) -> anyhow::Result<crate::types::TableDataResponse> {
+        require_tokio_runtime("database session query")?;
+        let config = self
+            .connection_manager
+            .get_session_config(session_id)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("Session not found: {}", session_id))?;
+        let plugin = self.get_plugin(&config.database_type)?;
+        let mut guard = self
+            .connection_manager
+            .get_session_connection(session_id)
+            .await?;
+        let conn = guard
+            .connection()
+            .ok_or_else(|| anyhow::anyhow!("Session connection not found"))?;
+        plugin
+            .query_table_data(&*conn, request)
+            .await
+            .map_err(|error| anyhow::anyhow!("{}", error))
+    }
+
+    /// Query table data on an existing session from a GPUI async task.
+    ///
+    /// Keeping this wrapper separate preserves the direct API for callers that
+    /// already execute inside a Tokio runtime.
+    pub async fn query_table_data_session_on_runtime(
+        &self,
+        cx: &mut AsyncApp,
+        session_id: String,
+        request: crate::types::TableDataRequest,
+    ) -> anyhow::Result<crate::types::TableDataResponse> {
+        let clone_self = self.clone();
+        Tokio::spawn_result(cx, async move {
+            clone_self
+                .query_table_data_session(&session_id, request)
+                .await
+        })
+        .await
     }
 
     pub async fn switch_session_schema(
@@ -1414,22 +2367,32 @@ impl GlobalDbState {
         session_id: String,
         schema: String,
     ) -> anyhow::Result<()> {
-        let mut guard = self
-            .connection_manager
-            .get_session_connection(&session_id)
-            .await?;
-        let conn = guard
-            .connection()
-            .ok_or_else(|| anyhow::anyhow!("Session connection not found"))?;
-        conn.switch_schema(&schema)
-            .await
-            .map_err(|error| anyhow::anyhow!("{}", error))
+        require_tokio_runtime("database session schema switch")?;
+        {
+            let mut guard = self
+                .connection_manager
+                .get_session_connection(&session_id)
+                .await?;
+            let conn = guard
+                .connection()
+                .ok_or_else(|| anyhow::anyhow!("Session connection not found"))?;
+            conn.switch_schema(&schema)
+                .await
+                .map_err(|error| anyhow::anyhow!("{}", error))?;
+        }
+        // 记住对齐过的 schema：会话断连重连后要在新连接上重放，
+        // 否则未限定表名的查询会退回服务端默认 schema（issue #433 的同一类问题）。
+        if let Some(session) = self.connection_manager.find_session(&session_id).await {
+            session.remember_schema(Some(&schema));
+        }
+        Ok(())
     }
 
     pub async fn list_databases_direct(
         &self,
         connection_id: String,
     ) -> anyhow::Result<Vec<String>> {
+        require_tokio_runtime("database metadata query")?;
         let config = self
             .get_config(&connection_id)
             .ok_or_else(|| anyhow::anyhow!("Connection not found: {}", connection_id))?;
@@ -1452,8 +2415,8 @@ impl GlobalDbState {
                 .map_err(|e| anyhow::anyhow!("{}", e))
         }
         .await;
-        self.connection_manager.close_session(&session_id).await?;
-        result
+        self.finish_direct_metadata_session(&session_id, result)
+            .await
     }
 
     pub async fn list_schemas_direct(
@@ -1461,6 +2424,7 @@ impl GlobalDbState {
         connection_id: String,
         database: String,
     ) -> anyhow::Result<Vec<String>> {
+        require_tokio_runtime("database metadata query")?;
         let mut config = self
             .get_config(&connection_id)
             .ok_or_else(|| anyhow::anyhow!("Connection not found: {}", connection_id))?;
@@ -1486,8 +2450,8 @@ impl GlobalDbState {
                 .map_err(|e| anyhow::anyhow!("{}", e))
         }
         .await;
-        self.connection_manager.close_session(&session_id).await?;
-        result
+        self.finish_direct_metadata_session(&session_id, result)
+            .await
     }
 
     /// Build table-designer DDL SQL on an async path.
@@ -1539,15 +2503,24 @@ impl GlobalDbState {
                 match original.as_ref() {
                     Some(original) => {
                         plugin
-                            .build_alter_table_sql_with_renames_async(
+                            .build_alter_table_sql_with_schema_async(
                                 conn,
+                                schema.as_deref(),
                                 original,
                                 &design,
                                 &column_renames,
                             )
                             .await
                     }
-                    None => plugin.build_create_table_sql_async(conn, &design).await,
+                    None => {
+                        plugin
+                            .build_create_table_sql_with_schema_async(
+                                conn,
+                                schema.as_deref(),
+                                &design,
+                            )
+                            .await
+                    }
                 }
             }
             .await;
@@ -1650,10 +2623,11 @@ impl GlobalDbState {
 
         // Process DDL cache invalidation after successful execution.
         if let Some(cache) = cache {
-            let ddl_info = Tokio::spawn_result(cx, async move {
+            let ddl_config_id = config_id.clone();
+            let ddl_scopes = Tokio::spawn_result(cx, async move {
                 Ok(cache
                     .process_sql_for_invalidation(
-                        &config_id,
+                        &ddl_config_id,
                         &script_for_ddl,
                         &current_database,
                         current_schema.as_deref(),
@@ -1664,18 +2638,20 @@ impl GlobalDbState {
             })
             .await;
 
-            // Emit a SchemaChanged event when DDL changes are detected.
-            if let Ok(Some((conn_id, database, schema))) = ddl_info {
-                if let Some(notifier) = notifier {
-                    cx.update(|cx| {
-                        notifier.0.update(cx, |_, cx| {
-                            cx.emit(ConnectionDataEvent::SchemaChanged {
-                                connection_id: conn_id,
-                                database,
-                                schema,
+            // Emit notifications for each detected scope: data-only scopes
+            // (TRUNCATE / full DELETE) tell open table-data grids to reload,
+            // structural scopes trigger schema refreshes.
+            if let Ok(scopes) = ddl_scopes {
+                if !scopes.is_empty() {
+                    if let Some(notifier) = notifier {
+                        cx.update(|cx| {
+                            notifier.0.update(cx, |_, cx| {
+                                for scope in scopes {
+                                    emit_invalidation_scope_event(&config_id, &scope, cx);
+                                }
                             });
                         });
-                    });
+                    }
                 }
             }
         }
@@ -1731,40 +2707,32 @@ impl GlobalDbState {
             }
         }
 
-        let mut opts = opts.unwrap_or_default();
-        if source.is_file() {
-            opts.streaming = true;
-        }
+        let opts = streaming_exec_opts(&source, opts);
 
-        let cache_invalidation = match &source {
-            SqlSource::Script(script) => StreamingCacheInvalidation::Script(script.clone()),
-            SqlSource::File(_) => StreamingCacheInvalidation::Connection,
-        };
         let cache = cx.update(|cx| cx.try_global::<GlobalNodeCache>().cloned());
         let notifier = cx.update(|cx| cx.try_global::<GlobalConnectionNotifier>().cloned());
+        let invalidation_source = source.clone();
         let request = StreamingExecutionRequest {
             state: self.clone(),
             config,
             source: Some(source),
+            invalidation_source,
             schema,
             opts,
             tx,
             cache,
-            cache_invalidation,
             cancellation,
         };
         let execution_task = Tokio::spawn(cx, request.run());
 
         cx.spawn(async move |cx: &mut AsyncApp| {
-            if let Ok(Some((connection_id, database, schema))) = execution_task.await {
+            if let Ok(scopes) = execution_task.await {
                 if let Some(notifier) = notifier {
                     cx.update(|cx| {
                         notifier.0.update(cx, |_, cx| {
-                            cx.emit(ConnectionDataEvent::SchemaChanged {
-                                connection_id,
-                                database,
-                                schema,
-                            });
+                            for scope in scopes {
+                                emit_invalidation_scope_event(&connection_id, &scope, cx);
+                            }
                         });
                     });
                 }
@@ -1854,6 +2822,14 @@ impl GlobalDbState {
         .await
     }
 
+    pub async fn close_session_direct(&self, session_id: &str) -> anyhow::Result<()> {
+        require_tokio_runtime("database session close")?;
+        self.connection_manager
+            .close_session(session_id)
+            .await
+            .map_err(|error| anyhow::anyhow!("{}", error))
+    }
+
     /// Disconnect all sessions for a connection
     pub async fn disconnect_all(
         &self,
@@ -1904,10 +2880,10 @@ impl GlobalDbState {
             .clone();
 
         // Build the cache context up front for cache lookup and write-back.
-        let cache_ctx = crate::CacheContext::from_config(&config);
+        let cache_ctx = CacheContext::from_config(&config);
 
         // Access the global node cache if it is available.
-        let cache = cx.update(|cx| cx.try_global::<crate::GlobalNodeCache>().cloned());
+        let cache = cx.update(|cx| cx.try_global::<GlobalNodeCache>().cloned());
 
         // For Database and Schema nodes, we need to connect to the specific database
         // This is especially important for PostgreSQL which doesn't support database switching
@@ -1928,7 +2904,7 @@ impl GlobalDbState {
             if let Some(ref cache) = cache {
                 if let Some(cached) = cache.get_node(&cache_ctx, &node_clone.id).await {
                     if Self::cached_children_ready(&cached) {
-                        tracing::debug!("Cache hit for node: {}", node_clone.id);
+                        debug!("Cache hit for node: {}", node_clone.id);
                         info!(
                             "[DB][Timing] load_node_children cache_hit connection_id={} node_id={} node_type={:?} children={} elapsed={}ms",
                             connection_id,
@@ -1943,7 +2919,7 @@ impl GlobalDbState {
             }
 
             // Cache miss. Load children from the database.
-            tracing::debug!(
+            debug!(
                 "Cache miss for node: {}, loading from database",
                 node_clone.id
             );
@@ -2013,7 +2989,7 @@ impl GlobalDbState {
                     cache
                         .cache_node(&cache_ctx, &node_with_children.id, &node_with_children)
                         .await;
-                    tracing::debug!(
+                    debug!(
                         "Cached node: {} with {} children",
                         node_with_children.id,
                         children.len()
@@ -2117,7 +3093,7 @@ impl GlobalDbState {
             let conn_id = connection_id.clone();
             let result = Tokio::spawn_result(cx, async move {
                 if let Some(databases) = cache.get_databases(&conn_id).await {
-                    tracing::debug!("Cache hit for databases: {}", conn_id);
+                    debug!("Cache hit for databases: {}", conn_id);
                     return Ok(databases);
                 }
                 Err(anyhow::anyhow!("Cache miss"))
@@ -2140,7 +3116,7 @@ impl GlobalDbState {
             let databases_clone = databases.clone();
             Tokio::spawn(cx, async move {
                 cache.cache_databases(&conn_id, databases_clone).await;
-                tracing::debug!("Cached databases for: {}", conn_id);
+                debug!("Cached databases for: {}", conn_id);
             })
             .detach();
         }
@@ -2202,7 +3178,7 @@ impl GlobalDbState {
             let db = database.clone();
             let result = Tokio::spawn_result(cx, async move {
                 if let Some(schemas) = cache.get_schemas(&conn_id, &db).await {
-                    tracing::debug!("Cache hit for schemas: {}:{}", conn_id, db);
+                    debug!("Cache hit for schemas: {}:{}", conn_id, db);
                     return Ok(schemas);
                 }
                 Err(anyhow::anyhow!("Cache miss"))
@@ -2227,7 +3203,7 @@ impl GlobalDbState {
             let schemas_clone = schemas.clone();
             Tokio::spawn(cx, async move {
                 cache.cache_schemas(&conn_id, &db, schemas_clone).await;
-                tracing::debug!("Cached schemas for: {}:{}", conn_id, db);
+                debug!("Cached schemas for: {}:{}", conn_id, db);
             })
             .detach();
         }
@@ -2253,7 +3229,7 @@ impl GlobalDbState {
             let sch = schema.clone();
             let result = Tokio::spawn_result(cx, async move {
                 if let Some(tables) = cache.get_tables(&conn_id, &db, sch.as_deref()).await {
-                    tracing::debug!("Cache hit for tables: {}:{}:{:?}", conn_id, db, sch);
+                    debug!("Cache hit for tables: {}:{}:{:?}", conn_id, db, sch);
                     return Ok(tables);
                 }
                 Err(anyhow::anyhow!("Cache miss"))
@@ -2281,7 +3257,7 @@ impl GlobalDbState {
                 cache
                     .cache_tables(&conn_id, &db, sch.as_deref(), tables_clone)
                     .await;
-                tracing::debug!("Cached tables for: {}:{}:{:?}", conn_id, db, sch);
+                debug!("Cached tables for: {}:{}:{:?}", conn_id, db, sch);
             })
             .detach();
         }
@@ -2323,12 +3299,9 @@ impl GlobalDbState {
             let result = Tokio::spawn_result(cx, async move {
                 if let Some(columns) = cache.get_columns(&conn_id, &db, sch.as_deref(), &tbl).await
                 {
-                    tracing::debug!(
+                    debug!(
                         "Cache hit for columns: {}:{}:{:?}:{}",
-                        conn_id,
-                        db,
-                        sch,
-                        tbl
+                        conn_id, db, sch, tbl
                     );
                     return Ok(columns);
                 }
@@ -2358,7 +3331,7 @@ impl GlobalDbState {
                 cache
                     .cache_columns(&conn_id, &db, sch.as_deref(), &tbl, columns_clone)
                     .await;
-                tracing::debug!("Cached columns for: {}:{}:{:?}:{}", conn_id, db, sch, tbl);
+                debug!("Cached columns for: {}:{}:{:?}:{}", conn_id, db, sch, tbl);
             })
             .detach();
         }
@@ -2403,12 +3376,9 @@ impl GlobalDbState {
             let result = Tokio::spawn_result(cx, async move {
                 if let Some(indexes) = cache.get_indexes(&conn_id, &db, sch.as_deref(), &tbl).await
                 {
-                    tracing::debug!(
+                    debug!(
                         "Cache hit for indexes: {}:{}:{:?}:{}",
-                        conn_id,
-                        db,
-                        sch,
-                        tbl
+                        conn_id, db, sch, tbl
                     );
                     return Ok(indexes);
                 }
@@ -2438,7 +3408,7 @@ impl GlobalDbState {
                 cache
                     .cache_indexes(&conn_id, &db, sch.as_deref(), &tbl, indexes_clone)
                     .await;
-                tracing::debug!("Cached indexes for: {}:{}:{:?}:{}", conn_id, db, sch, tbl);
+                debug!("Cached indexes for: {}:{}:{:?}:{}", conn_id, db, sch, tbl);
             })
             .detach();
         }
@@ -2507,6 +3477,21 @@ impl GlobalDbState {
         })
     }
 
+    /// List materialized views（仅 PostgreSQL 等支持物化视图的数据库）
+    pub async fn list_materialized_views_view(
+        &self,
+        cx: &mut AsyncApp,
+        connection_id: String,
+        database: String,
+        schema: Option<String>,
+    ) -> anyhow::Result<crate::types::ObjectView> {
+        with_plugin_session_db!(self, cx, connection_id, database.clone(), |plugin, conn| {
+            plugin
+                .list_materialized_views_view(&*conn, &database, schema)
+                .await
+        })
+    }
+
     /// List functions view
     pub async fn list_functions_view(
         &self,
@@ -2528,6 +3513,21 @@ impl GlobalDbState {
     ) -> anyhow::Result<Vec<crate::types::FunctionInfo>> {
         with_plugin_session_db!(self, cx, connection_id, database.clone(), |plugin, conn| {
             plugin.list_functions(&*conn, &database).await
+        })
+    }
+
+    /// List functions in a database schema.
+    pub async fn list_functions_in_schema(
+        &self,
+        cx: &mut AsyncApp,
+        connection_id: String,
+        database: String,
+        schema: Option<String>,
+    ) -> anyhow::Result<Vec<crate::types::FunctionInfo>> {
+        with_plugin_session_db!(self, cx, connection_id, database.clone(), |plugin, conn| {
+            plugin
+                .list_functions_in_schema(&*conn, &database, schema)
+                .await
         })
     }
 
@@ -2571,6 +3571,21 @@ impl GlobalDbState {
         })
     }
 
+    /// List procedures in a database schema.
+    pub async fn list_procedures_in_schema(
+        &self,
+        cx: &mut AsyncApp,
+        connection_id: String,
+        database: String,
+        schema: Option<String>,
+    ) -> anyhow::Result<Vec<crate::types::FunctionInfo>> {
+        with_plugin_session_db!(self, cx, connection_id, database.clone(), |plugin, conn| {
+            plugin
+                .list_procedures_in_schema(&*conn, &database, schema)
+                .await
+        })
+    }
+
     /// Load a stored procedure's CREATE statement
     pub async fn get_procedure_definition(
         &self,
@@ -2608,6 +3623,33 @@ impl GlobalDbState {
     ) -> anyhow::Result<crate::types::ObjectView> {
         with_plugin_session_db!(self, cx, connection_id, database.clone(), |plugin, conn| {
             plugin.list_triggers_view(&*conn, &database).await
+        })
+    }
+
+    /// List triggers for a database/schema scope.
+    pub async fn list_triggers(
+        &self,
+        cx: &mut AsyncApp,
+        connection_id: String,
+        database: String,
+    ) -> anyhow::Result<Vec<crate::types::TriggerInfo>> {
+        with_plugin_session_db!(self, cx, connection_id, database.clone(), |plugin, conn| {
+            plugin.list_triggers(&*conn, &database).await
+        })
+    }
+
+    /// List triggers in a database schema.
+    pub async fn list_triggers_in_schema(
+        &self,
+        cx: &mut AsyncApp,
+        connection_id: String,
+        database: String,
+        schema: Option<String>,
+    ) -> anyhow::Result<Vec<crate::types::TriggerInfo>> {
+        with_plugin_session_db!(self, cx, connection_id, database.clone(), |plugin, conn| {
+            plugin
+                .list_triggers_in_schema(&*conn, &database, schema)
+                .await
         })
     }
 
@@ -2706,11 +3748,17 @@ impl GlobalDbState {
                         .list_tables_view(&*conn, &database, schema)
                         .await
                         .ok(),
-                    DbNodeType::Table | DbNodeType::ColumnsFolder => plugin
-                        .list_columns_view(&*conn, &database, schema, &table)
+                    DbNodeType::Table | DbNodeType::ForeignTable | DbNodeType::ColumnsFolder => {
+                        plugin
+                            .list_columns_view(&*conn, &database, schema, &table)
+                            .await
+                            .ok()
+                    }
+                    DbNodeType::ViewsFolder => plugin.list_views_view(&*conn, &database).await.ok(),
+                    DbNodeType::MaterializedViewsFolder => plugin
+                        .list_materialized_views_view(&*conn, &database, schema)
                         .await
                         .ok(),
-                    DbNodeType::ViewsFolder => plugin.list_views_view(&*conn, &database).await.ok(),
                     DbNodeType::FunctionsFolder => plugin
                         .list_functions_view_in_schema(&*conn, &database, schema)
                         .await
@@ -2722,9 +3770,10 @@ impl GlobalDbState {
                     DbNodeType::TriggersFolder => {
                         plugin.list_triggers_view(&*conn, &database).await.ok()
                     }
-                    DbNodeType::SequencesFolder => {
-                        plugin.list_sequences_view(&*conn, &database).await.ok()
-                    }
+                    DbNodeType::SequencesFolder => plugin
+                        .list_sequences_view_in_schema(&*conn, &database, schema)
+                        .await
+                        .ok(),
                     _ => None,
                 };
                 Ok::<_, anyhow::Error>(view)
@@ -2795,9 +3844,18 @@ impl GlobalDbState {
         request: ExportProgressRequest,
     ) -> anyhow::Result<ExportResult> {
         require_tokio_runtime("database export")?;
-        let db_config = self
+        let mut db_config = self
             .get_config(&request.connection_id)
             .ok_or_else(|| anyhow::anyhow!("Connection not found: {}", request.connection_id))?;
+
+        // Some databases (notably PostgreSQL) cannot switch to another database
+        // after connecting. When the export config identifies a database selected
+        // in the UI, open the export session directly against that database.
+        // Preserve the connection's default database when the export database is
+        // unspecified.
+        if !request.config.database.trim().is_empty() {
+            db_config.database = Some(request.config.database.clone());
+        }
 
         let plugin = self.get_plugin(&db_config.database_type)?;
         let session_id = self
@@ -2911,11 +3969,14 @@ impl GlobalDbState {
         database: &str,
         schema: Option<String>,
     ) -> anyhow::Result<Vec<crate::types::TableInfo>> {
+        require_tokio_runtime("database metadata query")?;
         let config = self
             .get_config(connection_id)
             .ok_or_else(|| anyhow::anyhow!("Connection not found: {}", connection_id))?;
         let mut config = config.clone();
-        config.database = Some(database.to_string());
+        if config.database_type != DatabaseType::Oracle {
+            config.database = Some(database.to_string());
+        }
 
         let plugin = self.get_plugin(&config.database_type)?;
         let session_id = self
@@ -2923,7 +3984,7 @@ impl GlobalDbState {
             .create_session(config, &self.db_manager)
             .await?;
 
-        let result = {
+        let result = async {
             let mut guard = self
                 .connection_manager
                 .get_session_connection(&session_id)
@@ -2935,14 +3996,11 @@ impl GlobalDbState {
                 .list_tables(conn, database, schema)
                 .await
                 .map_err(|e| anyhow::anyhow!("{}", e))
-        };
+        }
+        .await;
 
-        self.connection_manager
-            .release_session(&session_id)
+        self.finish_direct_metadata_session(&session_id, result)
             .await
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
-
-        result
     }
 
     /// Pure async version of `list_columns` — can be called from any tokio context
@@ -2954,11 +4012,14 @@ impl GlobalDbState {
         schema: Option<String>,
         table: &str,
     ) -> anyhow::Result<Vec<crate::types::ColumnInfo>> {
+        require_tokio_runtime("database metadata query")?;
         let config = self
             .get_config(connection_id)
             .ok_or_else(|| anyhow::anyhow!("Connection not found: {}", connection_id))?;
         let mut config = config.clone();
-        config.database = Some(database.to_string());
+        if config.database_type != DatabaseType::Oracle {
+            config.database = Some(database.to_string());
+        }
 
         let plugin = self.get_plugin(&config.database_type)?;
         let session_id = self
@@ -2966,7 +4027,7 @@ impl GlobalDbState {
             .create_session(config, &self.db_manager)
             .await?;
 
-        let result = {
+        let result = async {
             let mut guard = self
                 .connection_manager
                 .get_session_connection(&session_id)
@@ -2978,14 +4039,390 @@ impl GlobalDbState {
                 .list_columns(conn, database, schema, table)
                 .await
                 .map_err(|e| anyhow::anyhow!("{}", e))
-        };
+        }
+        .await;
 
-        self.connection_manager
-            .release_session(&session_id)
+        self.finish_direct_metadata_session(&session_id, result)
             .await
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
+    }
 
-        result
+    /// Pure async version of `list_indexes` — can be called from any tokio context
+    /// without `AsyncApp`. Skips `GlobalNodeCache`.
+    pub async fn list_indexes_direct(
+        &self,
+        connection_id: &str,
+        database: &str,
+        schema: Option<String>,
+        table: &str,
+    ) -> anyhow::Result<Vec<crate::types::IndexInfo>> {
+        require_tokio_runtime("database metadata query")?;
+        let config = self
+            .get_config(connection_id)
+            .ok_or_else(|| anyhow::anyhow!("Connection not found: {}", connection_id))?;
+        let mut config = config.clone();
+        if config.database_type != DatabaseType::Oracle {
+            config.database = Some(database.to_string());
+        }
+
+        let plugin = self.get_plugin(&config.database_type)?;
+        let session_id = self
+            .connection_manager
+            .create_session(config, &self.db_manager)
+            .await?;
+
+        let result = async {
+            let mut guard = self
+                .connection_manager
+                .get_session_connection(&session_id)
+                .await?;
+            let conn = guard
+                .connection()
+                .ok_or_else(|| anyhow::anyhow!("Session connection not found"))?;
+            plugin
+                .list_indexes(conn, database, schema, table)
+                .await
+                .map_err(|e| anyhow::anyhow!("{}", e))
+        }
+        .await;
+
+        self.finish_direct_metadata_session(&session_id, result)
+            .await
+    }
+
+    /// Pure async version of `list_foreign_keys` — can be called from any tokio
+    /// context without `AsyncApp`. Skips `GlobalNodeCache`.
+    pub async fn list_foreign_keys_direct(
+        &self,
+        connection_id: &str,
+        database: &str,
+        schema: Option<String>,
+        table: &str,
+    ) -> anyhow::Result<Vec<crate::types::ForeignKeyDefinition>> {
+        require_tokio_runtime("database metadata query")?;
+        let config = self
+            .get_config(connection_id)
+            .ok_or_else(|| anyhow::anyhow!("Connection not found: {}", connection_id))?;
+        let mut config = config.clone();
+        if config.database_type != DatabaseType::Oracle {
+            config.database = Some(database.to_string());
+        }
+
+        let plugin = self.get_plugin(&config.database_type)?;
+        let session_id = self
+            .connection_manager
+            .create_session(config, &self.db_manager)
+            .await?;
+
+        let result = async {
+            let mut guard = self
+                .connection_manager
+                .get_session_connection(&session_id)
+                .await?;
+            let conn = guard
+                .connection()
+                .ok_or_else(|| anyhow::anyhow!("Session connection not found"))?;
+            plugin
+                .list_foreign_keys(conn, database, schema, table)
+                .await
+                .map_err(|e| anyhow::anyhow!("{}", e))
+        }
+        .await;
+
+        self.finish_direct_metadata_session(&session_id, result)
+            .await
+    }
+
+    /// 导出一张表的建表 DDL——统一入口，与 `list_*_direct` 同构。
+    ///
+    /// DDL 由插件/驱动自己生成（服务器官方 `SHOW CREATE` / `DBMS_METADATA` /
+    /// catalog 原文等）。宿主不做共享兑底拼装：拼出来的结构会丢自增、精度等
+    /// 方言细节，错结构比报错更糟。
+    pub async fn export_table_ddl_direct(
+        &self,
+        connection_id: &str,
+        database: &str,
+        schema: Option<String>,
+        table: &str,
+    ) -> anyhow::Result<String> {
+        require_tokio_runtime("database metadata query")?;
+        let config = self
+            .get_config(connection_id)
+            .ok_or_else(|| anyhow::anyhow!("Connection not found: {}", connection_id))?;
+        let mut config = config.clone();
+        if config.database_type != DatabaseType::Oracle {
+            config.database = Some(database.to_string());
+        }
+
+        let plugin = self.get_plugin(&config.database_type)?;
+        let session_id = self
+            .connection_manager
+            .create_session(config, &self.db_manager)
+            .await?;
+
+        let result = async {
+            let mut guard = self
+                .connection_manager
+                .get_session_connection(&session_id)
+                .await?;
+            let conn = guard
+                .connection()
+                .ok_or_else(|| anyhow::anyhow!("Session connection not found"))?;
+            plugin
+                .export_table_create_sql(conn, database, schema.as_deref(), table)
+                .await
+                .map_err(|e| anyhow::anyhow!("{}", e))
+        }
+        .await;
+
+        self.finish_direct_metadata_session(&session_id, result)
+            .await
+    }
+
+    /// Loads schema-compare metadata using one session and one connection.
+    pub async fn load_table_metadata_direct(
+        &self,
+        request: crate::types::DirectTableMetadataRequest,
+    ) -> anyhow::Result<crate::types::DirectTableMetadata> {
+        require_tokio_runtime("database metadata query")?;
+        let mut config = self
+            .get_config(&request.connection_id)
+            .ok_or_else(|| anyhow::anyhow!("Connection not found: {}", request.connection_id))?
+            .clone();
+        if config.database_type != DatabaseType::Oracle {
+            config.database = Some(request.database.clone());
+        }
+        let plugin = self.get_plugin(&config.database_type)?;
+        let session_id = self
+            .connection_manager
+            .create_session(config, &self.db_manager)
+            .await?;
+        let result = self
+            .query_table_metadata_session(&session_id, plugin.as_ref(), &request)
+            .await;
+        self.finish_direct_metadata_session(&session_id, result)
+            .await
+    }
+
+    async fn query_table_metadata_session(
+        &self,
+        session_id: &str,
+        plugin: &dyn DatabasePlugin,
+        request: &crate::types::DirectTableMetadataRequest,
+    ) -> anyhow::Result<crate::types::DirectTableMetadata> {
+        let mut guard = self
+            .connection_manager
+            .get_session_connection(session_id)
+            .await?;
+        let connection = guard
+            .connection()
+            .ok_or_else(|| anyhow::anyhow!("Session connection not found"))?;
+        let columns = plugin
+            .list_columns(
+                connection,
+                &request.database,
+                request.schema.clone(),
+                &request.table,
+            )
+            .await?;
+        if !request.include_table_metadata {
+            return Ok(crate::types::DirectTableMetadata {
+                columns,
+                ..Default::default()
+            });
+        }
+        let indexes = plugin
+            .list_indexes(
+                connection,
+                &request.database,
+                request.schema.clone(),
+                &request.table,
+            )
+            .await?;
+        let foreign_keys = plugin
+            .list_foreign_keys(
+                connection,
+                &request.database,
+                request.schema.clone(),
+                &request.table,
+            )
+            .await?;
+        Ok(crate::types::DirectTableMetadata {
+            columns,
+            indexes,
+            foreign_keys,
+        })
+    }
+
+    /// Pure async version of `list_functions_in_schema` — skips all metadata
+    /// cache reads and writes.
+    pub async fn list_functions_in_schema_direct(
+        &self,
+        connection_id: &str,
+        database: &str,
+        schema: Option<String>,
+    ) -> anyhow::Result<Vec<crate::types::FunctionInfo>> {
+        self.list_routines_in_schema_direct(
+            connection_id,
+            database,
+            schema,
+            RoutineListKind::Function,
+            false,
+        )
+        .await
+    }
+
+    /// 架构比较用：函数列表带上完整定义。
+    ///
+    /// PostgreSQL 的常规列表不再取 `pg_get_functiondef`（大 schema 上会拖慢加载，
+    /// 见 issue #33），比较需要定义时走这个方法。
+    pub async fn list_functions_in_schema_for_compare_direct(
+        &self,
+        connection_id: &str,
+        database: &str,
+        schema: Option<String>,
+    ) -> anyhow::Result<Vec<crate::types::FunctionInfo>> {
+        self.list_routines_in_schema_direct(
+            connection_id,
+            database,
+            schema,
+            RoutineListKind::Function,
+            true,
+        )
+        .await
+    }
+
+    /// Pure async version of `list_procedures_in_schema` — skips all metadata
+    /// cache reads and writes.
+    pub async fn list_procedures_in_schema_direct(
+        &self,
+        connection_id: &str,
+        database: &str,
+        schema: Option<String>,
+    ) -> anyhow::Result<Vec<crate::types::FunctionInfo>> {
+        self.list_routines_in_schema_direct(
+            connection_id,
+            database,
+            schema,
+            RoutineListKind::Procedure,
+            false,
+        )
+        .await
+    }
+
+    /// 架构比较用：存储过程列表带上完整定义，语义同
+    /// [`Self::list_functions_in_schema_for_compare_direct`]。
+    pub async fn list_procedures_in_schema_for_compare_direct(
+        &self,
+        connection_id: &str,
+        database: &str,
+        schema: Option<String>,
+    ) -> anyhow::Result<Vec<crate::types::FunctionInfo>> {
+        self.list_routines_in_schema_direct(
+            connection_id,
+            database,
+            schema,
+            RoutineListKind::Procedure,
+            true,
+        )
+        .await
+    }
+
+    async fn list_routines_in_schema_direct(
+        &self,
+        connection_id: &str,
+        database: &str,
+        schema: Option<String>,
+        kind: RoutineListKind,
+        include_definitions: bool,
+    ) -> anyhow::Result<Vec<crate::types::FunctionInfo>> {
+        require_tokio_runtime("database metadata query")?;
+        let config = self
+            .get_config(connection_id)
+            .ok_or_else(|| anyhow::anyhow!("Connection not found: {}", connection_id))?;
+        let mut config = config.clone();
+        if config.database_type != DatabaseType::Oracle {
+            config.database = Some(database.to_string());
+        }
+
+        let plugin = self.get_plugin(&config.database_type)?;
+        let session_id = self
+            .connection_manager
+            .create_session(config, &self.db_manager)
+            .await?;
+
+        let result = async {
+            let mut guard = self
+                .connection_manager
+                .get_session_connection(&session_id)
+                .await?;
+            let conn = guard
+                .connection()
+                .ok_or_else(|| anyhow::anyhow!("Session connection not found"))?;
+            match (kind, include_definitions) {
+                (RoutineListKind::Function, false) => plugin
+                    .list_functions_in_schema(conn, database, schema)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{}", e)),
+                (RoutineListKind::Function, true) => plugin
+                    .list_functions_for_compare(conn, database, schema)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{}", e)),
+                (RoutineListKind::Procedure, false) => plugin
+                    .list_procedures_in_schema(conn, database, schema)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{}", e)),
+                (RoutineListKind::Procedure, true) => plugin
+                    .list_procedures_for_compare(conn, database, schema)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{}", e)),
+            }
+        }
+        .await;
+
+        self.finish_direct_metadata_session(&session_id, result)
+            .await
+    }
+
+    /// Pure async version of `list_triggers_in_schema` — skips all metadata
+    /// cache reads and writes.
+    pub async fn list_triggers_in_schema_direct(
+        &self,
+        connection_id: &str,
+        database: &str,
+        schema: Option<String>,
+    ) -> anyhow::Result<Vec<crate::types::TriggerInfo>> {
+        require_tokio_runtime("database metadata query")?;
+        let config = self
+            .get_config(connection_id)
+            .ok_or_else(|| anyhow::anyhow!("Connection not found: {}", connection_id))?;
+        let mut config = config.clone();
+        if config.database_type != DatabaseType::Oracle {
+            config.database = Some(database.to_string());
+        }
+
+        let plugin = self.get_plugin(&config.database_type)?;
+        let session_id = self
+            .connection_manager
+            .create_session(config, &self.db_manager)
+            .await?;
+
+        let result = async {
+            let mut guard = self
+                .connection_manager
+                .get_session_connection(&session_id)
+                .await?;
+            let conn = guard
+                .connection()
+                .ok_or_else(|| anyhow::anyhow!("Session connection not found"))?;
+            plugin
+                .list_triggers_in_schema(conn, database, schema)
+                .await
+                .map_err(|e| anyhow::anyhow!("{}", e))
+        }
+        .await;
+
+        self.finish_direct_metadata_session(&session_id, result)
+            .await
     }
 
     /// Pure async SQL execution version — can be called from any tokio context
@@ -2998,6 +4435,7 @@ impl GlobalDbState {
         schema: Option<String>,
         opts: Option<ExecOptions>,
     ) -> anyhow::Result<Vec<SqlResult>> {
+        require_tokio_runtime("database script execution")?;
         let mut config = self
             .get_config(connection_id)
             .ok_or_else(|| anyhow::anyhow!("Connection not found: {}", connection_id))?
@@ -3016,7 +4454,7 @@ impl GlobalDbState {
             .create_session(config, &self.db_manager)
             .await?;
 
-        let result = {
+        let result = async {
             let mut guard = self
                 .connection_manager
                 .get_session_connection(&session_id)
@@ -3033,10 +4471,12 @@ impl GlobalDbState {
 
             conn.execute(plugin.as_ref(), script, opts.unwrap_or_default())
                 .await
-        };
+                .map_err(|e| anyhow::anyhow!("{}", e))
+        }
+        .await;
 
-        self.connection_manager.close_session(&session_id).await?;
-        result.map_err(|e| anyhow::anyhow!("{}", e))
+        self.finish_direct_metadata_session(&session_id, result)
+            .await
     }
 
     /// 获取数据库的比较能力
@@ -3074,7 +4514,6 @@ mod tests {
     use crate::types::*;
     use crate::{DatabaseOperationRequest, ExportProgressSender, ImportProgressSender};
     use async_trait::async_trait;
-    use gpui::TestAppContext;
     use one_core::storage::DatabaseType;
     use sqlparser::dialect::{Dialect, GenericDialect};
     use std::path::PathBuf;
@@ -3098,8 +4537,15 @@ mod tests {
         disconnect_count: Arc<AtomicUsize>,
         executed_sql: Option<Arc<StdMutex<Vec<String>>>>,
         switched_schemas: Option<Arc<StdMutex<Vec<String>>>>,
+        execution_started: Option<Arc<AtomicBool>>,
+        execution_dropped: Option<Arc<AtomicBool>>,
         streaming_started: Option<Arc<AtomicBool>>,
         streaming_dropped: Option<Arc<AtomicBool>>,
+        streaming_results: Option<Vec<SqlResult>>,
+        /// 模拟空闲期被中间设备丢弃的 TCP 连接：任何网络调用永远挂起。
+        dead_socket: bool,
+        /// 模拟驱动本地判死（`connection_closed_locally` 返回 Some(true)）。
+        locally_closed: bool,
     }
 
     impl MockConnection {
@@ -3110,8 +4556,13 @@ mod tests {
                 disconnect_count: Arc::new(AtomicUsize::new(0)),
                 executed_sql: None,
                 switched_schemas: None,
+                execution_started: None,
+                execution_dropped: None,
                 streaming_started: None,
                 streaming_dropped: None,
+                streaming_results: None,
+                dead_socket: false,
+                locally_closed: false,
             }
         }
 
@@ -3126,8 +4577,30 @@ mod tests {
                 disconnect_count,
                 executed_sql: None,
                 switched_schemas: None,
+                execution_started: None,
+                execution_dropped: None,
                 streaming_started: None,
                 streaming_dropped: None,
+                streaming_results: None,
+                dead_socket: false,
+                locally_closed: false,
+            }
+        }
+
+        fn with_dead_socket(config: DbConnectionConfig) -> Self {
+            Self {
+                dead_socket: true,
+                ..Self::new(config, true)
+            }
+        }
+
+        /// 模拟驱动本地判死：任何执行都返回裸 `connection closed`（读取侧无法
+        /// 区分是否已发出），但 `connection_closed_locally` 能探出连接已死。
+        fn with_locally_closed(config: DbConnectionConfig) -> Self {
+            Self {
+                healthy: false,
+                locally_closed: true,
+                ..Self::new(config, true)
             }
         }
 
@@ -3141,8 +4614,13 @@ mod tests {
                 disconnect_count: Arc::new(AtomicUsize::new(0)),
                 executed_sql: Some(executed_sql),
                 switched_schemas: None,
+                execution_started: None,
+                execution_dropped: None,
                 streaming_started: None,
                 streaming_dropped: None,
+                streaming_results: None,
+                dead_socket: false,
+                locally_closed: false,
             }
         }
 
@@ -3156,8 +4634,35 @@ mod tests {
                 disconnect_count: Arc::new(AtomicUsize::new(0)),
                 executed_sql: None,
                 switched_schemas: Some(switched_schemas),
+                execution_started: None,
+                execution_dropped: None,
                 streaming_started: None,
                 streaming_dropped: None,
+                streaming_results: None,
+                dead_socket: false,
+                locally_closed: false,
+            }
+        }
+
+        fn with_blocking_execution(
+            config: DbConnectionConfig,
+            disconnect_count: Arc<AtomicUsize>,
+            execution_started: Arc<AtomicBool>,
+            execution_dropped: Arc<AtomicBool>,
+        ) -> Self {
+            Self {
+                config,
+                healthy: true,
+                disconnect_count,
+                executed_sql: None,
+                switched_schemas: None,
+                execution_started: Some(execution_started),
+                execution_dropped: Some(execution_dropped),
+                streaming_started: None,
+                streaming_dropped: None,
+                streaming_results: None,
+                dead_socket: false,
+                locally_closed: false,
             }
         }
 
@@ -3173,8 +4678,33 @@ mod tests {
                 disconnect_count,
                 executed_sql: None,
                 switched_schemas: None,
+                execution_started: None,
+                execution_dropped: None,
                 streaming_started: Some(streaming_started),
                 streaming_dropped: Some(streaming_dropped),
+                streaming_results: None,
+                dead_socket: false,
+                locally_closed: false,
+            }
+        }
+
+        fn with_streaming_results(
+            config: DbConnectionConfig,
+            streaming_results: Vec<SqlResult>,
+        ) -> Self {
+            Self {
+                config,
+                healthy: true,
+                disconnect_count: Arc::new(AtomicUsize::new(0)),
+                executed_sql: None,
+                switched_schemas: None,
+                execution_started: None,
+                execution_dropped: None,
+                streaming_started: None,
+                streaming_dropped: None,
+                streaming_results: Some(streaming_results),
+                dead_socket: false,
+                locally_closed: false,
             }
         }
     }
@@ -3185,6 +4715,10 @@ mod tests {
         active_opens: Arc<AtomicUsize>,
         max_active_opens: Arc<AtomicUsize>,
         open_started: Arc<tokio::sync::Notify>,
+        created_configs: Option<Arc<StdMutex<Vec<DbConnectionConfig>>>>,
+        metadata_calls: Option<Arc<StdMutex<Vec<&'static str>>>>,
+        /// 前 N 次 create_connection 返回本地判死的死连接。
+        dead_opens: Option<Arc<AtomicUsize>>,
     }
 
     impl SlowOpenPlugin {
@@ -3220,6 +4754,47 @@ mod tests {
                 active_opens,
                 max_active_opens,
                 open_started,
+                created_configs: None,
+                metadata_calls: None,
+                dead_opens: None,
+            }
+        }
+
+        fn recording_postgres(created_configs: Arc<StdMutex<Vec<DbConnectionConfig>>>) -> Self {
+            let mut plugin = Self::with_lifecycle(
+                DatabaseType::PostgreSQL,
+                ConnectionLifecycle::default(),
+                Arc::new(AtomicUsize::new(0)),
+                Arc::new(AtomicUsize::new(0)),
+                Arc::new(tokio::sync::Notify::new()),
+            );
+            plugin.created_configs = Some(created_configs);
+            plugin
+        }
+
+        /// 首次建连返回驱动本地判死的死连接，重连后远回活连接：
+        /// 验证 `execute_session` 的前置探测 + 就地重连重放。
+        fn reconnecting_postgres(
+            created_configs: Arc<StdMutex<Vec<DbConnectionConfig>>>,
+            dead_opens: Arc<AtomicUsize>,
+        ) -> Self {
+            let mut plugin = Self::recording_postgres(created_configs);
+            plugin.dead_opens = Some(dead_opens);
+            plugin
+        }
+
+        fn recording_table_metadata(
+            created_configs: Arc<StdMutex<Vec<DbConnectionConfig>>>,
+            metadata_calls: Arc<StdMutex<Vec<&'static str>>>,
+        ) -> Self {
+            let mut plugin = Self::recording_postgres(created_configs);
+            plugin.metadata_calls = Some(metadata_calls);
+            plugin
+        }
+
+        fn record_metadata_call(&self, operation: &'static str) {
+            if let Some(calls) = &self.metadata_calls {
+                calls.lock().unwrap().push(operation);
             }
         }
     }
@@ -3238,10 +4813,18 @@ mod tests {
             &self,
             config: DbConnectionConfig,
         ) -> Result<Box<dyn DbConnection + Send + Sync>, DbError> {
+            if let Some(created_configs) = &self.created_configs {
+                created_configs.lock().unwrap().push(config.clone());
+            }
+            if let Some(dead_opens) = &self.dead_opens {
+                if dead_opens.fetch_sub(1, Ordering::SeqCst) > 0 {
+                    return Ok(Box::new(MockConnection::with_locally_closed(config)));
+                }
+            }
             let active = self.active_opens.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_active_opens.fetch_max(active, Ordering::SeqCst);
             self.open_started.notify_waiters();
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            sleep(Duration::from_millis(100)).await;
             self.active_opens.fetch_sub(1, Ordering::SeqCst);
             Ok(Box::new(MockConnection::new(config, true)))
         }
@@ -3300,6 +4883,7 @@ mod tests {
             _schema: Option<String>,
             _table: &str,
         ) -> anyhow::Result<Vec<ColumnInfo>> {
+            self.record_metadata_call("columns");
             Ok(Vec::new())
         }
 
@@ -3320,6 +4904,18 @@ mod tests {
             _schema: Option<String>,
             _table: &str,
         ) -> anyhow::Result<Vec<IndexInfo>> {
+            self.record_metadata_call("indexes");
+            Ok(Vec::new())
+        }
+
+        async fn list_foreign_keys(
+            &self,
+            _connection: &dyn DbConnection,
+            _database: &str,
+            _schema: Option<String>,
+            _table: &str,
+        ) -> anyhow::Result<Vec<ForeignKeyDefinition>> {
+            self.record_metadata_call("foreign_keys");
             Ok(Vec::new())
         }
 
@@ -3511,6 +5107,12 @@ mod tests {
             &self.config
         }
 
+        /// 模拟驱动本地判死：探活接口能确认连接已死，但执行后的错误文案
+        /// 只是裸 `connection closed`（无法区分是否已发出）。
+        fn connection_closed_locally(&self) -> Option<bool> {
+            Some(self.locally_closed)
+        }
+
         fn set_config_database(&mut self, database: Option<String>) {
             self.config.database = database;
         }
@@ -3520,6 +5122,10 @@ mod tests {
         }
 
         async fn disconnect(&mut self) -> Result<(), DbError> {
+            if self.dead_socket {
+                std::future::pending::<()>().await;
+                unreachable!("dead socket disconnect must be timed out by the caller");
+            }
             self.disconnect_count.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
@@ -3530,8 +5136,24 @@ mod tests {
             script: &str,
             _options: ExecOptions,
         ) -> Result<Vec<SqlResult>, DbError> {
+            if let (Some(execution_started), Some(execution_dropped)) =
+                (&self.execution_started, &self.execution_dropped)
+            {
+                let _drop_marker = StreamingDropMarker(execution_dropped.clone());
+                execution_started.store(true, Ordering::SeqCst);
+                std::future::pending::<()>().await;
+                unreachable!("blocking execution mock must be cancelled");
+            }
             if let Some(executed_sql) = &self.executed_sql {
                 executed_sql.lock().unwrap().push(script.to_string());
+            }
+            if !self.healthy {
+                // 死连接：PG/MySQL 都把断连包成 Ok(Error{...})，裸文案无法
+                // 区分语句是否已发出。
+                return Ok(vec![SqlResult::Error(SqlErrorInfo {
+                    sql: script.to_string(),
+                    message: "connection closed".to_string(),
+                })]);
             }
             Ok(vec![SqlResult::Exec(ExecResult {
                 sql: script.to_string(),
@@ -3542,6 +5164,10 @@ mod tests {
         }
 
         async fn query(&self, query: &str) -> Result<SqlResult, DbError> {
+            if self.dead_socket {
+                std::future::pending::<()>().await;
+                unreachable!("dead socket query must be timed out by the caller");
+            }
             if self.healthy {
                 Ok(SqlResult::Exec(ExecResult {
                     sql: query.to_string(),
@@ -3579,6 +5205,20 @@ mod tests {
             _options: ExecOptions,
             sender: mpsc::Sender<StreamingProgress>,
         ) -> Result<(), DbError> {
+            if let Some(results) = &self.streaming_results {
+                let total = results.len();
+                for (index, result) in results.iter().cloned().enumerate() {
+                    if sender
+                        .send(StreamingProgress::new(index + 1, total, result))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                return Ok(());
+            }
+
             if let (Some(streaming_started), Some(streaming_dropped)) =
                 (&self.streaming_started, &self.streaming_dropped)
             {
@@ -3588,19 +5228,21 @@ mod tests {
                 unreachable!("blocking streaming mock must be cancelled");
             }
 
-            let SqlSource::Script(sql) = source else {
-                return Ok(());
+            let (sql, is_file) = match source {
+                SqlSource::Script(sql) => (sql, false),
+                SqlSource::File(_) => ("CREATE TABLE widgets (id INT)".to_string(), true),
             };
-            let progress = StreamingProgress::new(
-                1,
-                1,
-                SqlResult::Exec(ExecResult {
-                    sql,
-                    rows_affected: 0,
-                    elapsed_ms: 0,
-                    message: None,
-                }),
-            );
+            let result = SqlResult::Exec(ExecResult {
+                sql,
+                rows_affected: 0,
+                elapsed_ms: 0,
+                message: None,
+            });
+            let progress = if is_file {
+                StreamingProgress::with_file_progress(1, result, 1, 1)
+            } else {
+                StreamingProgress::new(1, 1, result)
+            };
             let _ = sender.send(progress).await;
             Ok(())
         }
@@ -3620,6 +5262,7 @@ mod tests {
             sid: None,
             workspace_id: None,
             proxy: None,
+            credential_reference: None,
             extra_params: Default::default(),
         }
     }
@@ -3630,9 +5273,22 @@ mod tests {
         config: DbConnectionConfig,
     }
 
-    fn setup_streaming_cache_test(
-        cx: &mut TestAppContext,
+    /// Streaming cache tests run on a plain Tokio runtime instead of the
+    /// deterministic GPUI test scheduler: the production path hands the request
+    /// to Tokio and waits for its join handle on the GPUI background executor,
+    /// so a worker thread completes the request and wakes that executor, which
+    /// the test scheduler reports as non-deterministic activity. Building the
+    /// request directly keeps the cache assertions deterministic.
+    async fn setup_streaming_cache_test(connection_id: &str) -> StreamingCacheTestContext {
+        setup_streaming_cache_test_with_connection(connection_id, |config| {
+            MockConnection::new(config, true)
+        })
+        .await
+    }
+
+    async fn setup_streaming_cache_test_with_connection(
         connection_id: &str,
+        build_connection: impl FnOnce(DbConnectionConfig) -> MockConnection,
     ) -> StreamingCacheTestContext {
         let cache = GlobalNodeCache::with_config(crate::metadata_cache::MetadataCacheConfig {
             enable_file_cache: false,
@@ -3643,38 +5299,23 @@ mod tests {
         let config = test_config(connection_id);
         state.register_connection(config.clone());
 
-        let runtime = cx.update(|cx| {
-            one_core::gpui_tokio::init(cx);
-            cx.set_global(cache.clone());
-            cx.set_global(state.clone());
-            Tokio::handle(cx)
-        });
+        let session = ConnectionSession::new(
+            Box::new(build_connection(config.clone())),
+            format!("{}:session:1", config.id),
+            false,
+        );
+        state
+            .connection_manager
+            .sessions
+            .write()
+            .await
+            .entry(config.id.clone())
+            .or_default()
+            .push(Arc::new(session));
 
-        let session_state = state.clone();
-        let session_config = config.clone();
-        runtime.block_on(async move {
-            let session = ConnectionSession::new(
-                Box::new(MockConnection::new(session_config.clone(), true)),
-                format!("{}:session:1", session_config.id),
-                false,
-            );
-            session_state
-                .connection_manager
-                .sessions
-                .write()
-                .await
-                .entry(session_config.id.clone())
-                .or_default()
-                .push(session);
-        });
-
-        let cache_for_setup = cache.clone();
-        let connection_id = connection_id.to_string();
-        runtime.block_on(async move {
-            cache_for_setup
-                .cache_tables(&connection_id, "postgres", Some("public"), Vec::new())
-                .await;
-        });
+        cache
+            .cache_tables(connection_id, "postgres", Some("public"), Vec::new())
+            .await;
 
         StreamingCacheTestContext {
             state,
@@ -3683,37 +5324,41 @@ mod tests {
         }
     }
 
-    async fn run_streaming_source(
-        cx: &mut TestAppContext,
+    async fn run_streaming_source(test: &StreamingCacheTestContext, source: SqlSource) -> bool {
+        run_streaming_source_with_options(test, source, None).await
+    }
+
+    /// Mirrors `GlobalDbState::execute_streaming_cancellable` without the GPUI
+    /// layer: same request fields, same progress channel, same Tokio runtime.
+    async fn run_streaming_source_with_options(
         test: &StreamingCacheTestContext,
         source: SqlSource,
+        options: Option<ExecOptions>,
     ) -> bool {
-        let state = test.state.clone();
-        let connection_id = test.config.id.clone();
-        let mut progress = cx
-            .spawn(move |mut cx| async move {
-                state
-                    .execute_streaming(
-                        &mut cx,
-                        connection_id,
-                        source,
-                        Some("postgres".to_string()),
-                        Some("public".to_string()),
-                        None,
-                    )
-                    .unwrap()
-            })
-            .await;
-        let runtime = cx.update(|cx| Tokio::handle(cx));
-        let cache = test.cache.clone();
-        let connection_id = test.config.id.clone();
-        runtime.block_on(async move {
-            while progress.recv().await.is_some() {}
-            cache
-                .get_tables(&connection_id, "postgres", Some("public"))
-                .await
-                .is_some()
-        })
+        let invalidation_source = source.clone();
+        let opts = streaming_exec_opts(&source, options);
+        let (tx, mut progress) = mpsc::channel::<StreamingProgress>(100);
+        let request = StreamingExecutionRequest {
+            state: test.state.clone(),
+            config: test.config.clone(),
+            source: Some(source),
+            invalidation_source,
+            schema: Some("public".to_string()),
+            opts,
+            tx,
+            cache: Some(test.cache.clone()),
+            cancellation: CancellationToken::new(),
+        };
+        let execution = tokio::spawn(request.run());
+        while progress.recv().await.is_some() {}
+        execution
+            .await
+            .expect("streaming execution task must not panic");
+
+        test.cache
+            .get_tables(&test.config.id, "postgres", Some("public"))
+            .await
+            .is_some()
     }
 
     #[test]
@@ -3787,7 +5432,7 @@ mod tests {
             .to_string();
         config.database = Some("main".to_string());
 
-        let plugin = ExternalDatabasePlugin::with_registry(crate::ipc::IpcDriverRegistry::empty());
+        let plugin = ExternalDatabasePlugin::with_registry(IpcDriverRegistry::empty());
 
         let error = plugin.test_connection(config).await.unwrap_err();
 
@@ -3886,11 +5531,123 @@ mod tests {
         assert_eq!(Some("postgres".to_string()), summaries[0].database);
     }
 
-    #[gpui::test]
-    async fn streaming_ddl_invalidates_cached_schema_metadata(cx: &mut TestAppContext) {
-        let test = setup_streaming_cache_test(cx, "streaming-ddl-cache-test");
+    #[tokio::test]
+    async fn direct_table_metadata_uses_one_session_for_all_table_metadata() {
+        let created_configs = Arc::new(StdMutex::new(Vec::new()));
+        let metadata_calls = Arc::new(StdMutex::new(Vec::new()));
+        let mut state = GlobalDbState::new();
+        state.db_manager.postgresql = Arc::new(SlowOpenPlugin::recording_table_metadata(
+            created_configs.clone(),
+            metadata_calls.clone(),
+        ));
+        state.register_connection(test_config("direct-table-metadata"));
+
+        let metadata = state
+            .load_table_metadata_direct(DirectTableMetadataRequest {
+                connection_id: "direct-table-metadata".to_string(),
+                database: "app".to_string(),
+                schema: Some("public".to_string()),
+                table: "widgets".to_string(),
+                include_table_metadata: true,
+            })
+            .await
+            .unwrap();
+
+        assert!(metadata.columns.is_empty());
+        assert!(metadata.indexes.is_empty());
+        assert!(metadata.foreign_keys.is_empty());
+        assert_eq!(1, created_configs.lock().unwrap().len());
+        assert_eq!(
+            &["columns", "indexes", "foreign_keys"],
+            metadata_calls.lock().unwrap().as_slice()
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_view_metadata_skips_table_only_queries() {
+        let created_configs = Arc::new(StdMutex::new(Vec::new()));
+        let metadata_calls = Arc::new(StdMutex::new(Vec::new()));
+        let mut state = GlobalDbState::new();
+        state.db_manager.postgresql = Arc::new(SlowOpenPlugin::recording_table_metadata(
+            created_configs.clone(),
+            metadata_calls.clone(),
+        ));
+        state.register_connection(test_config("direct-view-metadata"));
+
+        state
+            .load_table_metadata_direct(DirectTableMetadataRequest {
+                connection_id: "direct-view-metadata".to_string(),
+                database: "app".to_string(),
+                schema: Some("public".to_string()),
+                table: "widget_view".to_string(),
+                include_table_metadata: false,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(1, created_configs.lock().unwrap().len());
+        assert_eq!(&["columns"], metadata_calls.lock().unwrap().as_slice());
+    }
+
+    #[test]
+    fn streaming_invalidation_is_conservative_only_when_execution_state_is_ambiguous() {
+        let script = SqlSource::Script("CREATE TABLE widgets (id INT)".to_string());
+        let file = SqlSource::File(PathBuf::from("streaming-cache-test.sql"));
+
+        assert!(!should_conservatively_invalidate_streaming(
+            &file,
+            false,
+            StreamingExecutionOutcome::Success,
+            false,
+        ));
+        assert!(should_conservatively_invalidate_streaming(
+            &file,
+            false,
+            StreamingExecutionOutcome::Success,
+            true,
+        ));
+        assert!(should_conservatively_invalidate_streaming(
+            &file,
+            false,
+            StreamingExecutionOutcome::Cancelled,
+            false,
+        ));
+        assert!(!should_conservatively_invalidate_streaming(
+            &script,
+            false,
+            StreamingExecutionOutcome::Error,
+            true,
+        ));
+        assert!(!should_conservatively_invalidate_streaming(
+            &script,
+            false,
+            StreamingExecutionOutcome::Cancelled,
+            true,
+        ));
+        assert!(!should_conservatively_invalidate_streaming(
+            &script,
+            true,
+            StreamingExecutionOutcome::Success,
+            true,
+        ));
+        assert!(should_conservatively_invalidate_streaming(
+            &script,
+            true,
+            StreamingExecutionOutcome::Error,
+            true,
+        ));
+        assert!(should_conservatively_invalidate_streaming(
+            &script,
+            true,
+            StreamingExecutionOutcome::Cancelled,
+            false,
+        ));
+    }
+
+    #[tokio::test]
+    async fn streaming_ddl_invalidates_cached_schema_metadata() {
+        let test = setup_streaming_cache_test("streaming-ddl-cache-test").await;
         let tables_cached = run_streaming_source(
-            cx,
             &test,
             SqlSource::Script("CREATE TABLE widgets (id INT)".to_string()),
         )
@@ -3902,11 +5659,11 @@ mod tests {
         );
     }
 
-    #[gpui::test]
-    async fn streaming_query_keeps_schema_metadata_cache(cx: &mut TestAppContext) {
-        let test = setup_streaming_cache_test(cx, "streaming-query-cache-test");
+    #[tokio::test]
+    async fn streaming_query_keeps_schema_metadata_cache() {
+        let test = setup_streaming_cache_test("streaming-query-cache-test").await;
         let tables_cached =
-            run_streaming_source(cx, &test, SqlSource::Script("SELECT 1".to_string())).await;
+            run_streaming_source(&test, SqlSource::Script("SELECT 1".to_string())).await;
 
         assert!(
             tables_cached,
@@ -3914,11 +5671,10 @@ mod tests {
         );
     }
 
-    #[gpui::test]
-    async fn streaming_file_conservatively_invalidates_connection_cache(cx: &mut TestAppContext) {
-        let test = setup_streaming_cache_test(cx, "streaming-file-cache-test");
+    #[tokio::test]
+    async fn streaming_file_conservatively_invalidates_connection_cache() {
+        let test = setup_streaming_cache_test("streaming-file-cache-test").await;
         let tables_cached = run_streaming_source(
-            cx,
             &test,
             SqlSource::File(PathBuf::from("streaming-cache-test.sql")),
         )
@@ -3927,6 +5683,113 @@ mod tests {
         assert!(
             !tables_cached,
             "SQL files may contain DDL, so connection metadata must be invalidated"
+        );
+    }
+
+    #[tokio::test]
+    async fn nontransactional_streaming_only_invalidates_confirmed_successful_ddl() {
+        let test = setup_streaming_cache_test_with_connection(
+            "streaming-partial-ddl-cache-test",
+            |config| {
+                MockConnection::with_streaming_results(
+                    config,
+                    vec![
+                        SqlResult::Exec(ExecResult {
+                            sql: "CREATE TABLE public.widgets (id INT)".to_string(),
+                            rows_affected: 0,
+                            elapsed_ms: 0,
+                            message: None,
+                        }),
+                        SqlResult::Error(SqlErrorInfo {
+                            sql: "CREATE TABLE audit.future_table (id INT)".to_string(),
+                            message: "simulated failure".to_string(),
+                        }),
+                    ],
+                )
+            },
+        )
+        .await;
+        test.cache
+            .cache_tables(&test.config.id, "postgres", Some("audit"), Vec::new())
+            .await;
+
+        let public_cached = run_streaming_source(
+            &test,
+            SqlSource::Script(
+                "CREATE TABLE public.widgets (id INT); \
+                 CREATE TABLE audit.future_table (id INT)"
+                    .to_string(),
+            ),
+        )
+        .await;
+
+        let audit_cached = test
+            .cache
+            .get_tables(&test.config.id, "postgres", Some("audit"))
+            .await
+            .is_some();
+
+        assert!(
+            !public_cached,
+            "confirmed successful DDL must invalidate its schema"
+        );
+        assert!(
+            audit_cached,
+            "failed or unexecuted DDL must not invalidate unrelated metadata"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_transactional_streaming_conservatively_invalidates_connection_cache() {
+        let test = setup_streaming_cache_test_with_connection(
+            "streaming-transaction-error-cache-test",
+            |config| {
+                MockConnection::with_streaming_results(
+                    config,
+                    vec![
+                        SqlResult::Exec(ExecResult {
+                            sql: "CREATE TABLE public.widgets (id INT)".to_string(),
+                            rows_affected: 0,
+                            elapsed_ms: 0,
+                            message: None,
+                        }),
+                        SqlResult::Error(SqlErrorInfo {
+                            sql: "CREATE TABLE audit.future_table (id INT)".to_string(),
+                            message: "simulated failure".to_string(),
+                        }),
+                    ],
+                )
+            },
+        )
+        .await;
+        test.cache
+            .cache_tables(&test.config.id, "postgres", Some("audit"), Vec::new())
+            .await;
+
+        let public_cached = run_streaming_source_with_options(
+            &test,
+            SqlSource::Script(
+                "CREATE TABLE public.widgets (id INT); \
+                 CREATE TABLE audit.future_table (id INT)"
+                    .to_string(),
+            ),
+            Some(ExecOptions {
+                transactional: true,
+                ..Default::default()
+            }),
+        )
+        .await;
+
+        let audit_cached = test
+            .cache
+            .get_tables(&test.config.id, "postgres", Some("audit"))
+            .await
+            .is_some();
+
+        assert!(!public_cached);
+        assert!(
+            !audit_cached,
+            "a failed transaction after successful progress has an ambiguous final state"
         );
     }
 
@@ -3956,21 +5819,20 @@ mod tests {
             .await
             .entry(config.id.clone())
             .or_default()
-            .push(session);
+            .push(Arc::new(session));
 
         let cancellation = CancellationToken::new();
         let (tx, mut progress) = mpsc::channel(1);
+        let source = SqlSource::Script("SELECT pg_sleep(60)".to_string());
         let request = StreamingExecutionRequest {
             state: state.clone(),
             config: config.clone(),
-            source: Some(SqlSource::Script("SELECT pg_sleep(60)".to_string())),
+            source: Some(source.clone()),
+            invalidation_source: source,
             schema: Some("public".to_string()),
             opts: ExecOptions::default(),
             tx,
             cache: None,
-            cache_invalidation: StreamingCacheInvalidation::Script(
-                "SELECT pg_sleep(60)".to_string(),
-            ),
             cancellation: cancellation.clone(),
         };
         let execution = tokio::spawn(request.run());
@@ -4019,7 +5881,7 @@ mod tests {
         let config = test_config("conn1");
         let session_id = "conn1:session:test".to_string();
         let executed_sql = Arc::new(StdMutex::new(Vec::new()));
-        let mut session = ConnectionSession::new(
+        let session = ConnectionSession::new(
             Box::new(MockConnection::with_executed_sql(
                 config.clone(),
                 executed_sql.clone(),
@@ -4035,7 +5897,7 @@ mod tests {
             .await
             .entry(config.id.clone())
             .or_default()
-            .push(session);
+            .push(Arc::new(session));
 
         let result = state
             .execute_session(session_id.clone(), "select 1".to_string(), None)
@@ -4053,13 +5915,563 @@ mod tests {
         );
     }
 
+    async fn insert_test_session(
+        manager: &ConnectionManager,
+        config: &DbConnectionConfig,
+        session_id: &str,
+        connection: MockConnection,
+    ) {
+        manager
+            .sessions
+            .write()
+            .await
+            .entry(config.id.clone())
+            .or_default()
+            .push(Arc::new(ConnectionSession::new(
+                Box::new(connection),
+                session_id.to_string(),
+                false,
+            )));
+    }
+
+    /// 一个 session 正在执行时，另一个 session 仍必须能拿到自己的连接。
+    /// 历史行为是整张会话表被写锁占住，导致 A 页签执行时 B 页签（哪怕连的是
+    /// 另一台库）完全无法执行。
+    #[tokio::test]
+    async fn session_connection_guards_do_not_serialize_different_sessions() {
+        let manager = ConnectionManager::new();
+        let first = test_config("session-lock-first");
+        let second = test_config("session-lock-second");
+        let first_id = "session-lock-first:session:1";
+        let second_id = "session-lock-second:session:1";
+
+        insert_test_session(
+            &manager,
+            &first,
+            first_id,
+            MockConnection::new(first.clone(), true),
+        )
+        .await;
+        insert_test_session(
+            &manager,
+            &second,
+            second_id,
+            MockConnection::new(second.clone(), true),
+        )
+        .await;
+
+        let mut first_guard = manager.get_session_connection(first_id).await.unwrap();
+        assert!(first_guard.connection().is_some());
+
+        let mut second_guard = tokio::time::timeout(
+            Duration::from_millis(200),
+            manager.get_session_connection(second_id),
+        )
+        .await
+        .expect("another session must not wait for the first session's statement")
+        .expect("second session should be found");
+        assert!(second_guard.connection().is_some());
+
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(200),
+                manager.get_session_connection(first_id),
+            )
+            .await
+            .is_err(),
+            "the same session must stay exclusive while a statement runs"
+        );
+    }
+
+    /// 页签 A 的长查询不得阻塞页签 B 的执行（端到端版本）。
+    #[tokio::test]
+    async fn executing_on_one_session_does_not_block_another_session() {
+        let state = GlobalDbState::new();
+        let blocked = test_config("blocked-conn");
+        let free = test_config("free-conn");
+        let blocked_id = "blocked-conn:session:1";
+        let free_id = "free-conn:session:1";
+
+        let execution_started = Arc::new(AtomicBool::new(false));
+        let execution_dropped = Arc::new(AtomicBool::new(false));
+        let executed_sql = Arc::new(StdMutex::new(Vec::new()));
+
+        state
+            .connection_manager
+            .sessions
+            .write()
+            .await
+            .entry(blocked.id.clone())
+            .or_default()
+            .push(Arc::new(ConnectionSession::new(
+                Box::new(MockConnection::with_blocking_execution(
+                    blocked.clone(),
+                    Arc::new(AtomicUsize::new(0)),
+                    execution_started.clone(),
+                    execution_dropped.clone(),
+                )),
+                blocked_id.to_string(),
+                false,
+            )));
+        state
+            .connection_manager
+            .sessions
+            .write()
+            .await
+            .entry(free.id.clone())
+            .or_default()
+            .push(Arc::new(ConnectionSession::new(
+                Box::new(MockConnection::with_executed_sql(
+                    free.clone(),
+                    executed_sql.clone(),
+                )),
+                free_id.to_string(),
+                false,
+            )));
+
+        let blocked_state = state.clone();
+        let blocked_execution = tokio::spawn(async move {
+            blocked_state
+                .execute_session(
+                    blocked_id.to_string(),
+                    "SELECT pg_sleep(60)".to_string(),
+                    None,
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !execution_started.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("blocked session execution should start");
+
+        let result = tokio::time::timeout(
+            Duration::from_millis(500),
+            state.execute_session(free_id.to_string(), "select 1".to_string(), None),
+        )
+        .await
+        .expect("a statement on another session must run while the first one is executing")
+        .expect("second session execution should succeed");
+        assert_eq!(1, result.len());
+        assert_eq!(vec!["select 1".to_string()], *executed_sql.lock().unwrap());
+
+        blocked_execution.abort();
+        assert!(blocked_execution.await.unwrap_err().is_cancelled());
+        assert!(execution_dropped.load(Ordering::SeqCst));
+    }
+
+    /// 一个语句的释放不能清掉下一条语句对同一个 session 的占用。
+    /// 占用必须按计数维护：释放与下一次获取会交错，布尔量会把正在执行的
+    /// session 记为空闲，进而被清理任务回收。
+    #[tokio::test]
+    async fn overlapping_release_keeps_the_next_statement_claim() {
+        let session = ConnectionSession::new(
+            Box::new(MockConnection::new(test_config("claim"), true)),
+            "claim:session:1".to_string(),
+            false,
+        );
+
+        session.mark_in_use();
+        session.mark_in_use();
+        session.release();
+        assert!(
+            session.in_use(),
+            "finishing the first statement must not clear the claim of the next one"
+        );
+
+        session.release();
+        assert!(!session.in_use());
+    }
+
+    /// 一次语句只占用一个单位：取连接时占用，释放后退回空闲并重新可回收。
+    #[tokio::test]
+    async fn a_statement_claims_and_releases_a_session_exactly_once() {
+        let manager = ConnectionManager::new();
+        let config = test_config("balanced-claim");
+        let session_id = "balanced-claim:session:1";
+        let session = Arc::new(ConnectionSession::new(
+            Box::new(MockConnection::new(config.clone(), true)),
+            session_id.to_string(),
+            false,
+        ));
+        manager
+            .sessions
+            .write()
+            .await
+            .entry(config.id.clone())
+            .or_default()
+            .push(Arc::clone(&session));
+
+        let guard = manager.get_session_connection(session_id).await.unwrap();
+        assert!(session.in_use());
+        drop(guard);
+        manager.release_session(session_id).await.unwrap();
+
+        assert!(
+            !session.in_use(),
+            "a released session must go back to idle so it can be reused"
+        );
+        assert!(
+            session.is_expired(Duration::ZERO),
+            "a released session must be eligible for idle cleanup"
+        );
+
+        // 复用成功后再走一遍语句的占用/释放，占用计数必须重新回到 0。
+        let acquired = manager.try_acquire_session(&config).await.unwrap();
+        assert_eq!(Some(session_id.to_string()), acquired);
+
+        let guard = manager.get_session_connection(session_id).await.unwrap();
+        assert!(session.in_use());
+        drop(guard);
+        manager.release_session(session_id).await.unwrap();
+        assert!(
+            !session.in_use(),
+            "reusing a session must not leave a claim behind"
+        );
+    }
+
+    /// 释放任务先排队等连接锁、下一条语句随后拿到连接时，session 不能被记为 idle。
+    #[tokio::test]
+    async fn releasing_a_session_does_not_report_the_next_statement_as_idle() {
+        let manager = ConnectionManager::new();
+        let config = test_config("claim-race");
+        let session_id = "claim-race:session:1";
+
+        let session = Arc::new(ConnectionSession::new(
+            Box::new(MockConnection::new(config.clone(), true)),
+            session_id.to_string(),
+            false,
+        ));
+        manager
+            .sessions
+            .write()
+            .await
+            .entry(config.id.clone())
+            .or_default()
+            .push(Arc::clone(&session));
+
+        let mut first = manager.get_session_connection(session_id).await.unwrap();
+        assert!(first.connection().is_some());
+
+        // 释放任务先进连接锁队列；连接锁是 FIFO，sleep 只用来固定队列顺序。
+        let release = {
+            let manager = manager.clone();
+            let session_id = session_id.to_string();
+            tokio::spawn(async move { manager.release_session(&session_id).await })
+        };
+        sleep(Duration::from_millis(20)).await;
+
+        // 下一条语句随后取同一 session：先标记占用，然后排在释放之后拿到连接。
+        let next = {
+            let manager = manager.clone();
+            let session_id = session_id.to_string();
+            tokio::spawn(async move { manager.get_session_connection(&session_id).await })
+        };
+        sleep(Duration::from_millis(20)).await;
+
+        drop(first);
+
+        let mut next = tokio::time::timeout(Duration::from_secs(2), next)
+            .await
+            .expect("next statement should not hang")
+            .expect("join")
+            .expect("next statement should get the connection");
+        assert!(next.connection().is_some());
+        tokio::time::timeout(Duration::from_secs(2), release)
+            .await
+            .expect("release should not hang")
+            .expect("join")
+            .expect("release should succeed");
+
+        // 直接读 session 状态：读会话表需要写锁，旧实现里会被 guard 挡住而挂住。
+        assert!(
+            session.in_use(),
+            "a session holding a connection for a statement must not be reported as idle"
+        );
+        drop(next);
+    }
+
+    /// 复用会话时不得在持有会话表锁的情况下等待某条会话的连接锁，
+    /// 否则一个正在跑长查询的会话会重新堵住所有页签（含其它连接）。
+    #[tokio::test]
+    async fn try_acquire_session_does_not_block_the_pool_while_a_session_is_busy() {
+        let manager = ConnectionManager::new();
+        let busy = test_config("busy-config");
+        let other = test_config("other-config");
+        let busy_id = "busy-config:session:1";
+        let other_id = "other-config:session:1";
+
+        insert_test_session(
+            &manager,
+            &busy,
+            busy_id,
+            MockConnection::new(busy.clone(), true),
+        )
+        .await;
+        insert_test_session(
+            &manager,
+            &other,
+            other_id,
+            MockConnection::new(other.clone(), true),
+        )
+        .await;
+
+        // busy 会话正在执行：它的连接锁被长期持有。
+        let mut busy_guard = manager.get_session_connection(busy_id).await.unwrap();
+        assert!(busy_guard.connection().is_some());
+
+        let acquire = {
+            let manager = manager.clone();
+            let config = busy.clone();
+            tokio::spawn(async move { manager.try_acquire_session(&config).await })
+        };
+        sleep(Duration::from_millis(20)).await;
+
+        // 复用扫描进行中，其它连接仍必须能取到自己的会话。
+        tokio::time::timeout(
+            Duration::from_millis(300),
+            manager.get_session_connection(other_id),
+        )
+        .await
+        .expect("a busy session must not block the pool for other connections")
+        .expect("other session should be found");
+
+        let acquired = tokio::time::timeout(Duration::from_secs(2), acquire)
+            .await
+            .expect("acquire should not block on a busy session's connection lock")
+            .expect("join")
+            .expect("acquire");
+        assert_eq!(
+            None, acquired,
+            "a session that is executing a statement must not be handed out again"
+        );
+
+        drop(busy_guard);
+        manager.release_session(busy_id).await.unwrap();
+
+        let acquired =
+            tokio::time::timeout(Duration::from_secs(2), manager.try_acquire_session(&busy))
+                .await
+                .expect("acquire should not hang")
+                .expect("acquire");
+        assert_eq!(Some(busy_id.to_string()), acquired);
+    }
+
+    /// 并发释放与关闭同一个 session 时，物理连接只能断开一次。
+    #[tokio::test]
+    async fn concurrent_release_and_close_disconnect_the_session_once() {
+        let manager = ConnectionManager::new();
+        let config = test_config("double-close");
+        let session_id = "double-close:session:1";
+        let disconnect_count = Arc::new(AtomicUsize::new(0));
+
+        manager
+            .sessions
+            .write()
+            .await
+            .entry(config.id.clone())
+            .or_default()
+            .push(Arc::new(ConnectionSession::new(
+                Box::new(MockConnection::with_disconnect_count(
+                    config.clone(),
+                    true,
+                    Arc::clone(&disconnect_count),
+                )),
+                session_id.to_string(),
+                true,
+            )));
+
+        let mut guard = manager.get_session_connection(session_id).await.unwrap();
+        assert!(guard.connection().is_some());
+
+        // 释放任务先排队等连接锁，随后 close_session 把同一个 session 摘走。
+        let release = {
+            let manager = manager.clone();
+            let session_id = session_id.to_string();
+            tokio::spawn(async move { manager.release_session(&session_id).await })
+        };
+        sleep(Duration::from_millis(20)).await;
+
+        let close = {
+            let manager = manager.clone();
+            let session_id = session_id.to_string();
+            tokio::spawn(async move { manager.close_session(&session_id).await })
+        };
+        sleep(Duration::from_millis(20)).await;
+
+        drop(guard);
+
+        tokio::time::timeout(Duration::from_secs(2), release)
+            .await
+            .expect("release should not hang")
+            .expect("join")
+            .expect("release should succeed");
+        tokio::time::timeout(Duration::from_secs(2), close)
+            .await
+            .expect("close should not hang")
+            .expect("join")
+            .expect("close should succeed");
+
+        assert_eq!(
+            1,
+            disconnect_count.load(Ordering::SeqCst),
+            "the physical connection must be disconnected exactly once"
+        );
+        assert!(manager.list_sessions(&config.id).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn closing_an_executing_session_waits_for_cancellation_and_disconnects_once() {
+        let state = GlobalDbState::new();
+        let config = test_config("session-cancel-test");
+        let session_id = "session-cancel-test:session:1".to_string();
+        let disconnect_count = Arc::new(AtomicUsize::new(0));
+        let execution_started = Arc::new(AtomicBool::new(false));
+        let execution_dropped = Arc::new(AtomicBool::new(false));
+        let session = ConnectionSession::new(
+            Box::new(MockConnection::with_blocking_execution(
+                config.clone(),
+                disconnect_count.clone(),
+                execution_started.clone(),
+                execution_dropped.clone(),
+            )),
+            session_id.clone(),
+            false,
+        );
+        session.mark_in_use();
+        state
+            .connection_manager
+            .sessions
+            .write()
+            .await
+            .entry(config.id.clone())
+            .or_default()
+            .push(Arc::new(session));
+
+        let execution_state = state.clone();
+        let execution_session_id = session_id.clone();
+        let execution = tokio::spawn(async move {
+            execution_state
+                .execute_session(
+                    execution_session_id,
+                    "SELECT pg_sleep(60)".to_string(),
+                    None,
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !execution_started.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("session execution should start");
+
+        let close_state = state.clone();
+        let close_session_id = session_id.clone();
+        let mut close =
+            tokio::spawn(async move { close_state.close_session_direct(&close_session_id).await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut close)
+                .await
+                .is_err(),
+            "close must wait for the active execution"
+        );
+        assert_eq!(0, disconnect_count.load(Ordering::SeqCst));
+
+        execution.abort();
+        assert!(execution.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(2), close)
+            .await
+            .expect("close should finish after execution cancellation")
+            .expect("close task should not panic")
+            .expect("session close should succeed");
+
+        assert!(execution_dropped.load(Ordering::SeqCst));
+        assert_eq!(1, disconnect_count.load(Ordering::SeqCst));
+        assert!(
+            state
+                .connection_manager
+                .list_sessions(&config.id)
+                .await
+                .is_empty()
+        );
+        assert!(state.close_session_direct(&session_id).await.is_err());
+        assert_eq!(1, disconnect_count.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn export_data_opens_session_for_selected_database() {
+        let mut state = GlobalDbState::new();
+        let config = test_config("export-selected-database");
+        state.register_connection(config);
+
+        let created_configs = Arc::new(StdMutex::new(Vec::new()));
+        state.db_manager.postgresql =
+            Arc::new(SlowOpenPlugin::recording_postgres(created_configs.clone()));
+
+        state
+            .export_data_with_progress_on_tokio(ExportProgressRequest {
+                connection_id: "export-selected-database".to_string(),
+                config: ExportConfig {
+                    database: "target_database".to_string(),
+                    ..ExportConfig::default()
+                },
+                progress_tx: None,
+            })
+            .await
+            .expect("export should use a session connected to the selected database");
+
+        assert_eq!(
+            vec![Some("target_database".to_string())],
+            created_configs
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|config| config.database.clone())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn export_data_preserves_connection_database_when_not_selected() {
+        let mut state = GlobalDbState::new();
+        let config = test_config("export-default-database");
+        state.register_connection(config);
+
+        let created_configs = Arc::new(StdMutex::new(Vec::new()));
+        state.db_manager.postgresql =
+            Arc::new(SlowOpenPlugin::recording_postgres(created_configs.clone()));
+
+        state
+            .export_data_with_progress_on_tokio(ExportProgressRequest {
+                connection_id: "export-default-database".to_string(),
+                config: ExportConfig::default(),
+                progress_tx: None,
+            })
+            .await
+            .expect("export should preserve the connection's default database");
+
+        assert_eq!(
+            vec![Some("postgres".to_string())],
+            created_configs
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|config| config.database.clone())
+                .collect::<Vec<_>>()
+        );
+    }
+
     #[tokio::test]
     async fn switch_session_schema_uses_existing_connection_session() {
         let state = GlobalDbState::new();
         let config = test_config("conn1");
         let session_id = "conn1:session:test".to_string();
         let switched_schemas = Arc::new(StdMutex::new(Vec::new()));
-        let mut session = ConnectionSession::new(
+        let session = ConnectionSession::new(
             Box::new(MockConnection::with_switched_schemas(
                 config.clone(),
                 switched_schemas.clone(),
@@ -4075,7 +6487,7 @@ mod tests {
             .await
             .entry(config.id.clone())
             .or_default()
-            .push(session);
+            .push(Arc::new(session));
 
         state
             .switch_session_schema(session_id, "analytics".to_string())
@@ -4125,13 +6537,62 @@ mod tests {
             .await
             .entry(config.id.clone())
             .or_default()
-            .push(session);
+            .push(Arc::new(session));
 
         let acquired = manager.try_acquire_session(&config).await.unwrap();
         let remaining = manager.list_sessions(&config.id).await;
 
         assert!(acquired.is_none());
         assert!(remaining.is_empty());
+    }
+
+    /// 空闲期被中间设备丢弃的连接：复用时的 ping 永远不返回。
+    /// 复用路径必须在有界时间内判死并丢弃会话，而不是永远等待。
+    #[tokio::test]
+    async fn try_acquire_session_times_out_a_hung_ping_and_discards_the_session() {
+        let manager =
+            ConnectionManager::with_config(Duration::from_secs(300), Duration::from_secs(1800));
+        let config = test_config("dead-socket");
+        let session = ConnectionSession::new(
+            Box::new(MockConnection::with_dead_socket(config.clone())),
+            "dead-socket:session:1".to_string(),
+            false,
+        );
+
+        manager
+            .sessions
+            .write()
+            .await
+            .entry(config.id.clone())
+            .or_default()
+            .push(Arc::new(session));
+
+        let acquired = tokio::time::timeout(
+            Duration::from_secs(20),
+            manager.try_acquire_session(&config),
+        )
+        .await
+        .expect("reuse validation must not hang on a dead socket")
+        .unwrap();
+        let remaining = manager.list_sessions(&config.id).await;
+
+        assert!(acquired.is_none());
+        assert!(remaining.is_empty(), "dead session must be discarded");
+    }
+
+    /// 关闭挂死的连接也必须有界：清理/退出路径不能被一个不回包的 disconnect 卡住。
+    #[tokio::test]
+    async fn close_times_out_a_hung_disconnect() {
+        let config = test_config("dead-socket-close");
+        let session = ConnectionSession::new(
+            Box::new(MockConnection::with_dead_socket(config.clone())),
+            "dead-socket-close:session:1".to_string(),
+            false,
+        );
+
+        tokio::time::timeout(Duration::from_secs(20), session.close())
+            .await
+            .expect("closing a dead socket must be bounded");
     }
 
     #[tokio::test]
@@ -4201,7 +6662,7 @@ mod tests {
         let mut config = test_config("duckdb-conn");
         config.database_type = DatabaseType::DuckDB;
         let disconnect_count = Arc::new(AtomicUsize::new(0));
-        let mut session = ConnectionSession::new(
+        let session = ConnectionSession::new(
             Box::new(MockConnection::with_disconnect_count(
                 config.clone(),
                 true,
@@ -4218,7 +6679,7 @@ mod tests {
             .await
             .entry(config.id.clone())
             .or_default()
-            .push(session);
+            .push(Arc::new(session));
 
         manager
             .release_session("duckdb-conn:session:1")
@@ -4236,7 +6697,7 @@ mod tests {
         let mut config = test_config("duckdb-transaction");
         config.database_type = DatabaseType::DuckDB;
         let disconnect_count = Arc::new(AtomicUsize::new(0));
-        let mut session = ConnectionSession::new(
+        let session = ConnectionSession::new(
             Box::new(MockConnection::with_disconnect_count(
                 config.clone(),
                 true,
@@ -4253,7 +6714,7 @@ mod tests {
             .await
             .entry(config.id.clone())
             .or_default()
-            .push(session);
+            .push(Arc::new(session));
 
         manager
             .release_session_for_reuse("duckdb-transaction:session:1")
@@ -4272,7 +6733,7 @@ mod tests {
             ConnectionManager::with_config(Duration::from_secs(300), Duration::from_secs(1800));
         let mut config = test_config("duckdb-busy");
         config.database_type = DatabaseType::DuckDB;
-        let mut session = ConnectionSession::new(
+        let session = ConnectionSession::new(
             Box::new(MockConnection::new(config.clone(), true)),
             "duckdb-busy:session:1".to_string(),
             true,
@@ -4285,7 +6746,7 @@ mod tests {
             .await
             .entry(config.id.clone())
             .or_default()
-            .push(session);
+            .push(Arc::new(session));
 
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         let release_manager = manager.clone();
@@ -4302,7 +6763,7 @@ mod tests {
         let acquire_task =
             tokio::spawn(async move { acquire_manager.try_acquire_session(&acquire_config).await });
 
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        sleep(Duration::from_millis(20)).await;
         assert!(
             !acquire_task.is_finished(),
             "busy close-on-release session should not allow opening a second physical connection"
@@ -4353,7 +6814,7 @@ mod tests {
         });
 
         let first_session = first.await.unwrap().unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        sleep(Duration::from_millis(20)).await;
         assert_eq!(
             1,
             max_active_opens.load(Ordering::SeqCst),
@@ -4414,7 +6875,7 @@ mod tests {
         });
 
         let first_session = first.await.unwrap().unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        sleep(Duration::from_millis(20)).await;
         assert_eq!(
             1,
             max_active_opens.load(Ordering::SeqCst),
@@ -4426,6 +6887,416 @@ mod tests {
         manager.close_session(&second_session).await.unwrap();
 
         assert_eq!(1, max_active_opens.load(Ordering::SeqCst));
+    }
+
+    fn error_result(message: &str) -> SqlResult {
+        SqlResult::Error(SqlErrorInfo {
+            sql: "SELECT 1".to_string(),
+            message: message.to_string(),
+        })
+    }
+
+    /// 执行后的错误文案不再参与任何重试决策（重试只发生在执行前的探活），
+    /// 但 `looks_like_connection_lost` 仍要为 UI 的「下次重建会话」信号服务：
+    /// 断连类文案要命中，普通 SQL 错误不能命中，否则会在错误上反复重建会话。
+    #[test]
+    fn connection_lost_signal_classifies_post_execution_errors() {
+        for message in [
+            "connection closed",
+            "error communicating with the server: broken pipe",
+            "connection reset by peer",
+            "Lost connection to MySQL server during query",
+            "client is closed",
+        ] {
+            assert!(
+                error_result(message).looks_like_connection_lost(),
+                "{message} 应当让持有方下次执行前重建会话"
+            );
+        }
+        for message in [
+            "relation \"users\" does not exist",
+            "You have an error in your SQL syntax",
+            "canceling statement due to statement timeout",
+        ] {
+            assert!(
+                !error_result(message).looks_like_connection_lost(),
+                "{message} 是普通 SQL 错误，不能触发会话重建"
+            );
+        }
+    }
+
+    /// 断连后的粘性会话就地重连：会话 id 和池内位置不变，换的只是物理连接。
+    #[tokio::test]
+    async fn reconnect_session_replaces_the_physical_connection_in_place() {
+        let mut state = GlobalDbState::new();
+        let config = test_config("reconnect-in-place");
+        state.register_connection(config.clone());
+        let session_id = format!("{}:session:1", config.id);
+
+        let disconnects = Arc::new(AtomicUsize::new(0));
+        let stale =
+            MockConnection::with_disconnect_count(config.clone(), false, Arc::clone(&disconnects));
+        state
+            .connection_manager
+            .sessions
+            .write()
+            .await
+            .entry(config.id.clone())
+            .or_default()
+            .push(Arc::new(ConnectionSession::new(
+                Box::new(stale),
+                session_id.clone(),
+                false,
+            )));
+
+        state
+            .connection_manager
+            .reconnect_session(
+                &session_id,
+                ConnectionLifecycle::default(),
+                |_config| async {
+                    Ok(Box::new(MockConnection::new(config.clone(), true))
+                        as Box<dyn DbConnection + Send + Sync>)
+                },
+            )
+            .await
+            .expect("lost session should reconnect");
+
+        {
+            let sessions = state.connection_manager.sessions.read().await;
+            let pooled: Vec<String> = sessions
+                .get(&config.id)
+                .expect("session stays pooled under the same connection")
+                .iter()
+                .map(|session| session.session_id.clone())
+                .collect();
+            assert_eq!(vec![session_id.clone()], pooled, "重连不该换会话 id");
+        }
+
+        let mut guard = state
+            .connection_manager
+            .get_session_connection(&session_id)
+            .await
+            .expect("reconnected session should still be acquirable");
+        let healthy = guard
+            .connection()
+            .expect("session keeps a connection")
+            .query("SELECT 1")
+            .await
+            .expect("query on the reconnected session");
+        assert!(
+            !healthy.is_error(),
+            "池里应该已经换成新连接，而不是那条报 connection closed 的死连接"
+        );
+
+        assert_eq!(
+            0,
+            disconnects.load(Ordering::SeqCst),
+            "死连接不回包，重连不该再去优雅 disconnect 它"
+        );
+    }
+
+    /// 重连要把会话上记住的 schema 重放到新连接上，否则查询会退回默认 schema。
+    #[tokio::test]
+    async fn reconnect_session_replays_the_session_schema() {
+        let mut state = GlobalDbState::new();
+        let config = test_config("reconnect-replay-schema");
+        state.register_connection(config.clone());
+        let session_id = format!("{}:session:1", config.id);
+        let session = Arc::new(ConnectionSession::new(
+            Box::new(MockConnection::new(config.clone(), true)),
+            session_id.clone(),
+            false,
+        ));
+        session.remember_schema(Some("analytics"));
+        state
+            .connection_manager
+            .sessions
+            .write()
+            .await
+            .entry(config.id.clone())
+            .or_default()
+            .push(Arc::clone(&session));
+
+        let switched = Arc::new(StdMutex::new(Vec::new()));
+        let recorder = Arc::clone(&switched);
+        state
+            .connection_manager
+            .reconnect_session(
+                &session_id,
+                ConnectionLifecycle::default(),
+                move |_config| {
+                    let mut fresh = MockConnection::new(config.clone(), true);
+                    fresh.switched_schemas = Some(Arc::clone(&recorder));
+                    async move { Ok(Box::new(fresh) as Box<dyn DbConnection + Send + Sync>) }
+                },
+            )
+            .await
+            .expect("lost session should reconnect");
+
+        assert_eq!(
+            vec!["analytics".to_string()],
+            switched.lock().unwrap().clone(),
+            "新连接上要重新对齐会话的 schema"
+        );
+    }
+
+    /// 执行前驱动本地判死的粘性会话：execute_session 应就地重连重放一次，
+    /// 用户一次点击自愈，不需要第二次执行。
+    ///
+    /// 死连接的执行结果只是裸 `connection closed`（无法区分语句是否已发出），
+    /// 单靠文案不能重放；安全信号来自 `connection_closed_locally` 的前置探测。
+    #[tokio::test]
+    async fn execute_session_reconnects_and_replays_a_locally_closed_session() {
+        let mut state = GlobalDbState::new();
+        let config = test_config("reconnect-local-probe");
+        state.register_connection(config.clone());
+        let created_configs = Arc::new(StdMutex::new(Vec::new()));
+        // 首次建连返回本地判死的死连接，重连后是活连接。
+        state.db_manager.postgresql = Arc::new(SlowOpenPlugin::reconnecting_postgres(
+            Arc::clone(&created_configs),
+            Arc::new(AtomicUsize::new(1)),
+        ));
+
+        let session_id = state
+            .connection_manager
+            .create_session(config.clone(), &state.db_manager)
+            .await
+            .expect("session should be created on the dead connection");
+
+        let results = state
+            .execute_session(
+                session_id.clone(),
+                "select 1".to_string(),
+                Some(ExecOptions {
+                    reconnect_on_lost_connection: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("execution should succeed after in-place reconnect");
+
+        assert_eq!(
+            2,
+            created_configs.lock().unwrap().len(),
+            "死连接应就地重连一次（首次建连 + 重连）"
+        );
+        assert_eq!(
+            1,
+            results.len(),
+            "重放后应返回新连接上的执行结果"
+        );
+        assert!(!results[0].is_error(), "重放应在新活连接上成功");
+    }
+
+    /// 探活的 or 语义：驱动本地判死命中时跳过 ping（零网络往返等待）；
+    /// 驱动不支持本地判死时 ping 判死。两者任一命中即 Dead。
+    /// `with_locally_closed` 的 mock 同时 unhealthy：ping 也会失败，因此用
+    /// 「无本地信号 + unhealthy（ping 失败）」验证第二段，「本地判死」验证第一段。
+    #[tokio::test]
+    async fn liveness_probe_is_local_check_or_ping() {
+        // 第二段：无本地判死信号（默认 None），ping 失败判死。
+        // MockConnection::new(_, healthy=false) 的 connection_closed_locally
+        // 返回 Some(false)，ping（走 query）返回错误。
+        let mut state = GlobalDbState::new();
+        let config = test_config("probe-ping-branch");
+        state.register_connection(config.clone());
+        state.db_manager.postgresql = Arc::new(SlowOpenPlugin::recording_postgres(Arc::new(
+            StdMutex::new(Vec::new()),
+        )));
+        let session_id = format!("{}:session:1", config.id);
+        {
+            let mut sessions = state.connection_manager.sessions.write().await;
+            sessions.entry(config.id.clone()).or_default().push(Arc::new(
+                ConnectionSession::new(
+                    Box::new(MockConnection::new(config.clone(), false)),
+                    session_id.clone(),
+                    false,
+                ),
+            ));
+        }
+        assert_eq!(
+            SessionLiveness::Dead,
+            state.probe_session_dead(&session_id).await,
+            "无本地信号时 ping 失败应判死"
+        );
+
+        // 活连接两段都不命中。
+        let config_live = test_config("probe-alive");
+        state.register_connection(config_live.clone());
+        let live_session_id = format!("{}:session:1", config_live.id);
+        {
+            let mut sessions = state.connection_manager.sessions.write().await;
+            sessions.entry(config_live.id.clone()).or_default().push(Arc::new(
+                ConnectionSession::new(
+                    Box::new(MockConnection::new(config_live.clone(), true)),
+                    live_session_id.clone(),
+                    false,
+                ),
+            ));
+        }
+        assert_eq!(
+            SessionLiveness::Alive,
+            state.probe_session_dead(&live_session_id).await,
+            "活连接探活必须返回 Alive，不得误判触发无谓重连"
+        );
+    }
+
+    /// 探活不到 + 执行后才拿到裸 `connection closed`（PG/MySQL 断连的实际形态）
+    /// 时，连接已在前置探活阶段被判死并重连，语句只在重连后的新连接上发出
+    /// 一次——不存在「重放已执行语句」的窗口。若探活被禁用（非粘性会话），
+    /// 错误只作为结果行返回，配合 UI 信号在下次执行前重建。
+    #[tokio::test]
+    async fn execute_session_probes_and_reconnects_a_bare_closed_connection() {
+        let mut state = GlobalDbState::new();
+        let config = test_config("reconnect-bare-closed");
+        state.register_connection(config.clone());
+        let created_configs = Arc::new(StdMutex::new(Vec::new()));
+        state.db_manager.postgresql = Arc::new(SlowOpenPlugin::recording_postgres(
+            Arc::clone(&created_configs),
+        ));
+        // 手插 unhealthy 死连接（ping 会失败）：断连的真实形态。
+        let session_id = format!("{}:session:1", config.id);
+        {
+            let mut sessions = state.connection_manager.sessions.write().await;
+            sessions.entry(config.id.clone()).or_default().push(Arc::new(
+                ConnectionSession::new(
+                    Box::new(MockConnection::new(config.clone(), false)),
+                    session_id.clone(),
+                    false,
+                ),
+            ));
+        }
+
+        let results = state
+            .execute_session(
+                session_id.clone(),
+                "update t set a = 1".to_string(),
+                Some(ExecOptions {
+                    reconnect_on_lost_connection: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("transport should stay Ok");
+
+        assert_eq!(
+            1,
+            created_configs.lock().unwrap().len(),
+            "探活判死应就地重连一次，语句只在新连接上发出"
+        );
+        assert!(
+            !results.iter().any(SqlResult::is_error),
+            "重连后执行应成功，不重放旧错误"
+        );
+    }
+
+    /// 非粘性会话（探活未启用）拿到裸 `connection closed` 时不得重连：
+    /// 错误照常返回，由持有方决定后续。
+    #[tokio::test]
+    async fn execute_session_without_reconnect_flag_surfaces_the_error() {
+        let mut state = GlobalDbState::new();
+        let config = test_config("reconnect-flag-off");
+        state.register_connection(config.clone());
+        let created_configs = Arc::new(StdMutex::new(Vec::new()));
+        state.db_manager.postgresql = Arc::new(SlowOpenPlugin::recording_postgres(
+            Arc::clone(&created_configs),
+        ));
+        let session_id = format!("{}:session:1", config.id);
+        {
+            let mut sessions = state.connection_manager.sessions.write().await;
+            sessions.entry(config.id.clone()).or_default().push(Arc::new(
+                ConnectionSession::new(
+                    Box::new(MockConnection::new(config.clone(), false)),
+                    session_id.clone(),
+                    false,
+                ),
+            ));
+        }
+
+        let results = state
+            .execute_session(session_id.clone(), "update t set a = 1".to_string(), None)
+            .await
+            .expect("transport should stay Ok; the error is a result row");
+
+        assert_eq!(
+            0,
+            created_configs.lock().unwrap().len(),
+            "未启用探活重连的调用方不应触发重连"
+        );
+        assert!(
+            results.iter().any(SqlResult::looks_like_connection_lost),
+            "结果仍应暴露连接级错误，让持有方下次执行前重建会话"
+        );
+    }
+
+    /// lifetime 到期但被页签钉住（in_use）的会话不得被 cleanup 强拆；
+    /// 改为在下次执行入口就地平滑换新连接，页签无感。
+    #[tokio::test]
+    async fn cleanup_does_not_evict_pinned_lifetime_expired_sessions() {
+        let mut state = GlobalDbState::new();
+        state.connection_manager.idle_timeout = Duration::from_secs(3600);
+        state.connection_manager.max_lifetime = Duration::ZERO; // 立即 lifetime 到期
+        let config = test_config("lifetime-pinned");
+        state.register_connection(config.clone());
+        let session = Arc::new(ConnectionSession::new(
+            Box::new(MockConnection::new(config.clone(), true)),
+            format!("{}:session:1", config.id),
+            false,
+        ));
+        // 页签钉住：in_flight > 0（粘性会话的真实状态）
+        session.mark_in_use();
+        state
+            .connection_manager
+            .sessions
+            .write()
+            .await
+            .entry(config.id.clone())
+            .or_default()
+            .push(Arc::clone(&session));
+
+        state.connection_manager.cleanup_expired_sessions().await;
+
+        let pooled = state
+            .connection_manager
+            .sessions
+            .read()
+            .await
+            .get(&config.id)
+            .map(|list| list.len())
+            .unwrap_or(0);
+        assert_eq!(1, pooled, "in_use 会话 lifetime 到期也不得从池里摘除");
+    }
+
+    /// 重连是探测性质的建连：connect_timeout 必须被钳制在短上限内，
+    /// 且只缩短不放大（用户显式配置的更短值保留）。直接测生产纯函数。
+    #[test]
+    fn reconnect_probe_config_clamps_connect_timeout() {
+        let clamp = |configured: Option<u64>| {
+            let mut params = std::collections::HashMap::new();
+            if let Some(value) = configured {
+                params.insert("connect_timeout".to_string(), value.to_string());
+            }
+            let config = DbConnectionConfig {
+                extra_params: params,
+                ..test_config("reconnect-clamp")
+            };
+            GlobalDbState::clamp_reconnect_probe_timeout(config)
+                .get_param_as::<u64>("connect_timeout")
+                .expect("钳制后必须显式携带 connect_timeout")
+        };
+
+        assert_eq!(
+            GlobalDbState::RECONNECT_PROBE_CONNECT_TIMEOUT_SECS,
+            clamp(Some(30)),
+            "默认 30s 必须被钳到探测上限"
+        );
+        assert_eq!(5, clamp(Some(5)), "用户显式配置的更短超时必须保留");
+        assert_eq!(
+            GlobalDbState::RECONNECT_PROBE_CONNECT_TIMEOUT_SECS,
+            clamp(None),
+            "未配置时也要有探测上限，而不是驱动默认的无限等待"
+        );
     }
 }
 

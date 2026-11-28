@@ -4,36 +4,51 @@
 //! list items render a marker column (bullet / ordinal), and raw Markdown
 //! fallback renders as plain text.
 
+use std::sync::Arc;
+
 use gpui::*;
 use gpui_component::{
     Icon, Sizable as _, Size,
     button::{Button as UiButton, ButtonVariants as _},
     highlighter::LanguageRegistry,
     menu::{DropdownMenu as _, PopupMenuItem},
+    popover::Popover,
     spinner::Spinner,
-    text::{MarkdownPalette, TextView, TextViewStyle},
+    text::{TextView, TextViewStyle},
+    tooltip::Tooltip,
 };
+use one_assets::IconName;
 
 mod host_artifact;
 
 const BLOCK_EDITOR_CONTEXT: &str = "BlockEditor";
+const TABLE_TOOLBAR_HEIGHT: f32 = 28.0;
+const TABLE_TOOLBAR_BUTTON_SIZE: f32 = 24.0;
+const TABLE_TOOLBAR_GAP: f32 = 2.0;
+const TABLE_SIZE_PICKER_COLUMNS: usize = 6;
+const TABLE_SIZE_PICKER_ROWS: usize = 10;
+const TABLE_SIZE_PICKER_CELL_SIZE: f32 = 20.0;
+const TABLE_SIZE_PICKER_CELL_GAP: f32 = 4.0;
 
 use self::host_artifact::{
-    contained_block_size, inline_size, render_host_svg, scrollable_block_size,
+    HostArtifactSize, contained_block_size, inline_size, render_host_svg, scrollable_block_size,
 };
 use super::element::BlockTextElement;
-use super::{Block, BlockEvent, BlockKind, ImageResolvedSource, ImageRuntime};
+use super::{
+    Block, BlockEvent, BlockKind, EnlargedBlockKind, HostRenderedArtifact, ImageResolvedSource,
+    ImageRuntime,
+};
 use crate::BlockRenderKind;
 use crate::components::{
-    Editor, HtmlCssColor, HtmlDocument, HtmlNode, HtmlNodeKind, InlineScript, TableAxisHighlight,
-    TableAxisKind, TableAxisMarker, TableCellInlineImageSegment, TableColumnLayout, attr_value,
+    Editor, HtmlContainerImage, HtmlCssColor, HtmlDocument, HtmlNode, HtmlNodeKind, InlineLinkHit,
+    InlineScript, TableCellInlineImageSegment, TableColumnAlignment, TableColumnLayout, attr_value,
     display_math_font_size, inline_math_font_size, parse_display_math_source,
     parse_html_image_block, parse_mermaid_fence_source, parse_table_cell_inline_images,
     render_display_math_svg, render_inline_math_svg, resolve_image_source, style_for_node,
 };
-use crate::i18n::{I18nManager, I18nStrings};
 use crate::icons::{callout as callout_icons, indicators};
 use crate::theme::{Theme, ThemeDimensions};
+use rust_i18n::t;
 
 // Unicode bullet glyphs for nested list depths.
 const BULLET_FILLED: &str = "\u{2022}";
@@ -47,38 +62,296 @@ fn bulleted_list_marker(depth: usize) -> &'static str {
     }
 }
 
-fn column_axis_gutter_visible(
-    preview_marker: Option<TableAxisMarker>,
-    selected_marker: Option<TableAxisMarker>,
-) -> bool {
-    matches!(
-        preview_marker,
-        Some(TableAxisMarker {
-            kind: TableAxisKind::Column,
-            ..
-        })
-    ) || matches!(
-        selected_marker,
-        Some(TableAxisMarker {
-            kind: TableAxisKind::Column,
-            ..
-        })
-    )
+#[derive(Clone, Copy)]
+enum TableToolbarAction {
+    Align {
+        column: usize,
+        alignment: TableColumnAlignment,
+    },
+    Delete,
 }
 
-/// Makes a row-axis highlight color more opaque (more solid, still translucent)
-/// for the header row, keeping the theme's hue so the header handle reads as a
-/// stronger version of the body-row handles in whatever colors the theme uses.
-fn header_axis_emphasis(color: Hsla) -> Hsla {
-    Hsla {
-        a: color.a + (1.0 - color.a) * 0.5,
-        ..color
-    }
+struct TableToolbarButton {
+    id: String,
+    icon: IconName,
+    tooltip: SharedString,
+    selected: bool,
+    danger: bool,
+    action: TableToolbarAction,
 }
 
-fn fallback_image_label(alt: &str, strings: &I18nStrings) -> SharedString {
+fn render_table_toolbar_button(
+    theme: &Theme,
+    table_block: WeakEntity<Block>,
+    button: TableToolbarButton,
+) -> AnyElement {
+    let c = &theme.colors;
+    let transparent = hsla(0.0, 0.0, 0.0, 0.0);
+    let debug_selector = button.id.clone();
+    let tooltip_text = button.tooltip.clone();
+    div()
+        .id(ElementId::Name(button.id.into()))
+        .debug_selector(move || debug_selector.clone())
+        .size(px(TABLE_TOOLBAR_BUTTON_SIZE))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.0))
+        .bg(if button.selected {
+            c.table_axis_selected_bg
+        } else {
+            transparent
+        })
+        .text_color(if button.danger {
+            c.dialog_danger_button_bg
+        } else {
+            c.dialog_secondary_button_text
+        })
+        .hover(|this| this.bg(c.dialog_secondary_button_hover))
+        .active(|this| this.opacity(0.86))
+        .cursor_pointer()
+        .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+        .block_mouse_except_scroll()
+        .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(move |_event, _window, cx| {
+            cx.stop_propagation();
+            let _ = table_block.update(cx, |_block, cx| match button.action {
+                TableToolbarAction::Align { column, alignment } => {
+                    cx.emit(BlockEvent::RequestAlignTableColumn { column, alignment });
+                }
+                TableToolbarAction::Delete => cx.emit(BlockEvent::RequestDeleteTable),
+            });
+        })
+        .child(Icon::new(button.icon).with_size(Size::XSmall))
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_table_size_picker(
+    theme: Arc<Theme>,
+    table_block: WeakEntity<Block>,
+    table_id: String,
+    active_focus_handle: FocusHandle,
+    current_columns: usize,
+    current_visual_rows: usize,
+    resize_tooltip: SharedString,
+    columns_tooltip: SharedString,
+    rows_tooltip: SharedString,
+) -> AnyElement {
+    let close_block = table_block.clone();
+    let trigger_id = SharedString::from(format!("table-size-picker-trigger-{table_id}"));
+    let popover_id = SharedString::from(format!("table-size-picker-{table_id}"));
+    let trigger_cell = || {
+        div()
+            .size(px(4.0))
+            .border(px(1.0))
+            .border_color(theme.colors.dialog_secondary_button_text)
+    };
+    let trigger_grid = div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(
+            div()
+                .flex()
+                .gap(px(2.0))
+                .child(trigger_cell())
+                .child(trigger_cell()),
+        )
+        .child(
+            div()
+                .flex()
+                .gap(px(2.0))
+                .child(trigger_cell())
+                .child(trigger_cell()),
+        );
+
+    Popover::new(popover_id)
+        .anchor(Anchor::TopLeft)
+        .appearance(false)
+        // The table toolbar is rendered only while a cell is focused. Keep
+        // focus on that cell while the popover is open so the toolbar and its
+        // keyed popover state remain mounted.
+        .track_focus(&active_focus_handle)
+        .on_open_change(move |open, _window, cx| {
+            if !*open {
+                let _ = close_block.update(cx, |block, cx| {
+                    if block.table_size_picker_hover.take().is_some() {
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .trigger(
+            UiButton::new(trigger_id)
+                .child(trigger_grid)
+                .tooltip(resize_tooltip)
+                .ghost()
+                .small()
+                .px_0()
+                .w(px(TABLE_TOOLBAR_BUTTON_SIZE))
+                .h(px(TABLE_TOOLBAR_BUTTON_SIZE)),
+        )
+        .content(move |_popover, _window, cx| {
+            let popover_entity = cx.entity().downgrade();
+            let preview = table_block
+                .upgrade()
+                .and_then(|block| block.read(cx).table_size_picker_hover)
+                .unwrap_or((current_columns, current_visual_rows));
+            let preview_columns = preview.0.min(TABLE_SIZE_PICKER_COLUMNS);
+            let preview_rows = preview.1.min(TABLE_SIZE_PICKER_ROWS);
+            let c = &theme.colors;
+            let grid = div()
+                .flex()
+                .flex_col()
+                .gap(px(TABLE_SIZE_PICKER_CELL_GAP))
+                .children((1..=TABLE_SIZE_PICKER_ROWS).map(|visual_row| {
+                    div().flex().gap(px(TABLE_SIZE_PICKER_CELL_GAP)).children(
+                        (1..=TABLE_SIZE_PICKER_COLUMNS).map(|column| {
+                            let selected = column <= preview_columns && visual_row <= preview_rows;
+                            let hover_block = table_block.clone();
+                            let resize_block = table_block.clone();
+                            let popover_entity = popover_entity.clone();
+                            div()
+                                .id(ElementId::Name(
+                                    format!(
+                                        "table-size-picker-cell-{table_id}-{column}-{visual_row}"
+                                    )
+                                    .into(),
+                                ))
+                                .size(px(TABLE_SIZE_PICKER_CELL_SIZE))
+                                .rounded(px(3.0))
+                                .border(px(1.0))
+                                .border_color(if selected {
+                                    c.dialog_primary_button_bg
+                                } else {
+                                    c.dialog_border
+                                })
+                                .bg(if selected {
+                                    c.table_axis_selected_bg
+                                } else {
+                                    c.dialog_surface
+                                })
+                                .cursor_pointer()
+                                .on_hover(move |hovered, _window, cx| {
+                                    if *hovered {
+                                        let _ = hover_block.update(cx, |block, cx| {
+                                            let next = Some((column, visual_row));
+                                            if block.table_size_picker_hover != next {
+                                                block.table_size_picker_hover = next;
+                                                cx.notify();
+                                            }
+                                        });
+                                    }
+                                })
+                                .on_click(move |_event, window, cx| {
+                                    cx.stop_propagation();
+                                    let _ = resize_block.update(cx, |block, cx| {
+                                        block.table_size_picker_hover = None;
+                                        cx.emit(BlockEvent::RequestResizeTable {
+                                            visual_rows: visual_row,
+                                            columns: column,
+                                        });
+                                    });
+                                    let _ = popover_entity.update(cx, |popover, cx| {
+                                        popover.dismiss(window, cx);
+                                    });
+                                })
+                        }),
+                    )
+                }));
+            let columns_tooltip = columns_tooltip.clone();
+            let rows_tooltip = rows_tooltip.clone();
+            let hover_clear_block = table_block.clone();
+
+            div()
+                // TopLeft anchors to the trigger itself. Reserve the toolbar
+                // height so the visible panel opens directly below the button.
+                .pt(px(TABLE_TOOLBAR_HEIGHT + TABLE_TOOLBAR_GAP))
+                .child(
+                    div()
+                        .id(ElementId::Name(
+                            format!("table-size-picker-panel-{table_id}").into(),
+                        ))
+                        .p(px(10.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .occlude()
+                        .bg(c.dialog_surface)
+                        .border(px(1.0))
+                        .border_color(c.dialog_border)
+                        .rounded(px(6.0))
+                        .shadow_lg()
+                        .on_hover(move |hovered, _window, cx| {
+                            if !*hovered {
+                                let _ = hover_clear_block.update(cx, |block, cx| {
+                                    if block.table_size_picker_hover.take().is_some() {
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        })
+                        .child(grid)
+                        .child(div().w_full().h(px(1.0)).bg(c.dialog_border))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(7.0))
+                                .child(
+                                    div()
+                                        .id(ElementId::Name(
+                                            format!("table-size-picker-columns-{table_id}").into(),
+                                        ))
+                                        .min_w(px(36.0))
+                                        .h(px(24.0))
+                                        .px(px(8.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(4.0))
+                                        .border(px(1.0))
+                                        .border_color(c.dialog_border)
+                                        .bg(c.dialog_surface)
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(columns_tooltip.clone()).build(window, cx)
+                                        })
+                                        .child(preview_columns.to_string()),
+                                )
+                                .child("×")
+                                .child(
+                                    div()
+                                        .id(ElementId::Name(
+                                            format!("table-size-picker-rows-{table_id}").into(),
+                                        ))
+                                        .min_w(px(36.0))
+                                        .h(px(24.0))
+                                        .px(px(8.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(4.0))
+                                        .border(px(1.0))
+                                        .border_color(c.dialog_border)
+                                        .bg(c.dialog_surface)
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(rows_tooltip.clone()).build(window, cx)
+                                        })
+                                        .child(preview_rows.to_string()),
+                                ),
+                        ),
+                )
+        })
+        .into_any_element()
+}
+
+fn fallback_image_label(alt: &str) -> SharedString {
     if alt.trim().is_empty() {
-        SharedString::from(strings.image_placeholder.clone())
+        SharedString::from(t!("MarkdownEditor.image_placeholder").to_string())
     } else {
         SharedString::from(alt.to_string())
     }
@@ -89,7 +362,6 @@ fn render_image_placeholder(
     width: Length,
     height: Pixels,
     theme: &Theme,
-    strings: &I18nStrings,
 ) -> AnyElement {
     let c = &theme.colors;
     let d = &theme.dimensions;
@@ -108,7 +380,7 @@ fn render_image_placeholder(
         .text_center()
         .text_size(px(t.text_size))
         .text_color(c.image_placeholder_text)
-        .child(fallback_image_label(&runtime.alt, strings))
+        .child(fallback_image_label(&runtime.alt))
         .into_any_element()
 }
 
@@ -117,7 +389,6 @@ fn render_loading_placeholder(
     width: Length,
     height: Pixels,
     theme: &Theme,
-    strings: &I18nStrings,
 ) -> AnyElement {
     let c = &theme.colors;
     let d = &theme.dimensions;
@@ -137,23 +408,20 @@ fn render_loading_placeholder(
         .text_size(px(t.code_size))
         .text_color(c.image_placeholder_text)
         .child(if runtime.alt.trim().is_empty() {
-            SharedString::from(strings.image_loading_without_alt.clone())
+            SharedString::from(t!("MarkdownEditor.image_loading_without_alt").to_string())
         } else {
             SharedString::from(
-                strings
-                    .image_loading_with_alt_template
-                    .replace("{alt}", &runtime.alt),
+                t!(
+                    "MarkdownEditor.image_loading_with_alt_template",
+                    alt = runtime.alt.clone()
+                )
+                .to_string(),
             )
         })
         .into_any_element()
 }
 
-fn render_host_block_loading_placeholder(
-    raw: &str,
-    theme: &Theme,
-    animation_id: impl Into<SharedString>,
-    font_size: f32,
-) -> AnyElement {
+fn render_host_block_loading_placeholder(raw: &str, theme: &Theme, font_size: f32) -> AnyElement {
     let c = &theme.colors;
     let d = &theme.dimensions;
     let t = &theme.typography;
@@ -174,12 +442,7 @@ fn render_host_block_loading_placeholder(
                 .flex_none()
                 .pt(px(2.0))
                 .text_color(c.dialog_muted)
-                .child(
-                    Spinner::new()
-                        .with_size(Size::Small)
-                        .animation_id(animation_id)
-                        .color(c.dialog_muted),
-                ),
+                .child(Spinner::new().with_size(Size::Small).color(c.dialog_muted)),
         )
         .child(
             div()
@@ -482,23 +745,65 @@ fn html_text_view_style(theme: &Theme) -> TextViewStyle {
     let c = &theme.colors;
     let t = &theme.typography;
 
+    let mut code_block = StyleRefinement::default();
+    code_block.background = Some(c.code_bg.into());
+    code_block.text.color = Some(c.code_text);
+    let mut table_head = StyleRefinement::default();
+    table_head.background = Some(c.table_header_bg.into());
+    table_head.text.color = Some(c.text_default);
+    let mut table_cell = StyleRefinement::default();
+    table_cell.background = Some(c.table_cell_bg.into());
     let mut style = TextViewStyle::default()
         .paragraph_gap(rems(theme.dimensions.block_gap / t.text_size.max(1.0)))
-        .markdown_palette(MarkdownPalette {
-            is_dark: c.editor_background.l < 0.5,
-            foreground: c.text_default,
-            muted_foreground: c.text_placeholder,
-            border: c.table_border,
-            code_background: c.code_bg,
-            code_foreground: c.code_text,
-            table_header: c.table_header_bg,
-            table_row: c.table_cell_bg,
-            table_row_alt: c.table_border.opacity(0.08),
-            quote_border: c.border_quote,
-            link: c.text_link,
-        });
+        .code_block(code_block)
+        .inline_code(HighlightStyle {
+            color: Some(c.code_text),
+            background_color: Some(c.code_bg),
+            ..Default::default()
+        })
+        .table_head(table_head)
+        .table_cell(table_cell);
     style.heading_base_font_size = px(t.text_size);
+    style.is_dark = c.editor_background.l < 0.5;
     style
+}
+
+/// Extends a run across linked badges separated by one physical newline.
+fn html_badge_run_end(nodes: &[HtmlNode], start: usize) -> Option<usize> {
+    if !matches!(
+        &nodes.get(start)?.kind,
+        HtmlNodeKind::MarkdownImage(HtmlContainerImage {
+            link_target: Some(_),
+            ..
+        })
+    ) {
+        return None;
+    }
+
+    let mut end = start + 1;
+    while let (Some(separator), Some(next)) = (nodes.get(end), nodes.get(end + 1)) {
+        let one_newline = separator.tag_name == "#text"
+            && separator.raw_source.trim().is_empty()
+            && separator
+                .raw_source
+                .bytes()
+                .filter(|byte| *byte == b'\n')
+                .count()
+                == 1;
+        if !one_newline
+            || !matches!(
+                &next.kind,
+                HtmlNodeKind::MarkdownImage(HtmlContainerImage {
+                    link_target: Some(_),
+                    ..
+                })
+            )
+        {
+            break;
+        }
+        end += 2;
+    }
+    Some(end)
 }
 
 impl Block {
@@ -520,7 +825,6 @@ impl Block {
         max_height: Pixels,
         placeholder_height: Pixels,
         theme: &Theme,
-        strings: &I18nStrings,
     ) -> AnyElement {
         let c = &theme.colors;
         let d = &theme.dimensions;
@@ -528,8 +832,6 @@ impl Block {
         let source = runtime.resolved_source.clone();
         let placeholder_theme = theme.clone();
         let loading_theme = theme.clone();
-        let placeholder_strings = strings.clone();
-        let loading_strings = strings.clone();
         let runtime_for_fallback = runtime.clone();
         let runtime_for_loading = runtime.clone();
 
@@ -546,7 +848,6 @@ impl Block {
                 max_width,
                 placeholder_height,
                 &placeholder_theme,
-                &placeholder_strings,
             )
         })
         .with_loading(move || {
@@ -555,7 +856,6 @@ impl Block {
                 max_width,
                 placeholder_height,
                 &loading_theme,
-                &loading_strings,
             )
         });
 
@@ -584,6 +884,99 @@ impl Block {
         }
 
         container.into_any_element()
+    }
+
+    /// Renders a host-rendered Mermaid/Math SVG with a click-to-enlarge handler.
+    /// The click asks the editor to open the enlarged preview overlay.
+    fn render_clickable_host_svg(
+        &self,
+        rendered: &HostRenderedArtifact,
+        size: HostArtifactSize,
+        kind: EnlargedBlockKind,
+        source: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let artifact = rendered.clone();
+        // A click must reach this image, so swallow the mouse-down instead of
+        // letting it focus the block: Math/Mermaid blocks swap their rendered
+        // image for editable source text on focus, which would destroy this
+        // element before the click fires and leave the enlarged view unopened.
+        // The id keeps on_click's pending-mouse-down state alive across the
+        // redraw scheduled by the mousedown.
+        img(rendered.image.clone())
+            .id(ElementId::Name(
+                format!("enlargable-host-svg-{}", self.record.id).into(),
+            ))
+            .debug_selector(|| "enlargable-host-svg".to_string())
+            .w(px(size.width))
+            .h(px(size.height))
+            .object_fit(ObjectFit::Contain)
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(move |_block, _event, _window, cx| {
+                cx.emit(BlockEvent::RequestEnlargeRenderedBlock {
+                    kind,
+                    source: source.clone(),
+                    artifact: artifact.clone(),
+                });
+            }))
+            .into_any_element()
+    }
+
+    fn render_rendered_block_source_button(
+        &self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let c = &theme.colors;
+        let source_label =
+            SharedString::from(t!("MarkdownEditor.enlarged_view_source").to_string());
+
+        div()
+            .id(ElementId::Name(
+                format!("rendered-block-source-{}", self.record.id).into(),
+            ))
+            .debug_selector(|| "rendered-block-source".to_string())
+            .absolute()
+            .top(px(4.0))
+            .right(px(4.0))
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(4.0))
+            .bg(c.dialog_secondary_button_bg)
+            .text_color(c.dialog_secondary_button_text)
+            .text_size(px(theme.typography.code_size))
+            .hover(|this| this.bg(c.dialog_secondary_button_hover))
+            .active(|this| this.opacity(0.86))
+            .cursor_pointer()
+            .tooltip(move |window, cx| Tooltip::new(source_label.clone()).build(window, cx))
+            .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(|_block, _event, _window, cx| {
+                cx.stop_propagation();
+                cx.emit(BlockEvent::RequestFocus);
+            }))
+            .child(SharedString::from(
+                t!("MarkdownEditor.enlarged_view_source").to_string(),
+            ))
+            .into_any_element()
+    }
+
+    fn render_rendered_block(
+        &self,
+        content: AnyElement,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .relative()
+            .w_full()
+            .child(content)
+            .child(self.render_rendered_block_source_button(theme, cx))
+            .into_any_element()
     }
 
     fn render_math_content(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -619,17 +1012,18 @@ impl Block {
                 .flex()
                 .justify_center()
                 .py(px(d.block_padding_y.max(6.0)))
-                .child(render_host_svg(&rendered, size))
+                .child(self.render_clickable_host_svg(
+                    &rendered,
+                    size,
+                    EnlargedBlockKind::Math,
+                    source.body.clone(),
+                    cx,
+                ))
                 .into_any_element();
         }
 
         if self.host_render_is_pending(&request) {
-            return render_host_block_loading_placeholder(
-                raw,
-                theme,
-                format!("math-render-{}", self.record.id),
-                t.text_size,
-            );
+            return render_host_block_loading_placeholder(raw, theme, t.text_size);
         }
 
         // Navop's host renderer is backed by the extension WASM runtime. While
@@ -720,7 +1114,13 @@ impl Block {
         if let Some(rendered) = self.resolve_host_render(request.clone(), cx) {
             let size =
                 scrollable_block_size(&rendered, available_width, d.image_root_max_height, 260.0);
-            let image = render_host_svg(&rendered, size);
+            let image = self.render_clickable_host_svg(
+                &rendered,
+                size,
+                EnlargedBlockKind::Mermaid,
+                source.body.clone(),
+                cx,
+            );
             let content = if size.width <= available_width + 0.5 {
                 div()
                     .w_full()
@@ -747,12 +1147,7 @@ impl Block {
         }
 
         if self.host_render_is_pending(&request) {
-            return render_host_block_loading_placeholder(
-                raw,
-                theme,
-                format!("mermaid-render-{}", self.record.id),
-                t.code_size,
-            );
+            return render_host_block_loading_placeholder(raw, theme, t.code_size);
         }
 
         // Mermaid rendering belongs exclusively to Navop's host/WASM document
@@ -761,6 +1156,7 @@ impl Block {
         // Velotype native renderer on the UI thread.
         div()
             .w_full()
+            .font(crate::fonts::FontSettings::code_font(cx))
             .rounded_sm()
             .bg(c.source_mode_block_bg)
             .px(px(d.block_padding_x))
@@ -843,7 +1239,7 @@ impl Block {
                 "{} ",
                 "#".repeat(level as usize)
             ))))
-            .child(div().min_w(px(0.0)).flex_grow().child(text))
+            .child(div().min_w(px(0.0)).flex_grow_1().child(text))
             .into_any_element()
     }
 
@@ -1063,6 +1459,7 @@ impl Block {
         }
         if span.style.code {
             element = element
+                .font(crate::fonts::FontSettings::code_font(cx))
                 .rounded(px(theme.dimensions.code_bg_radius))
                 .px(px(theme.dimensions.code_bg_pad_x))
                 .py(px(theme.dimensions.code_bg_pad_y))
@@ -1093,7 +1490,7 @@ impl Block {
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(move |block, event: &MouseUpEvent, _window, cx| {
-                        if event.modifiers.secondary() {
+                        if event.modifiers.secondary(cx) {
                             block.open_rendered_link(&link, cx);
                         }
                     }),
@@ -1144,10 +1541,6 @@ impl Block {
                 .child(
                     Spinner::new()
                         .with_size(Size::Small)
-                        .animation_id(format!(
-                            "inline-math-render-{}-{}",
-                            self.record.id, span.range.start
-                        ))
                         .color(theme.colors.dialog_muted),
                 )
                 .child(self.render_inline_text_segment(
@@ -1195,12 +1588,7 @@ impl Block {
         }
     }
 
-    fn render_inline_image_content(
-        &self,
-        runtime: &ImageRuntime,
-        theme: &Theme,
-        strings: &I18nStrings,
-    ) -> AnyElement {
+    fn render_inline_image_content(&self, runtime: &ImageRuntime, theme: &Theme) -> AnyElement {
         let d = &theme.dimensions;
         let source = runtime.resolved_source.clone();
         let max_height = px(d.image_cell_placeholder_height);
@@ -1208,8 +1596,6 @@ impl Block {
             Length::Definite(px((d.image_cell_placeholder_height * 1.6).max(48.0)).into());
         let placeholder_theme = theme.clone();
         let loading_theme = theme.clone();
-        let placeholder_strings = strings.clone();
-        let loading_strings = strings.clone();
         let runtime_for_fallback = runtime.clone();
         let runtime_for_loading = runtime.clone();
 
@@ -1226,17 +1612,10 @@ impl Block {
                 max_width,
                 max_height,
                 &placeholder_theme,
-                &placeholder_strings,
             )
         })
         .with_loading(move || {
-            render_loading_placeholder(
-                &runtime_for_loading,
-                max_width,
-                max_height,
-                &loading_theme,
-                &loading_strings,
-            )
+            render_loading_placeholder(&runtime_for_loading, max_width, max_height, &loading_theme)
         });
 
         div()
@@ -1251,7 +1630,6 @@ impl Block {
     fn render_table_cell_inline_images(
         &self,
         theme: &Theme,
-        strings: &I18nStrings,
         font_weight: FontWeight,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -1282,7 +1660,7 @@ impl Block {
                 }
                 TableCellInlineImageSegment::Image { markdown, syntax } => {
                     if let Some(runtime) = self.image_runtime_for_syntax(syntax) {
-                        children.push(self.render_inline_image_content(&runtime, theme, strings));
+                        children.push(self.render_inline_image_content(&runtime, theme));
                     } else {
                         let tree = crate::components::InlineTextTree::plain(markdown);
                         children.extend(self.render_inline_tree_children(
@@ -1373,6 +1751,43 @@ impl Block {
                 .into_any_element();
         }
 
+        if let HtmlNodeKind::MarkdownImage(image) = &node.kind {
+            if let Some(runtime) = self.image_runtime_for_syntax(image.syntax.clone()) {
+                return self.render_image_content(
+                    &runtime,
+                    Length::Definite(relative(1.0)),
+                    px(d.image_root_max_height),
+                    px(d.image_root_placeholder_height),
+                    theme,
+                );
+            }
+            return div()
+                .text_size(px(inherited_style.font_size))
+                .text_color(inherited_style.color)
+                .child(SharedString::from(node.raw_source.clone()))
+                .into_any_element();
+        }
+
+        if let HtmlNodeKind::MarkdownInline(tree) = &node.kind {
+            return div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .text_size(px(inherited_style.font_size))
+                .line_height(rems(t.text_line_height))
+                .children(self.render_inline_tree_children(
+                    tree,
+                    theme,
+                    inherited_style.color,
+                    inherited_style.font_size,
+                    FontWeight::NORMAL,
+                    cx,
+                ))
+                .into_any_element();
+        }
+
         if node.tag_name == "#text" {
             return div()
                 .min_w(px(0.0))
@@ -1398,6 +1813,7 @@ impl Block {
                 let mut element =
                     div()
                         .flex()
+                        .font(crate::fonts::FontSettings::code_font(cx))
                         .rounded(px(4.0))
                         .px(px(4.0))
                         .text_size(px(node_style.computed.font_size))
@@ -1430,6 +1846,32 @@ impl Block {
                 element.into_any_element()
             }
             "br" => div().child("\n").into_any_element(),
+            "div" => {
+                let has_markdown_children = node.children.iter().any(|child| {
+                    matches!(
+                        child.kind,
+                        HtmlNodeKind::MarkdownImage(_) | HtmlNodeKind::MarkdownInline(_)
+                    )
+                });
+                let mut element = div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(if has_markdown_children { d.block_gap } else { 0.0 }))
+                    .text_size(px(node_style.computed.font_size))
+                    .text_color(node_style.computed.color)
+                    .children(self.render_html_div_children(
+                        node,
+                        theme,
+                        node_style.computed,
+                        has_markdown_children,
+                        cx,
+                    ));
+                if let Some(bg) = node_style.background {
+                    element = element.bg(bg);
+                }
+                element.into_any_element()
+            }
             "hr" => div()
                 .w_full()
                 .h(px(d.separator_thickness))
@@ -1457,6 +1899,7 @@ impl Block {
             "pre" => {
                 let mut element = div()
                     .w_full()
+                    .font(crate::fonts::FontSettings::code_font(cx))
                     .rounded_sm()
                     .px(px(d.code_block_padding_x))
                     .py(px(d.code_block_padding_y))
@@ -1468,7 +1911,7 @@ impl Block {
                 }
                 element.into_any_element()
             }
-            "img" => self.render_html_image(node, theme, node_style, cx),
+            "img" => self.render_html_image(node, theme, node_style),
             "table" => self.render_html_table(node, theme, node_style, cx),
             "thead" | "tbody" | "tfoot" => {
                 let mut element =
@@ -1491,7 +1934,7 @@ impl Block {
                 let mut element =
                     div()
                         .min_w(px(0.0))
-                        .flex_grow()
+                        .flex_grow_1()
                         .border(px(1.0))
                         .border_color(c.table_border)
                         .px(px(d.table_cell_padding_x))
@@ -1577,6 +2020,96 @@ impl Block {
         }
     }
 
+    /// Renders `div` children, grouping linked badges into one wrapping row.
+    fn render_html_div_children(
+        &self,
+        node: &HtmlNode,
+        theme: &Theme,
+        inherited_style: HtmlComputedStyle,
+        has_markdown_children: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut children = Vec::new();
+        let mut index = 0;
+        while index < node.children.len() {
+            if let Some(end) = html_badge_run_end(&node.children, index) {
+                let badges = node.children[index..end].iter().filter_map(|child| {
+                    let HtmlNodeKind::MarkdownImage(image) = &child.kind else {
+                        return None;
+                    };
+                    Some(self.render_html_badge_image(image, &child.raw_source, theme, cx))
+                });
+                children.push(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(theme.dimensions.image_caption_gap))
+                        .children(badges)
+                        .into_any_element(),
+                );
+                index = end;
+                continue;
+            }
+
+            let child = &node.children[index];
+            if !has_markdown_children
+                || child.tag_name != "#text"
+                || !child.raw_source.trim().is_empty()
+            {
+                children.push(self.render_html_node(child, theme, inherited_style, cx));
+            }
+            index += 1;
+        }
+        children
+    }
+
+    /// Uses the existing image loader and link prompt for a compact badge.
+    fn render_html_badge_image(
+        &self,
+        image: &HtmlContainerImage,
+        source: &str,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(runtime) = self.image_runtime_for_syntax(image.syntax.clone()) else {
+            return div()
+                .child(SharedString::from(source.to_string()))
+                .into_any_element();
+        };
+        let content = self.render_inline_image_content(&runtime, theme);
+        let Some(target) = &image.link_target else {
+            return content;
+        };
+        let hit = InlineLinkHit {
+            prompt_target: target.clone(),
+            open_target: target.clone(),
+        };
+        let badge = div()
+            .flex()
+            .items_center()
+            .child(content)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(Self::on_rendered_link_mouse_down),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |block, event: &MouseUpEvent, _window, cx| {
+                    if event.modifiers.secondary(cx) {
+                        block.open_rendered_link(&hit, cx);
+                    }
+                }),
+            );
+        LinkFollowCursor {
+            child: badge.into_any_element(),
+        }
+        .into_any_element()
+    }
+
     fn render_html_inline_container(
         &self,
         node: &HtmlNode,
@@ -1620,7 +2153,6 @@ impl Block {
         node: &HtmlNode,
         theme: &Theme,
         node_style: HtmlNodeVisualStyle,
-        cx: &mut Context<Self>,
     ) -> AnyElement {
         let parsed_image = parse_html_image_block(&node.raw_source);
         let src = parsed_image
@@ -1652,14 +2184,12 @@ impl Block {
             title: None,
             resolved_source: resolve_image_source(src, self.image_base_dir()),
         };
-        let strings = cx.global::<I18nManager>().strings_arc();
         let content = self.render_image_content(
             &runtime,
             Length::Definite(relative(zoom)),
             px(theme.dimensions.image_root_max_height * zoom),
             px(theme.dimensions.image_root_placeholder_height * zoom),
             theme,
-            &strings,
         );
         if let Some(bg) = node_style.background {
             div().w_full().bg(bg).child(content).into_any_element()
@@ -1815,8 +2345,14 @@ impl Block {
             .on_action(cx.listener(Self::on_copy))
             .on_action(cx.listener(Self::on_cut))
             .on_action(cx.listener(Self::on_paste))
+            .on_action(cx.listener(Self::on_bold_selection))
+            .on_action(cx.listener(Self::on_italic_selection))
+            .on_action(cx.listener(Self::on_underline_selection))
+            .on_action(cx.listener(Self::on_strikethrough_selection))
+            .on_action(cx.listener(Self::on_code_selection))
+            .on_action(cx.listener(Self::on_indent_block))
+            .on_action(cx.listener(Self::on_outdent_block))
             .on_action(cx.listener(Self::on_exit_code_block))
-            .on_key_down(cx.listener(Self::on_block_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -1833,12 +2369,22 @@ impl Block {
         if source_mode {
             base
         } else {
-            base.on_action(cx.listener(Self::on_indent_block))
-                .on_action(cx.listener(Self::on_outdent_block))
-                .on_action(cx.listener(Self::on_bold_selection))
-                .on_action(cx.listener(Self::on_italic_selection))
-                .on_action(cx.listener(Self::on_underline_selection))
-                .on_action(cx.listener(Self::on_code_selection))
+            base.on_action(cx.listener(Self::on_set_paragraph))
+                .on_action(cx.listener(Self::on_set_heading_1))
+                .on_action(cx.listener(Self::on_set_heading_2))
+                .on_action(cx.listener(Self::on_set_heading_3))
+                .on_action(cx.listener(Self::on_set_heading_4))
+                .on_action(cx.listener(Self::on_set_heading_5))
+                .on_action(cx.listener(Self::on_set_heading_6))
+                .on_action(cx.listener(Self::on_toggle_bullet_list))
+                .on_action(cx.listener(Self::on_toggle_ordered_list))
+                .on_action(cx.listener(Self::on_toggle_task_list))
+                .on_action(cx.listener(Self::on_toggle_quote))
+                .on_action(cx.listener(Self::on_toggle_code_block))
+                .on_action(cx.listener(Self::on_move_block_up))
+                .on_action(cx.listener(Self::on_move_block_down))
+                .on_action(cx.listener(Self::on_duplicate_block))
+                .on_action(cx.listener(Self::on_delete_block))
         }
     }
 }
@@ -1893,7 +2439,6 @@ impl Render for Block {
             && self.marked_range.is_none();
 
         let theme = self.effective_theme(cx);
-        let strings = cx.global::<I18nManager>().strings_arc();
         let c = &theme.colors;
         let d = &theme.dimensions;
         let t = &theme.typography;
@@ -1905,34 +2450,25 @@ impl Render for Block {
         let depth_padding = d.block_padding_x + d.nested_block_indent * self.render_depth as f32;
 
         if self.is_table_cell() {
-            let is_header = self
-                .table_cell_position()
+            let table_cell_position = self.table_cell_position();
+            let is_header = table_cell_position
                 .map(|position| position.is_header())
                 .unwrap_or(false);
             // The header row is only styled distinctly (shaded background, medium
             // weight) when the show-table-headers preference is enabled.
             let style_as_header =
                 is_header && crate::config::EditorSettings::show_table_headers(cx);
-            let highlight = self.table_axis_highlight;
-            let base_bg = if style_as_header {
+            let bg = if style_as_header {
                 c.table_header_bg
             } else {
                 c.table_cell_bg
             };
-            let bg = match highlight {
-                TableAxisHighlight::None => base_bg,
-                TableAxisHighlight::Preview => c.table_axis_preview_bg,
-                TableAxisHighlight::Selected => c.table_axis_selected_bg,
-            };
             let border_color = if focused {
                 c.table_cell_active_outline
             } else {
-                match highlight {
-                    TableAxisHighlight::None => c.table_border,
-                    TableAxisHighlight::Preview => c.table_axis_preview_bg,
-                    TableAxisHighlight::Selected => c.table_axis_selected_bg,
-                }
+                c.table_border
             };
+            let cell_debug_selector = format!("table-cell-{}", self.record.id);
             let cell_base = self
                 .render_shell(
                     block_id,
@@ -1947,6 +2483,7 @@ impl Render for Block {
                     d,
                     cx,
                 )
+                .debug_selector(move || cell_debug_selector.clone())
                 .w_full()
                 .h_full()
                 .min_h(px(d.table_cell_min_height))
@@ -1958,7 +2495,11 @@ impl Render for Block {
                 .bg(bg)
                 .text_size(px(t.text_size))
                 .text_color(c.text_default)
-                .line_height(rems(t.text_line_height));
+                .line_height(rems(t.text_line_height))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(Self::on_table_cell_context_menu_mouse_down),
+                );
 
             let cell_base = if style_as_header {
                 cell_base.font_weight(FontWeight::MEDIUM)
@@ -1974,7 +2515,6 @@ impl Render for Block {
                         px(d.image_cell_max_height),
                         px(d.image_cell_placeholder_height),
                         &theme,
-                        &strings,
                     ))
                     .into_any_element();
             }
@@ -1982,7 +2522,6 @@ impl Render for Block {
             if !focused
                 && let Some(inline_images) = self.render_table_cell_inline_images(
                     &theme,
-                    &strings,
                     if style_as_header {
                         FontWeight::MEDIUM
                     } else {
@@ -2040,6 +2579,12 @@ impl Render for Block {
                 .text_color(c.text_default)
                 .line_height(rems(t.text_line_height));
 
+            let source_base = if self.kind().is_code_block() {
+                source_base.font(crate::fonts::FontSettings::code_font(cx))
+            } else {
+                source_base
+            };
+
             let source_base = if self.kind() == BlockKind::Comment {
                 source_base.bg(c.comment_bg).rounded_sm()
             } else if focused {
@@ -2086,7 +2631,6 @@ impl Render for Block {
                         px(d.image_root_max_height),
                         px(d.image_root_placeholder_height),
                         &theme,
-                        &strings,
                     ))
                     .into_any_element();
             }
@@ -2219,16 +2763,15 @@ impl Render for Block {
                         let max_width =
                             px(effective_list_item_image_width(self, viewport_width, d));
                         if let Some(runtime) = self.image_runtime() {
-                            div().flex_grow().child(self.render_image_content(
+                            div().flex_grow_1().child(self.render_image_content(
                                 runtime,
                                 max_width.into(),
                                 px(d.image_root_max_height),
                                 px(d.image_root_placeholder_height),
                                 &theme,
-                                &strings,
                             ))
                         } else {
-                            div().min_w(px(0.0)).flex_grow().child(
+                            div().min_w(px(0.0)).flex_grow_1().child(
                                 self.render_text_or_mixed_inline_visuals(
                                     &theme,
                                     focused,
@@ -2243,7 +2786,7 @@ impl Render for Block {
                             )
                         }
                     } else {
-                        div().min_w(px(0.0)).flex_grow().child(
+                        div().min_w(px(0.0)).flex_grow_1().child(
                             self.render_text_or_mixed_inline_visuals(
                                 &theme,
                                 focused,
@@ -2314,16 +2857,15 @@ impl Render for Block {
                             let max_width =
                                 px(effective_list_item_image_width(self, viewport_width, d));
                             if let Some(runtime) = self.image_runtime() {
-                                div().flex_grow().child(self.render_image_content(
+                                div().flex_grow_1().child(self.render_image_content(
                                     runtime,
                                     max_width.into(),
                                     px(d.image_root_max_height),
                                     px(d.image_root_placeholder_height),
                                     &theme,
-                                    &strings,
                                 ))
                             } else {
-                                div().min_w(px(0.0)).flex_grow().child(
+                                div().min_w(px(0.0)).flex_grow_1().child(
                                     self.render_text_or_mixed_inline_visuals(
                                         &theme,
                                         focused,
@@ -2338,7 +2880,7 @@ impl Render for Block {
                                 )
                             }
                         } else {
-                            div().min_w(px(0.0)).flex_grow().child(
+                            div().min_w(px(0.0)).flex_grow_1().child(
                                 self.render_text_or_mixed_inline_visuals(
                                     &theme,
                                     focused,
@@ -2376,16 +2918,15 @@ impl Render for Block {
                         let max_width =
                             px(effective_list_item_image_width(self, viewport_width, d));
                         if let Some(runtime) = self.image_runtime() {
-                            div().flex_grow().child(self.render_image_content(
+                            div().flex_grow_1().child(self.render_image_content(
                                 runtime,
                                 max_width.into(),
                                 px(d.image_root_max_height),
                                 px(d.image_root_placeholder_height),
                                 &theme,
-                                &strings,
                             ))
                         } else {
-                            div().min_w(px(0.0)).flex_grow().child(
+                            div().min_w(px(0.0)).flex_grow_1().child(
                                 self.render_text_or_mixed_inline_visuals(
                                     &theme,
                                     focused,
@@ -2400,7 +2941,7 @@ impl Render for Block {
                             )
                         }
                     } else {
-                        div().min_w(px(0.0)).flex_grow().child(
+                        div().min_w(px(0.0)).flex_grow_1().child(
                             self.render_text_or_mixed_inline_visuals(
                                 &theme,
                                 focused,
@@ -2447,7 +2988,7 @@ impl Render for Block {
                 } else {
                     div()
                         .min_w(px(0.0))
-                        .flex_grow()
+                        .flex_grow_1()
                         .text_size(px(t.text_size))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(accent)
@@ -2509,7 +3050,7 @@ impl Render for Block {
                     .child(
                         div()
                             .min_w(px(0.0))
-                            .flex_grow()
+                            .flex_grow_1()
                             .text_color(c.text_quote)
                             .child(self.render_text_or_mixed_inline_visuals(
                                 &theme,
@@ -2555,7 +3096,8 @@ impl Render for Block {
                     .unwrap_or_else(|| self.code_language_text())
                     .to_owned();
                 let selected_language = LanguageRegistry::singleton()
-                    .resolve_language_name(&current_language)
+                    .language(&current_language)
+                    .map(|language| language.name.to_string())
                     .unwrap_or_else(|| current_language.clone());
                 let mut language_options = LanguageRegistry::singleton().languages();
                 if !language_options
@@ -2611,6 +3153,7 @@ impl Render for Block {
                 // above a permanently mounted source surface.
                 focused_base
                     .overflow_hidden()
+                    .font(crate::fonts::FontSettings::code_font(cx))
                     .rounded(px(d.code_language_input_radius))
                     .border(px(1.0))
                     .border_color(c.code_language_input_border)
@@ -2631,6 +3174,7 @@ impl Render for Block {
                         div()
                             .min_w(px(0.0))
                             .w_full()
+                            .font(crate::fonts::FontSettings::code_font(cx))
                             .text_size(px(t.code_size))
                             .text_color(c.code_text)
                             .line_height(rems(t.text_line_height))
@@ -2640,22 +3184,27 @@ impl Render for Block {
             }
             BlockKind::Table => {
                 let Some(runtime) = self.table_runtime.clone() else {
-                    return focused_base
-                        .text_size(px(t.text_size))
-                        .text_color(c.text_default)
-                        .line_height(rems(t.text_line_height))
-                        .child(self.render_text_or_mixed_inline_visuals(
-                            &theme,
-                            focused,
-                            is_placeholder,
-                            None,
-                            None,
-                            c.text_default,
-                            t.text_size,
-                            FontWeight::NORMAL,
-                            cx,
-                        ))
-                        .into_any_element();
+                    // 表格记录还没解析出来时退回纯文本渲染，此时块有可见文本，
+                    // 选中高亮由文本层负责，走统一的收尾流程即可。
+                    return self.finish_block_content(
+                        focused_base
+                            .text_size(px(t.text_size))
+                            .text_color(c.text_default)
+                            .line_height(rems(t.text_line_height))
+                            .child(self.render_text_or_mixed_inline_visuals(
+                                &theme,
+                                focused,
+                                is_placeholder,
+                                None,
+                                None,
+                                c.text_default,
+                                t.text_size,
+                                FontWeight::NORMAL,
+                                cx,
+                            ))
+                            .into_any_element(),
+                        &theme,
+                    );
                 };
 
                 let viewport_width = f32::from(window.viewport_size().width.max(px(1.0)));
@@ -2664,464 +3213,223 @@ impl Render for Block {
                     .record
                     .table
                     .as_ref()
-                    .map(|table| TableColumnLayout::measure(table, table_width, window, &theme))
+                    .map(|table| {
+                        TableColumnLayout::measure(
+                            table,
+                            table_width,
+                            window,
+                            &theme,
+                            &crate::fonts::FontSettings::code_font(cx),
+                        )
+                    })
                     .unwrap_or_else(|| TableColumnLayout::equal(runtime.header.len()));
-                let preview_marker = self.table_axis_preview;
-                let selected_marker = self.table_axis_selection;
                 let body_row_count = runtime.rows.len();
-                let append_extent = px(d.table_append_button_extent);
-                let append_inset = px(d.table_append_button_inset);
-                let activation_band = px(d.table_append_activation_band);
-                let top_gutter = if column_axis_gutter_visible(preview_marker, selected_marker) {
-                    activation_band
-                } else {
-                    px(0.0)
-                };
-                let column_append_top = top_gutter + activation_band;
-                let column_control_visible = self.table_append_column_hovered;
-                let row_control_visible = self.table_append_row_hovered;
-                let right_gutter = if column_control_visible {
-                    append_extent + append_inset
-                } else {
-                    px(0.0)
-                };
-                let bottom_gutter = if row_control_visible {
-                    append_extent + append_inset
-                } else {
-                    px(0.0)
-                };
+                let current_visual_rows = body_row_count + 1;
+                let current_columns = runtime.header.len().max(1);
                 let weak_table_block = cx.entity().downgrade();
-
-                let header_cells = runtime.header;
-                let column_axis_row = (top_gutter > px(0.0)).then(|| {
-                    div().w_full().h(top_gutter).flex().gap(px(0.0)).children(
-                        header_cells.iter().enumerate().map(|(column, _cell)| {
-                            let hover_block = weak_table_block.clone();
-                            let select_block = weak_table_block.clone();
-                            let menu_block = weak_table_block.clone();
-                            let marker = crate::components::TableAxisMarker {
-                                kind: TableAxisKind::Column,
-                                index: column,
-                            };
-                            let band_bg = if selected_marker == Some(marker) {
-                                c.table_axis_selected_bg
-                            } else if preview_marker == Some(marker) {
-                                c.table_axis_preview_bg
-                            } else {
-                                hsla(0.0, 0.0, 0.0, 0.0)
-                            };
-                            div()
-                                .relative()
-                                .flex_none()
-                                .flex_basis(relative(column_layout.fraction(column)))
-                                .w(relative(column_layout.fraction(column)))
-                                .h_full()
-                                .min_w(px(0.0))
-                                .child(
-                                    div()
-                                        .id(ElementId::Name(
-                                            format!(
-                                                "table-column-axis-band-{}-{}",
-                                                self.record.id, column
-                                            )
-                                            .into(),
-                                        ))
-                                        .w_full()
-                                        .h_full()
-                                        .rounded(px(6.0))
-                                        .bg(band_bg)
-                                        .cursor_pointer()
-                                        .on_hover(move |hovered, _window, cx| {
-                                            let _ = hover_block.update(cx, |_block, cx| {
-                                                cx.emit(BlockEvent::RequestTableAxisPreview {
-                                                    kind: TableAxisKind::Column,
-                                                    index: column,
-                                                    hovered: *hovered,
-                                                });
-                                            });
-                                        })
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            move |_event, _window, cx| {
-                                                let _ = select_block.update(cx, |_block, cx| {
-                                                    cx.stop_propagation();
-                                                    cx.emit(BlockEvent::RequestSelectTableAxis {
-                                                        kind: TableAxisKind::Column,
-                                                        index: column,
-                                                    });
-                                                });
-                                            },
-                                        )
-                                        .on_mouse_down(
-                                            MouseButton::Right,
-                                            move |event, _window, cx| {
-                                                let _ = menu_block.update(cx, |_block, cx| {
-                                                    cx.stop_propagation();
-                                                    cx.emit(BlockEvent::RequestOpenTableAxisMenu {
-                                                        kind: TableAxisKind::Column,
-                                                        index: column,
-                                                        position: event.position,
-                                                    });
-                                                });
-                                            },
-                                        )
-                                        .block_mouse_except_scroll(),
-                                )
-                        }),
-                    )
+                let active_cell = runtime
+                    .header
+                    .iter()
+                    .enumerate()
+                    .find_map(|(column, cell)| {
+                        let focus_handle = cell.read(cx).focus_handle.clone();
+                        focus_handle
+                            .is_focused(window)
+                            .then_some((column, focus_handle))
+                    })
+                    .or_else(|| {
+                        runtime.rows.iter().find_map(|row| {
+                            row.iter().enumerate().find_map(|(column, cell)| {
+                                let focus_handle = cell.read(cx).focus_handle.clone();
+                                focus_handle
+                                    .is_focused(window)
+                                    .then_some((column, focus_handle))
+                            })
+                        })
+                    });
+                let active_column = active_cell.as_ref().map(|(column, _)| *column);
+                let active_alignment = active_column.and_then(|column| {
+                    self.record
+                        .table
+                        .as_ref()
+                        .and_then(|table| table.alignments.get(column))
+                        .copied()
                 });
 
-                let header_hover_block = weak_table_block.clone();
-                let header_select_block = weak_table_block.clone();
-                let header_menu_block = weak_table_block.clone();
-                // The header is visual row 0; its handle uses a more opaque
-                // version of the body-row color to signal its distinct role.
-                let header_marker = crate::components::TableAxisMarker {
-                    kind: TableAxisKind::Row,
-                    index: 0,
-                };
-                let header_band_bg = if selected_marker == Some(header_marker) {
-                    header_axis_emphasis(c.table_axis_selected_bg)
-                } else if preview_marker == Some(header_marker) {
-                    header_axis_emphasis(c.table_axis_preview_bg)
-                } else {
-                    hsla(0.0, 0.0, 0.0, 0.0)
-                };
-                let header_row = div()
-                    .relative()
-                    .w_full()
-                    .flex()
-                    .gap(px(0.0))
-                    .child(
-                        // Left-edge band mirrors the body rows so the header row
-                        // can be hovered, selected, and right-clicked just like
-                        // them, with the Header Row toggle added to its menu.
+                let header_cells = runtime.header;
+                let header_row = div().relative().w_full().flex().gap(px(0.0)).children(
+                    header_cells.into_iter().enumerate().map(|(column, cell)| {
                         div()
-                            .id(ElementId::Name(
-                                format!("table-header-axis-band-{}", self.record.id).into(),
-                            ))
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .left(-activation_band)
-                            .w(activation_band)
-                            .rounded(px(6.0))
-                            .bg(header_band_bg)
-                            .cursor_pointer()
-                            .on_hover(move |hovered, _window, cx| {
-                                let _ = header_hover_block.update(cx, |_block, cx| {
-                                    cx.emit(BlockEvent::RequestTableAxisPreview {
-                                        kind: TableAxisKind::Row,
-                                        index: 0,
-                                        hovered: *hovered,
-                                    });
-                                });
-                            })
-                            .on_mouse_down(MouseButton::Left, move |_event, _window, cx| {
-                                let _ = header_select_block.update(cx, |_block, cx| {
-                                    cx.stop_propagation();
-                                    cx.emit(BlockEvent::RequestSelectTableAxis {
-                                        kind: TableAxisKind::Row,
-                                        index: 0,
-                                    });
-                                });
-                            })
-                            .on_mouse_down(MouseButton::Right, move |event, _window, cx| {
-                                let _ = header_menu_block.update(cx, |_block, cx| {
-                                    cx.stop_propagation();
-                                    cx.emit(BlockEvent::RequestOpenTableAxisMenu {
-                                        kind: TableAxisKind::Row,
-                                        index: 0,
-                                        position: event.position,
-                                    });
-                                });
-                            })
-                            .block_mouse_except_scroll(),
-                    )
-                    .children(header_cells.into_iter().enumerate().map(|(column, cell)| {
-                        let hover_block = weak_table_block.clone();
-                        let select_block = weak_table_block.clone();
-                        let menu_block = weak_table_block.clone();
-                        div()
-                            .relative()
                             .flex_none()
                             .flex_basis(relative(column_layout.fraction(column)))
                             .w(relative(column_layout.fraction(column)))
                             .h_full()
                             .min_w(px(0.0))
-                            .child(
-                                div()
-                                    .id(ElementId::Name(
-                                        format!(
-                                            "table-column-axis-activation-{}-{}",
-                                            self.record.id, column
-                                        )
-                                        .into(),
-                                    ))
-                                    .absolute()
-                                    .top_0()
-                                    .left_0()
-                                    .right_0()
-                                    .h(activation_band)
-                                    .cursor_pointer()
-                                    .on_hover(move |hovered, _window, cx| {
-                                        let _ = hover_block.update(cx, |_block, cx| {
-                                            cx.emit(BlockEvent::RequestTableAxisPreview {
-                                                kind: TableAxisKind::Column,
-                                                index: column,
-                                                hovered: *hovered,
-                                            });
-                                        });
-                                    })
-                                    .on_mouse_down(MouseButton::Left, move |_event, _window, cx| {
-                                        let _ = select_block.update(cx, |_block, cx| {
-                                            cx.stop_propagation();
-                                            cx.emit(BlockEvent::RequestSelectTableAxis {
-                                                kind: TableAxisKind::Column,
-                                                index: column,
-                                            });
-                                        });
-                                    })
-                                    .on_mouse_down(MouseButton::Right, move |event, _window, cx| {
-                                        let _ = menu_block.update(cx, |_block, cx| {
-                                            cx.stop_propagation();
-                                            cx.emit(BlockEvent::RequestOpenTableAxisMenu {
-                                                kind: TableAxisKind::Column,
-                                                index: column,
-                                                position: event.position,
-                                            });
-                                        });
-                                    })
-                                    .block_mouse_except_scroll(),
-                            )
                             .child(cell)
-                    }));
+                    }),
+                );
 
-                let body_rows =
-                    runtime
-                        .rows
-                        .into_iter()
-                        .enumerate()
-                        .map(|(body_row_index, row)| {
-                            let hover_block = weak_table_block.clone();
-                            let select_block = weak_table_block.clone();
-                            let menu_block = weak_table_block.clone();
-                            // Row selections are addressed by visual index, where
-                            // the header is `0` and body rows follow at `1..`.
-                            let visual_row = body_row_index + 1;
-                            let marker = crate::components::TableAxisMarker {
-                                kind: TableAxisKind::Row,
-                                index: visual_row,
-                            };
-                            let band_bg = if selected_marker == Some(marker) {
-                                c.table_axis_selected_bg
-                            } else if preview_marker == Some(marker) {
-                                c.table_axis_preview_bg
-                            } else {
-                                hsla(0.0, 0.0, 0.0, 0.0)
-                            };
+                let body_rows = runtime.rows.into_iter().map(|row| {
+                    div().relative().w_full().flex().gap(px(0.0)).children(
+                        row.into_iter().enumerate().map(|(column, cell)| {
                             div()
-                                .relative()
-                                .w_full()
-                                .flex()
-                                .gap(px(0.0))
-                                .child(
-                                    div()
-                                        .id(ElementId::Name(
-                                            format!(
-                                                "table-row-axis-band-{}-{}",
-                                                self.record.id, body_row_index
-                                            )
-                                            .into(),
-                                        ))
-                                        .absolute()
-                                        .top_0()
-                                        .bottom_0()
-                                        .left(-activation_band)
-                                        .w(activation_band)
-                                        .rounded(px(6.0))
-                                        .bg(band_bg)
-                                        .cursor_pointer()
-                                        .on_hover(move |hovered, _window, cx| {
-                                            let _ = hover_block.update(cx, |_block, cx| {
-                                                cx.emit(BlockEvent::RequestTableAxisPreview {
-                                                    kind: TableAxisKind::Row,
-                                                    index: visual_row,
-                                                    hovered: *hovered,
-                                                });
-                                            });
-                                        })
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            move |_event, _window, cx| {
-                                                let _ = select_block.update(cx, |_block, cx| {
-                                                    cx.stop_propagation();
-                                                    cx.emit(BlockEvent::RequestSelectTableAxis {
-                                                        kind: TableAxisKind::Row,
-                                                        index: visual_row,
-                                                    });
-                                                });
-                                            },
-                                        )
-                                        .on_mouse_down(
-                                            MouseButton::Right,
-                                            move |event, _window, cx| {
-                                                let _ = menu_block.update(cx, |_block, cx| {
-                                                    cx.stop_propagation();
-                                                    cx.emit(BlockEvent::RequestOpenTableAxisMenu {
-                                                        kind: TableAxisKind::Row,
-                                                        index: visual_row,
-                                                        position: event.position,
-                                                    });
-                                                });
-                                            },
-                                        )
-                                        .block_mouse_except_scroll(),
-                                )
-                                .children(row.into_iter().enumerate().map(|(column, cell)| {
-                                    div()
-                                        .flex_none()
-                                        .flex_basis(relative(column_layout.fraction(column)))
-                                        .w(relative(column_layout.fraction(column)))
-                                        .h_full()
-                                        .min_w(px(0.0))
-                                        .child(cell)
-                                }))
-                        });
+                                .flex_none()
+                                .flex_basis(relative(column_layout.fraction(column)))
+                                .w(relative(column_layout.fraction(column)))
+                                .h_full()
+                                .min_w(px(0.0))
+                                .child(cell)
+                        }),
+                    )
+                });
 
                 {
-                    let mut rows = Vec::with_capacity(2 + body_row_count);
-                    if let Some(column_axis_row) = column_axis_row {
-                        rows.push(column_axis_row.into_any_element());
-                    }
+                    let mut rows = Vec::with_capacity(1 + body_row_count);
                     rows.push(header_row.into_any_element());
                     rows.extend(body_rows.map(|row| row.into_any_element()));
 
-                    let column_edge_band = div()
-                        .id(ElementId::Name(
-                            format!("table-append-column-edge-{}", self.record.id).into(),
-                        ))
-                        .absolute()
-                        .top(column_append_top)
-                        .bottom(bottom_gutter)
-                        .right(right_gutter)
-                        .w(activation_band)
-                        .on_hover(cx.listener(Self::on_table_append_column_edge_hover));
-
-                    let row_edge_band = div()
-                        .id(ElementId::Name(
-                            format!("table-append-row-edge-{}", self.record.id).into(),
-                        ))
-                        .absolute()
-                        .left_0()
-                        .right(right_gutter)
-                        .bottom(bottom_gutter)
-                        .h(activation_band)
-                        .on_hover(cx.listener(Self::on_table_append_row_edge_hover));
-
-                    let column_control = {
-                        let base = div()
-                            .id(ElementId::Name(
-                                format!("table-append-column-zone-{}", self.record.id).into(),
-                            ))
+                    let table_toolbar = active_cell.map(|(column, active_focus_handle)| {
+                        let alignment = active_alignment.unwrap_or(TableColumnAlignment::Default);
+                        let left_button_block = weak_table_block.clone();
+                        let center_button_block = weak_table_block.clone();
+                        let right_button_block = weak_table_block.clone();
+                        let delete_button_block = weak_table_block.clone();
+                        let table_id = self.record.id;
+                        let size_picker = render_table_size_picker(
+                            theme.clone(),
+                            weak_table_block.clone(),
+                            table_id.to_string(),
+                            active_focus_handle,
+                            current_columns,
+                            current_visual_rows,
+                            SharedString::from(
+                                t!("MarkdownEditor.table_toolbar_resize").to_string(),
+                            ),
+                            SharedString::from(
+                                t!("MarkdownEditor.table_size_picker_columns").to_string(),
+                            ),
+                            SharedString::from(
+                                t!("MarkdownEditor.table_size_picker_rows").to_string(),
+                            ),
+                        );
+                        div()
+                            .id(ElementId::Name(format!("table-toolbar-{table_id}").into()))
+                            .debug_selector(|| "table-toolbar".to_string())
                             .absolute()
-                            .top(column_append_top)
-                            .bottom(bottom_gutter)
-                            .right_0()
-                            .w(right_gutter)
-                            .on_hover(cx.listener(Self::on_table_append_column_zone_hover));
-
-                        if column_control_visible {
-                            base.child(
-                                div()
-                                    .id(ElementId::Name(
-                                        format!("table-append-column-button-{}", self.record.id)
-                                            .into(),
-                                    ))
-                                    .absolute()
-                                    .top(append_inset)
-                                    .bottom_0()
-                                    .right_0()
-                                    .w(append_extent)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(999.0))
-                                    .bg(c.table_append_button_bg)
-                                    .hover(|this| this.bg(c.table_append_button_hover))
-                                    .cursor_pointer()
-                                    .text_size(px(t.text_size))
-                                    .text_color(c.table_append_button_text)
-                                    .block_mouse_except_scroll()
-                                    .on_hover(
-                                        cx.listener(Self::on_table_append_column_button_hover),
-                                    )
-                                    .on_click(cx.listener(Self::on_append_table_column))
-                                    .child("+"),
-                            )
-                        } else {
-                            base
-                        }
-                    };
-
-                    let row_control = {
-                        let base = div()
-                            .id(ElementId::Name(
-                                format!("table-append-row-zone-{}", self.record.id).into(),
-                            ))
-                            .absolute()
+                            .top(px(-TABLE_TOOLBAR_HEIGHT))
                             .left_0()
-                            .right(right_gutter)
-                            .bottom_0()
-                            .h(bottom_gutter)
-                            .on_hover(cx.listener(Self::on_table_append_row_zone_hover));
-
-                        if row_control_visible {
-                            base.child(
+                            .right_0()
+                            .h(px(TABLE_TOOLBAR_HEIGHT))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
                                 div()
-                                    .id(ElementId::Name(
-                                        format!("table-append-row-button-{}", self.record.id)
-                                            .into(),
-                                    ))
-                                    .absolute()
-                                    .left(append_inset)
-                                    .right(append_inset)
-                                    .bottom_0()
-                                    .h(append_extent)
+                                    .h_full()
                                     .flex()
                                     .items_center()
-                                    .justify_center()
-                                    .rounded(px(999.0))
-                                    .bg(c.table_append_button_bg)
-                                    .hover(|this| this.bg(c.table_append_button_hover))
-                                    .cursor_pointer()
-                                    .text_size(px(t.text_size))
-                                    .text_color(c.table_append_button_text)
-                                    .block_mouse_except_scroll()
-                                    .on_hover(cx.listener(Self::on_table_append_row_button_hover))
-                                    .on_click(cx.listener(Self::on_append_table_row))
-                                    .child("+"),
+                                    .gap(px(TABLE_TOOLBAR_GAP))
+                                    .child(size_picker)
+                                    .child(render_table_toolbar_button(
+                                        &theme,
+                                        left_button_block,
+                                        TableToolbarButton {
+                                            id: format!("table-toolbar-align-left-{table_id}"),
+                                            icon: crate::icons::alignment::LEFT,
+                                            tooltip: SharedString::from(
+                                                t!("MarkdownEditor.table_toolbar_align_left")
+                                                    .to_string(),
+                                            ),
+                                            selected: matches!(
+                                                alignment,
+                                                TableColumnAlignment::Default
+                                                    | TableColumnAlignment::Left
+                                            ),
+                                            danger: false,
+                                            action: TableToolbarAction::Align {
+                                                column,
+                                                alignment: TableColumnAlignment::Left,
+                                            },
+                                        },
+                                    ))
+                                    .child(render_table_toolbar_button(
+                                        &theme,
+                                        center_button_block,
+                                        TableToolbarButton {
+                                            id: format!("table-toolbar-align-center-{table_id}"),
+                                            icon: crate::icons::alignment::CENTER,
+                                            tooltip: SharedString::from(
+                                                t!("MarkdownEditor.table_toolbar_align_center")
+                                                    .to_string(),
+                                            ),
+                                            selected: alignment == TableColumnAlignment::Center,
+                                            danger: false,
+                                            action: TableToolbarAction::Align {
+                                                column,
+                                                alignment: TableColumnAlignment::Center,
+                                            },
+                                        },
+                                    ))
+                                    .child(render_table_toolbar_button(
+                                        &theme,
+                                        right_button_block,
+                                        TableToolbarButton {
+                                            id: format!("table-toolbar-align-right-{table_id}"),
+                                            icon: crate::icons::alignment::RIGHT,
+                                            tooltip: SharedString::from(
+                                                t!("MarkdownEditor.table_toolbar_align_right")
+                                                    .to_string(),
+                                            ),
+                                            selected: alignment == TableColumnAlignment::Right,
+                                            danger: false,
+                                            action: TableToolbarAction::Align {
+                                                column,
+                                                alignment: TableColumnAlignment::Right,
+                                            },
+                                        },
+                                    )),
                             )
-                        } else {
-                            base
-                        }
-                    };
+                            .child(render_table_toolbar_button(
+                                &theme,
+                                delete_button_block,
+                                TableToolbarButton {
+                                    id: format!("table-toolbar-delete-{table_id}"),
+                                    icon: IconName::Delete,
+                                    tooltip: SharedString::from(
+                                        t!("MarkdownEditor.table_toolbar_delete").to_string(),
+                                    ),
+                                    selected: false,
+                                    danger: true,
+                                    action: TableToolbarAction::Delete,
+                                },
+                            ))
+                    });
 
-                    div()
+                    let table_root = div()
                         .id(block_id)
+                        .debug_selector(|| "table-root".to_string())
                         .w_full()
+                        // Keep enough of the normal inter-block gap available for the
+                        // Typora-style floating toolbar. The toolbar remains absolutely
+                        // positioned, so focusing a cell never resizes or shifts the table.
+                        .mt(px((TABLE_TOOLBAR_HEIGHT - d.block_gap).max(0.0)))
                         .relative()
                         .flex()
                         .flex_col()
-                        .pr(right_gutter)
-                        .pb(bottom_gutter)
                         .gap(px(0.0))
                         .children(rows)
-                        .child(column_edge_band)
-                        .child(row_edge_band)
-                        .child(column_control)
-                        .child(row_control)
-                        .into_any_element()
+                        .children(table_toolbar);
+
+                    // 表格被跨块选择整块覆盖时补一层选中色（表格不渲染文本元素，
+                    // 文本层画不出高亮）。覆盖层放进表格根 div，避免把上方给浮动
+                    // 工具栏预留的那圈外边距也涂上色。
+                    if self.cross_block_selection_covers_atomic_block() {
+                        table_root
+                            .child(Self::cross_block_selection_overlay(&theme))
+                            .into_any_element()
+                    } else {
+                        table_root.into_any_element()
+                    }
                 }
             }
             BlockKind::HtmlBlock => {
@@ -3165,7 +3473,8 @@ impl Render for Block {
                 let child = if focused {
                     BlockTextElement::new(cx.entity(), is_placeholder).into_any_element()
                 } else {
-                    self.render_math_content(&theme, cx)
+                    let preview = self.render_math_content(&theme, cx);
+                    self.render_rendered_block(preview, &theme, cx)
                 };
                 focused_base.w_full().child(child).into_any_element()
             }
@@ -3177,7 +3486,8 @@ impl Render for Block {
                 let child = if focused {
                     BlockTextElement::new(cx.entity(), is_placeholder).into_any_element()
                 } else {
-                    self.render_mermaid_content(&theme, window, cx)
+                    let preview = self.render_mermaid_content(&theme, window, cx);
+                    self.render_rendered_block(preview, &theme, cx)
                 };
                 focused_base.w_full().child(child).into_any_element()
             }
@@ -3202,7 +3512,60 @@ impl Render for Block {
                 .into_any_element(),
         };
 
-        wrap_with_quote_guides(content, visible_quote_guides(self), &theme)
+        self.finish_block_content(content, &theme)
+    }
+}
+
+impl Block {
+    /// 收尾块的渲染内容：自绘原子块（表格、分隔线）被跨块选择整块覆盖时先
+    /// 补一层选中色，再按引用层级补引号竖线。
+    ///
+    /// 这类块不渲染 `BlockTextElement`，文本层画不出跨块选择的高亮，所以
+    /// 只能在这里补覆盖色，让拖选覆盖到它们时也显示为选中（复制/剪切本来
+    /// 就已包含整块内容）。
+    fn finish_block_content(&self, content: AnyElement, theme: &Theme) -> AnyElement {
+        let content = if self.needs_outer_selection_overlay() {
+            div()
+                .relative()
+                .w_full()
+                .child(content)
+                .child(Self::cross_block_selection_overlay(theme))
+                .into_any_element()
+        } else {
+            content
+        };
+
+        wrap_with_quote_guides(content, visible_quote_guides(self), theme)
+    }
+
+    /// 是否要在块内容外层包一层选中色覆盖层。
+    ///
+    /// 表格在自己的根 div 里画（那里带了工具栏预留外边距，包在外层会把边距也
+    /// 涂上），分隔线这类块的内容边界就是块边界，直接在外层包。
+    fn needs_outer_selection_overlay(&self) -> bool {
+        self.cross_block_selection_covers_atomic_block() && !matches!(self.kind(), BlockKind::Table)
+    }
+
+    /// 跨块选择覆盖层：整块宽高的选中色，覆盖在被选中的自绘原子块上。
+    ///
+    /// 文字选中色是垫在字形下面画的，这里只能盖在自绘内容上面，所以把不透明度
+    /// 压到 0.55：暗色主题的选中色本身不透明，原样盖上去会把表格内容糊成一块。
+    fn cross_block_selection_overlay(theme: &Theme) -> Div {
+        let mut color = theme.colors.selection;
+        color.a = color.a.min(0.55);
+        div().absolute().inset_0().bg(color)
+    }
+
+    /// 跨块选择是否整块覆盖了当前这个自绘原子块（表格、分隔线）。
+    ///
+    /// 零可见长度的块在 `sync_cross_block_selection_visuals` 里会被打上
+    /// `editor_selection_range = Some(0..0)` 的「整块被选中」标记；文本层
+    /// 会把空区间过滤掉，因此只能由块渲染层自己画高亮。空段落同样是零长度，
+    /// 但它是空行分隔符，不在 `paints_own_atomic_content` 之列。
+    pub(crate) fn cross_block_selection_covers_atomic_block(&self) -> bool {
+        self.editor_selection_range.is_some()
+            && self.visible_len() == 0
+            && self.kind().paints_own_atomic_content()
     }
 }
 
@@ -3276,7 +3639,7 @@ impl Element for LinkFollowCursor {
         window: &mut Window,
         cx: &mut App,
     ) {
-        if hitbox.is_hovered(window) && window.modifiers().secondary() {
+        if hitbox.is_hovered(window) && window.modifiers().secondary(cx) {
             // The editor root repaints on follow-modifier toggles, so the hand
             // cursor re-evaluates here even while the pointer stays still.
             window.set_cursor_style(CursorStyle::PointingHand, hitbox);
@@ -3303,7 +3666,7 @@ mod tests {
     use gpui::{Hsla, Rgba};
 
     fn assert_color_near(color: Hsla, red: u8, green: u8, blue: u8, alpha: u8) {
-        let color = Rgba::from(color);
+        let color: Rgba = color.into();
         let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as i16;
         assert!((channel(color.r) - red as i16).abs() <= 1);
         assert!((channel(color.g) - green as i16).abs() <= 1);

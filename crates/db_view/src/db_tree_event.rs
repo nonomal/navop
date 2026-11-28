@@ -8,10 +8,14 @@ use crate::{
     },
     db_tree_view::{DbTreeView, DbTreeViewEvent},
     er_diagram::{ErDiagramConfig, open_er_diagram_tab},
+    sidebar::execution_history_panel::ExecutionHistoryPanel,
     sql_editor_view::SqlEditorTab,
     table_designer_tab::{TableDesigner, TableDesignerConfig},
 };
-use db::{DbNode, DbNodeType, GlobalDbState, RoutineIdentity, SqlResult, schema_for_new_query};
+use db::{
+    DbNode, DbNodeType, GlobalDbState, RoutineIdentity, SqlResult, TableObjectType,
+    schema_for_new_query,
+};
 use gpui::{
     App, AppContext, AsyncApp, Context, Entity, ParentElement, PathPromptOptions, Styled,
     Subscription, Window, div, px,
@@ -24,13 +28,24 @@ use one_core::storage::{
     import_query_sql_files,
 };
 use one_core::{
-    popup_window::{PopupWindowOptions, open_popup_window},
+    popup_window::{PopupWindowOptions, open_reusable_popup_window},
     tab_container::{TabContainer, TabItem},
 };
 use rust_i18n::t;
 use std::collections::{HashMap, HashSet};
 use tracing::log::{error, warn};
 use uuid::Uuid;
+
+/// 「导入数据 / 导出数据 / 运行 SQL 文件 / 转储 SQL 文件 / 数据比较 / 结构比较」这些弹窗的
+/// 复用键。macOS 上销毁原生窗口会踩到 Touch Bar KVO 竞态（`EXC_CRASH (SIGABRT)`），
+/// 所以它们统一改成关闭即隐藏；重新打开时用本次的参数重建 view，不会残留上一个表/连接的内容。
+/// 见 [`one_core::popup_window::open_reusable_popup_window`]。
+const IMPORT_DATA_WINDOW_KEY: &str = "db.import-data";
+const EXPORT_TABLE_WINDOW_KEY: &str = "db.export-table";
+const RUN_SQL_FILE_WINDOW_KEY: &str = "db.run-sql-file";
+const DUMP_SQL_FILE_WINDOW_KEY: &str = "db.dump-sql-file";
+const COMPARE_DATA_WINDOW_KEY: &str = "db.compare-data";
+const COMPARE_SCHEMA_WINDOW_KEY: &str = "db.compare-schema";
 
 const TAB_META_NODE_ID: &str = "node_id";
 const TAB_META_KIND: &str = "kind";
@@ -115,8 +130,8 @@ impl DatabaseEventHandler {
 
     fn format_query_table_reference(node: &DbNode, global_state: &GlobalDbState) -> Option<String> {
         let table = match node.node_type {
-            DbNodeType::Table => node.get_table_name()?,
-            DbNodeType::View => node.name.clone(),
+            DbNodeType::Table | DbNodeType::ForeignTable => node.get_table_name()?,
+            DbNodeType::View | DbNodeType::MaterializedView => node.name.clone(),
             _ => return None,
         };
         let plugin = global_state
@@ -139,9 +154,19 @@ impl DatabaseEventHandler {
         })
     }
 
+    fn table_object_type_for_node(node: &DbNode) -> TableObjectType {
+        match node.node_type {
+            DbNodeType::ForeignTable => TableObjectType::ForeignTable,
+            _ => TableObjectType::Table,
+        }
+    }
+
     fn query_title_for_node(node: &DbNode, database: Option<&str>) -> String {
         match node.node_type {
-            DbNodeType::Table | DbNodeType::View => format!("{} - Query", node.name),
+            DbNodeType::Table
+            | DbNodeType::ForeignTable
+            | DbNodeType::View
+            | DbNodeType::MaterializedView => format!("{} - Query", node.name),
             _ => format!("{} - Query", database.unwrap_or("New Query")),
         }
     }
@@ -176,6 +201,7 @@ impl DatabaseEventHandler {
         tab_container: Entity<TabContainer>,
         objects_panel: Entity<DatabaseObjectsPanel>,
         available_connection_ids: Vec<String>,
+        execution_history: Entity<ExecutionHistoryPanel>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -184,6 +210,7 @@ impl DatabaseEventHandler {
         let global_state = cx.global::<GlobalDbState>().clone();
         let tree_view_clone = db_tree_view.clone();
         let tree_available_connection_ids = available_connection_ids.clone();
+        let execution_history_for_tree = execution_history.clone();
 
         let tree_subscription = cx.subscribe_in(
             db_tree_view,
@@ -193,6 +220,7 @@ impl DatabaseEventHandler {
                 let tab_container = tab_container_clone.clone();
                 let objects_panel = objects_panel_clone.clone();
                 let tree_view = tree_view_clone.clone();
+                let execution_history = execution_history_for_tree.clone();
 
                 let get_node = |node_id: &str, cx: &mut Context<Self>| -> Option<DbNode> {
                     let node = tree_view.read(cx).get_node(node_id).cloned();
@@ -214,6 +242,7 @@ impl DatabaseEventHandler {
                                 node,
                                 tab_container,
                                 tree_available_connection_ids.clone(),
+                                execution_history.clone(),
                                 window,
                                 cx,
                             );
@@ -264,6 +293,7 @@ impl DatabaseEventHandler {
                                 node,
                                 tab_container,
                                 tree_view.clone(),
+                                execution_history.clone(),
                                 window,
                                 cx,
                             );
@@ -271,7 +301,13 @@ impl DatabaseEventHandler {
                     }
                     DbTreeViewEvent::OpenViewData { node_id } => {
                         if let Some(node) = get_node(&node_id, cx) {
-                            Self::handle_open_view_data(node, tab_container, window, cx);
+                            Self::handle_open_view_data(
+                                node,
+                                tab_container,
+                                execution_history.clone(),
+                                window,
+                                cx,
+                            );
                         }
                     }
                     DbTreeViewEvent::OpenFunction { node_id } => {
@@ -280,6 +316,7 @@ impl DatabaseEventHandler {
                                 node,
                                 tab_container,
                                 global_state,
+                                execution_history.clone(),
                                 window,
                                 cx,
                             );
@@ -291,6 +328,7 @@ impl DatabaseEventHandler {
                                 node,
                                 tab_container,
                                 global_state,
+                                execution_history.clone(),
                                 window,
                                 cx,
                             );
@@ -474,7 +512,13 @@ impl DatabaseEventHandler {
                     }
                     DbTreeViewEvent::OpenNamedQuery { node_id } => {
                         if let Some(node) = get_node(&node_id, cx) {
-                            Self::handle_open_named_query(node, tab_container, window, cx);
+                            Self::handle_open_named_query(
+                                node,
+                                tab_container,
+                                execution_history.clone(),
+                                window,
+                                cx,
+                            );
                         }
                     }
                     DbTreeViewEvent::RenameQuery { node_id } => {
@@ -527,6 +571,7 @@ impl DatabaseEventHandler {
         let global_state_for_objects = cx.global::<GlobalDbState>().clone();
         let tree_view_for_objects = db_tree_view.clone();
         let objects_available_connection_ids = available_connection_ids;
+        let execution_history_for_objects = execution_history;
 
         let database_objects = objects_panel.read(cx).database_objects().clone();
         let objects_subscription = cx.subscribe_in(
@@ -536,6 +581,7 @@ impl DatabaseEventHandler {
                 let tab_container = tab_container_for_objects.clone();
                 let global_state = global_state_for_objects.clone();
                 let tree_view = tree_view_for_objects.clone();
+                let execution_history = execution_history_for_objects.clone();
 
                 match event {
                     DatabaseObjectsEvent::TreeEvent { event } => {
@@ -615,6 +661,7 @@ impl DatabaseEventHandler {
                             node.clone(),
                             tab_container,
                             tree_view.clone(),
+                            execution_history.clone(),
                             window,
                             cx,
                         );
@@ -641,13 +688,20 @@ impl DatabaseEventHandler {
                         );
                     }
                     DatabaseObjectsEvent::OpenViewData { node } => {
-                        Self::handle_open_view_data(node.clone(), tab_container, window, cx);
+                        Self::handle_open_view_data(
+                            node.clone(),
+                            tab_container,
+                            execution_history.clone(),
+                            window,
+                            cx,
+                        );
                     }
                     DatabaseObjectsEvent::OpenFunction { node } => {
                         Self::handle_open_function(
                             node.clone(),
                             tab_container,
                             global_state,
+                            execution_history.clone(),
                             window,
                             cx,
                         );
@@ -657,6 +711,7 @@ impl DatabaseEventHandler {
                             node.clone(),
                             tab_container,
                             global_state,
+                            execution_history.clone(),
                             window,
                             cx,
                         );
@@ -676,12 +731,19 @@ impl DatabaseEventHandler {
                             node.clone(),
                             tab_container,
                             objects_available_connection_ids.clone(),
+                            execution_history.clone(),
                             window,
                             cx,
                         );
                     }
                     DatabaseObjectsEvent::OpenNamedQuery { node } => {
-                        Self::handle_open_named_query(node.clone(), tab_container, window, cx);
+                        Self::handle_open_named_query(
+                            node.clone(),
+                            tab_container,
+                            execution_history.clone(),
+                            window,
+                            cx,
+                        );
                     }
                     DatabaseObjectsEvent::RenameQuery { node } => {
                         Self::handle_rename_query(
@@ -815,6 +877,7 @@ impl DatabaseEventHandler {
         node: DbNode,
         tab_container: Entity<TabContainer>,
         available_connection_ids: Vec<String>,
+        execution_history: Entity<ExecutionHistoryPanel>,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -846,6 +909,8 @@ impl DatabaseEventHandler {
         );
         let tab_id_clone = tab_id.clone();
         let conn_id_clone = connection_id.clone();
+        // 详情页签是编辑器页签的兄弟：先把这个容器句柄带进内层闭包。
+        let host_tab_container = tab_container.clone();
 
         tab_container.update(cx, |container, cx| {
             container.activate_or_add_tab_lazy(
@@ -862,6 +927,8 @@ impl DatabaseEventHandler {
                                 new_file_directory: new_file_directory.clone(),
                                 initial_database: database.clone(),
                                 initial_schema: schema.clone(),
+                                execution_history: execution_history.clone(),
+                                tab_container: host_tab_container.clone(),
                             },
                             window,
                             cx,
@@ -1150,6 +1217,7 @@ impl DatabaseEventHandler {
         node: DbNode,
         tab_container: Entity<TabContainer>,
         tree_view: Entity<DbTreeView>,
+        execution_history: Entity<ExecutionHistoryPanel>,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -1201,6 +1269,7 @@ impl DatabaseEventHandler {
                                 connection_id: config_id_clone.clone(),
                                 database_type,
                                 editable: true,
+                                execution_history: execution_history.clone(),
                             },
                             window,
                             cx,
@@ -1241,6 +1310,7 @@ impl DatabaseEventHandler {
     fn handle_open_view_data(
         node: DbNode,
         tab_container: Entity<TabContainer>,
+        execution_history: Entity<ExecutionHistoryPanel>,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -1283,6 +1353,7 @@ impl DatabaseEventHandler {
                                 connection_id: config_id_clone.clone(),
                                 database_type,
                                 editable: false,
+                                execution_history: execution_history.clone(),
                             },
                             window,
                             cx,
@@ -1303,6 +1374,7 @@ impl DatabaseEventHandler {
         node: DbNode,
         tab_container: Entity<TabContainer>,
         global_state: GlobalDbState,
+        execution_history: Entity<ExecutionHistoryPanel>,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -1334,6 +1406,7 @@ impl DatabaseEventHandler {
                         let tab_id_for_item = tab_id.clone();
                         let connection_id_for_item = connection_id.clone();
                         let tab_metadata = tab_metadata.clone();
+                        let host_tab_container = tab_container.clone();
                         tab_container.update(cx, |container, cx| {
                             container.activate_or_add_tab_lazy(
                                 tab_id.clone(),
@@ -1351,6 +1424,8 @@ impl DatabaseEventHandler {
                                                 new_file_directory: None,
                                                 initial_database: Some(database.clone()),
                                                 initial_schema: schema.clone(),
+                                                execution_history: execution_history.clone(),
+                                                tab_container: host_tab_container.clone(),
                                             },
                                             window,
                                             cx,
@@ -1394,6 +1469,7 @@ impl DatabaseEventHandler {
         node: DbNode,
         tab_container: Entity<TabContainer>,
         global_state: GlobalDbState,
+        execution_history: Entity<ExecutionHistoryPanel>,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -1425,6 +1501,7 @@ impl DatabaseEventHandler {
                         let tab_id_for_item = tab_id.clone();
                         let connection_id_for_item = connection_id.clone();
                         let tab_metadata = tab_metadata.clone();
+                        let host_tab_container = tab_container.clone();
                         tab_container.update(cx, |container, cx| {
                             container.activate_or_add_tab_lazy(
                                 tab_id.clone(),
@@ -1442,6 +1519,8 @@ impl DatabaseEventHandler {
                                                 new_file_directory: None,
                                                 initial_database: Some(database.clone()),
                                                 initial_schema: schema.clone(),
+                                                execution_history: execution_history.clone(),
+                                                tab_container: host_tab_container.clone(),
                                             },
                                             window,
                                             cx,
@@ -1615,10 +1694,12 @@ impl DatabaseEventHandler {
             cx,
         );
 
-        open_popup_window(
+        open_reusable_popup_window(
             PopupWindowOptions::new(t!("Table.import_data_to_table").to_string())
                 .size(900.0, 600.0),
+            IMPORT_DATA_WINDOW_KEY,
             move |_window, _cx| import_view.clone(),
+            Some(window),
             cx,
         );
     }
@@ -1677,9 +1758,11 @@ impl DatabaseEventHandler {
         })
         .detach();
 
-        open_popup_window(
+        open_reusable_popup_window(
             PopupWindowOptions::new(t!("ImportExport.export_table").to_string()).size(800.0, 600.0),
+            EXPORT_TABLE_WINDOW_KEY,
             move |_window, _cx| export_view.clone(),
+            Some(window),
             cx,
         );
     }
@@ -1941,6 +2024,7 @@ impl DatabaseEventHandler {
                 .overlay(false)
                 .child(editor_view.clone())
                 .width(px(700.0))
+                .confirm()
                 .button_props(DialogButtonProps::default().ok_text(t!("Common.create").to_string()))
                 .on_ok(move |_, _window, cx| {
                     let sql = editor_view_ok.read(cx).get_sql(cx);
@@ -2028,7 +2112,6 @@ impl DatabaseEventHandler {
                     false
                 })
                 .on_cancel(|_, _window, _cx| true)
-                .footer(|ok, cancel, window, cx| vec![cancel(window, cx), ok(window, cx)])
         });
     }
 
@@ -2072,6 +2155,7 @@ impl DatabaseEventHandler {
                 .child(editor_view.clone())
                 .overlay(false)
                 .width(px(700.0))
+                .confirm()
                 .button_props(DialogButtonProps::default().ok_text(t!("Common.save").to_string()))
                 .on_ok(move |_, _window, cx| {
                     let sql = editor_view_ok.read(cx).get_sql(cx);
@@ -2148,7 +2232,6 @@ impl DatabaseEventHandler {
                     false
                 })
                 .on_cancel(|_, _window, _cx| true)
-                .footer(|ok, cancel, window, cx| vec![cancel(window, cx), ok(window, cx)])
         });
     }
 
@@ -2351,6 +2434,7 @@ impl DatabaseEventHandler {
                 .title(t!("DbTreeEvent.create_schema_title", name = database_name).to_string())
                 .child(editor_view.clone())
                 .width(px(600.0))
+                .confirm()
                 .button_props(DialogButtonProps::default().ok_text(t!("Common.create").to_string()))
                 .on_ok(move |_, _window, cx| {
                     let sql = editor_view_ok.read(cx).get_sql(cx);
@@ -2435,7 +2519,6 @@ impl DatabaseEventHandler {
                     false
                 })
                 .on_cancel(|_, _window, _cx| true)
-                .footer(|ok, cancel, window, cx| vec![cancel(window, cx), ok(window, cx)])
         });
     }
 
@@ -3042,12 +3125,13 @@ impl DatabaseEventHandler {
                                 };
 
                             let task = state
-                                .drop_table(
+                                .drop_table_like(
                                     &mut cx.clone(),
                                     node.connection_id.clone(),
                                     database,
                                     schema,
                                     table_name.clone(),
+                                    Self::table_object_type_for_node(&node),
                                 )
                                 .await;
 
@@ -3154,14 +3238,27 @@ impl DatabaseEventHandler {
                                 .get("database")
                                 .map(|s| s.to_string())
                                 .unwrap_or_default();
-                            let result = state
-                                .drop_view(
-                                    cx,
-                                    node.connection_id.clone(),
-                                    database,
-                                    node.name.clone(),
-                                )
-                                .await;
+                            let schema = node.get_schema_name();
+                            let result = if node.node_type == DbNodeType::MaterializedView {
+                                state
+                                    .drop_materialized_view(
+                                        cx,
+                                        node.connection_id.clone(),
+                                        database,
+                                        schema,
+                                        node.name.clone(),
+                                    )
+                                    .await
+                            } else {
+                                state
+                                    .drop_view(
+                                        cx,
+                                        node.connection_id.clone(),
+                                        database,
+                                        node.name.clone(),
+                                    )
+                                    .await
+                            };
                             match result {
                                 Ok(_) => removed.push(node.id.clone()),
                                 Err(error) => {
@@ -3338,6 +3435,7 @@ impl DatabaseEventHandler {
         let database_name = node.get_database_name();
         let schema_name = node.get_schema_name();
         let table_name = node.get_table_name();
+        let object_type = Self::table_object_type_for_node(&node);
         let window_id = cx.active_window();
 
         window.open_dialog(cx, move |dialog, _window, _cx| {
@@ -3393,12 +3491,13 @@ impl DatabaseEventHandler {
                         };
 
                         let task = state
-                            .drop_table(
+                            .drop_table_like(
                                 &mut cx.clone(),
                                 conn_id.clone(),
                                 database,
                                 schema,
                                 tbl_name_value.clone(),
+                                object_type,
                             )
                             .await;
 
@@ -3459,6 +3558,8 @@ impl DatabaseEventHandler {
         let connection_id = node.connection_id.clone();
         let old_table_name = node.name.clone();
         let metadata = node.metadata.clone();
+        let object_type = Self::table_object_type_for_node(&node);
+        let schema = node.get_schema_name();
 
         // 创建输入框状态
         let input_state = cx.new(|cx| {
@@ -3472,6 +3573,7 @@ impl DatabaseEventHandler {
             let conn_id = connection_id.clone();
             let old_name = old_table_name.clone();
             let meta = metadata.clone();
+            let schema = schema.clone();
             let state = global_state.clone();
             let input = input_state.clone();
             let tree = tree_view.clone();
@@ -3516,6 +3618,7 @@ impl DatabaseEventHandler {
                     let conn_id = conn_id.clone();
                     let old_name = old_name.clone();
                     let meta = meta.clone();
+                    let schema = schema.clone();
                     let state = state.clone();
                     let tree = tree.clone();
 
@@ -3529,12 +3632,14 @@ impl DatabaseEventHandler {
                         let db_node_id = format!("{}:{}", conn_id, database);
 
                         let task = state
-                            .rename_table(
+                            .rename_table_like(
                                 cx,
                                 conn_id.clone(),
                                 database,
+                                schema,
                                 old_name.clone(),
                                 new_name.clone(),
+                                object_type,
                             )
                             .await;
                         match task {
@@ -3869,12 +3974,15 @@ impl DatabaseEventHandler {
         let view_name = node.name.clone();
         let view_node_id = node.id.clone();
         let metadata = node.metadata.clone();
+        let schema = node.get_schema_name();
+        let is_materialized = node.node_type == DbNodeType::MaterializedView;
 
         window.open_dialog(cx, move |dialog, _window, _cx| {
             let conn_id = connection_id.clone();
             let v_name = view_name.clone();
             let v_node_id = view_node_id.clone();
             let meta = metadata.clone();
+            let schema = schema.clone();
             let state = global_state.clone();
             let v_name_display = view_name.clone();
             let tree = tree_view.clone();
@@ -3901,6 +4009,7 @@ impl DatabaseEventHandler {
                     let v_name = v_name.clone();
                     let v_node_id = v_node_id.clone();
                     let meta = meta.clone();
+                    let schema = schema.clone();
                     let state = state.clone();
                     let v_name_log = v_name.clone();
                     let tree = tree.clone();
@@ -3911,9 +4020,21 @@ impl DatabaseEventHandler {
                             .get("database")
                             .map(|s| s.to_string())
                             .unwrap_or_default();
-                        let result = state
-                            .drop_view(cx, conn_id.clone(), database, v_name.clone())
-                            .await;
+                        let result = if is_materialized {
+                            state
+                                .drop_materialized_view(
+                                    cx,
+                                    conn_id.clone(),
+                                    database,
+                                    schema,
+                                    v_name.clone(),
+                                )
+                                .await
+                        } else {
+                            state
+                                .drop_view(cx, conn_id.clone(), database, v_name.clone())
+                                .await
+                        };
 
                         match result {
                             Ok(_) => {
@@ -3954,6 +4075,7 @@ impl DatabaseEventHandler {
     fn handle_open_named_query(
         node: DbNode,
         tab_container: Entity<TabContainer>,
+        execution_history: Entity<ExecutionHistoryPanel>,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -3982,6 +4104,7 @@ impl DatabaseEventHandler {
             let tab_id_clone = tab_id.clone();
             let conn_id_clone = connection_id.clone();
             let tab_metadata_clone = tab_metadata.clone();
+            let host_tab_container = tab_container.clone();
 
             tab_container.update(cx, |container, cx| {
                 container.activate_or_add_tab_lazy(
@@ -3998,6 +4121,8 @@ impl DatabaseEventHandler {
                                     new_file_directory: None,
                                     initial_database: database.clone(),
                                     initial_schema: schema.clone(),
+                                    execution_history: execution_history.clone(),
+                                    tab_container: host_tab_container.clone(),
                                 },
                                 window,
                                 cx,
@@ -4265,9 +4390,21 @@ impl DatabaseEventHandler {
             None
         };
 
-        open_popup_window(
+        open_reusable_popup_window(
             PopupWindowOptions::new(t!("ImportExport.run_sql_file").to_string()).size(800.0, 520.0),
-            move |window, cx| SqlRunView::new(connection_id, database, schema, window, cx),
+            RUN_SQL_FILE_WINDOW_KEY,
+            // factory 会被多次调用（每次重新显示都重建 view），所以在里面 clone，
+            // 让外层闭包保持 `Fn`。
+            move |window, cx| {
+                SqlRunView::new(
+                    connection_id.clone(),
+                    database.clone(),
+                    schema.clone(),
+                    window,
+                    cx,
+                )
+            },
+            Some(_window),
             cx,
         );
     }
@@ -4325,24 +4462,27 @@ impl DatabaseEventHandler {
                     let table = table.clone();
 
                     cx.update_window(window_id, |_entity, _window, cx| {
-                        open_popup_window(
+                        open_reusable_popup_window(
                             PopupWindowOptions::new(t!("ImportExport.dump_sql_file").to_string())
                                 .size(800.0, 510.0),
+                            DUMP_SQL_FILE_WINDOW_KEY,
+                            // factory 会被多次调用（每次重新显示都重建 view），所以在里面 clone。
                             move |window, cx| {
                                 SqlDumpView::new(
                                     crate::import_export::sql_dump_view::SqlDumpViewParams {
-                                        connection_id: config_id,
-                                        server_info,
-                                        database,
-                                        schema,
-                                        table,
-                                        output_path,
+                                        connection_id: config_id.clone(),
+                                        server_info: server_info.clone(),
+                                        database: database.clone(),
+                                        schema: schema.clone(),
+                                        table: table.clone(),
+                                        output_path: output_path.clone(),
                                         mode,
                                     },
                                     window,
                                     cx,
                                 )
                             },
+                            None,
                             cx,
                         );
                     })
@@ -4389,9 +4529,11 @@ impl DatabaseEventHandler {
 
         let title = DataCompareWindow::popup_title_for(&node);
         let compare_view = DataCompareWindow::new(node, window, cx);
-        open_popup_window(
+        open_reusable_popup_window(
             PopupWindowOptions::new(title).size(1100.0, 780.0),
+            COMPARE_DATA_WINDOW_KEY,
             move |_window, _cx| compare_view.clone(),
+            Some(window),
             cx,
         );
     }
@@ -4402,9 +4544,11 @@ impl DatabaseEventHandler {
 
         let title = SchemaCompareWindow::popup_title_for(&node);
         let compare_view = SchemaCompareWindow::new(node, window, cx);
-        open_popup_window(
+        open_reusable_popup_window(
             PopupWindowOptions::new(title).size(1100.0, 780.0),
+            COMPARE_SCHEMA_WINDOW_KEY,
             move |_window, _cx| compare_view.clone(),
+            Some(window),
             cx,
         );
     }
@@ -4563,14 +4707,14 @@ mod tests {
     }
 
     #[test]
-    fn database_dialog_custom_footers_capture_latest_callbacks() {
+    fn database_dialogs_bind_callbacks_and_button_props() {
         let source = include_str!("db_tree_event.rs");
-        assert_dialog_footer_after_callbacks(source, "fn handle_create_database(");
-        assert_dialog_footer_after_callbacks(source, "fn handle_edit_database(");
-        assert_dialog_footer_after_callbacks(source, "fn handle_create_schema(");
+        assert_dialog_callbacks_and_buttons(source, "fn handle_create_database(");
+        assert_dialog_callbacks_and_buttons(source, "fn handle_edit_database(");
+        assert_dialog_callbacks_and_buttons(source, "fn handle_create_schema(");
     }
 
-    fn assert_dialog_footer_after_callbacks(source: &str, marker: &str) {
+    fn assert_dialog_callbacks_and_buttons(source: &str, marker: &str) {
         let start = source.find(marker).expect("handler exists");
         let rest = &source[start..];
         let end = rest
@@ -4582,11 +4726,10 @@ mod tests {
         let on_cancel = body
             .find(".on_cancel(")
             .expect("handler binds cancel callback");
-        let footer = body.find(".footer(").expect("handler uses custom footer");
-
-        assert!(
-            on_ok < footer && on_cancel < footer,
-            "{marker} must bind dialog callbacks before building custom footer buttons"
-        );
+        let buttons = body
+            .find(".button_props(")
+            .expect("handler configures dialog buttons");
+        assert_ne!(on_ok, on_cancel);
+        assert_ne!(on_ok, buttons);
     }
 }

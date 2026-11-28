@@ -34,9 +34,8 @@ impl TerminalView {
             });
             return;
         }
-        // SGR 鼠标模式下把按钮按下事件交给 TUI，跳过 selection/URL/dismiss
-        if self.try_report_sgr_mouse_button(event.button, event.position, event.modifiers, true, cx)
-        {
+        // 鼠标报告模式下把按钮按下事件交给 TUI，跳过 selection/URL/dismiss
+        if self.try_report_mouse_button(event.button, event.position, event.modifiers, true, cx) {
             return;
         }
         tracing::debug!(
@@ -143,8 +142,8 @@ impl TerminalView {
         if !self.accepts_live_terminal_input(cx) {
             return;
         }
-        // SGR 鼠标模式下中键按下走 TUI 报告而不是 middle-click paste
-        if self.try_report_sgr_mouse_button(
+        // 鼠标报告模式下中键按下走 TUI 报告而不是 middle-click paste
+        if self.try_report_mouse_button(
             MouseButton::Middle,
             event.position,
             event.modifiers,
@@ -156,11 +155,10 @@ impl TerminalView {
         if !self.middle_click_paste {
             return;
         }
-        if let Some(clipboard) = cx.read_from_clipboard() {
-            if let Some(text) = clipboard.text() {
-                self.paste_text(&text, window, cx);
-            }
-        }
+        // 中键粘贴也必须先识别剪贴板图片。直接读取 `clipboard.text()` 会在
+        // 剪贴板同时包含图片和文件路径文本时，把本地临时路径当普通文本粘贴到
+        // 远端，而不是走图片上传流程。
+        self.paste(&Paste, window, cx);
     }
 
     pub(super) fn handle_right_mouse_down(

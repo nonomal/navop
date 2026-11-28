@@ -4,14 +4,16 @@ use gpui::{
     Render, SharedString, Styled, UniformListScrollHandle, Window, div, uniform_list,
 };
 use gpui_component::{
-    ActiveTheme, FunctionalIcon, Icon, IconName, Sizable, Size,
-    button::{Button, ButtonVariants, IconButton, IconButtonRole},
+    ActiveTheme, Icon, Sizable, Size,
+    button::{Button, ButtonVariants},
     h_flex,
     input::Input,
     tooltip::Tooltip,
     v_flex,
 };
+use one_assets::IconName;
 use one_core::storage::{TerminalCommandHistory, TerminalCommandHistorySort};
+use one_ui::{IconButton, IconButtonRole};
 use rust_i18n::t;
 use std::ops::Range;
 
@@ -74,7 +76,10 @@ impl HistoryCommandPanel {
             .label(label.into())
             .xsmall()
             .when(self.sort == sort, |button| button.primary())
-            .when(self.sort != sort, |button| button.ghost())
+            .when(self.sort != sort, |button| {
+                // ghost 变体文字色读全局主题，在终端配色下不可见，改用终端配色 variant
+                button.custom(self.colors.icon_button_variant(self.colors.foreground, cx))
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.set_sort(sort, cx);
             }))
@@ -216,11 +221,11 @@ impl HistoryCommandPanel {
     ) -> impl IntoElement {
         IconButton::new(
             SharedString::from(format!("history-favorite-{index}")),
-            FunctionalIcon::new(if favorite {
+            if favorite {
                 IconName::StarOff
             } else {
                 IconName::Star
-            }),
+            },
         )
         .role(IconButtonRole::Compact)
         .tooltip(if favorite {
@@ -242,7 +247,7 @@ impl HistoryCommandPanel {
     ) -> impl IntoElement {
         IconButton::new(
             SharedString::from(format!("history-paste-{index}")),
-            FunctionalIcon::new(IconName::Paste),
+            IconName::Paste,
         )
         .role(IconButtonRole::Compact)
         .tooltip(t!("HistoryCommand.paste").to_string())
@@ -259,7 +264,7 @@ impl HistoryCommandPanel {
     ) -> impl IntoElement {
         IconButton::new(
             SharedString::from(format!("history-delete-{index}")),
-            FunctionalIcon::new(IconName::Delete),
+            IconName::Delete,
         )
         .role(IconButtonRole::Compact)
         .text_color(cx.theme().danger)
@@ -279,7 +284,11 @@ impl HistoryCommandPanel {
                 div()
                     .text_sm()
                     .text_color(self.colors.muted_foreground)
-                    .child(t!("HistoryCommand.no_commands").to_string()),
+                    .child(if self.remote_history_unavailable {
+                        t!("HistoryCommand.remote_history_unavailable").to_string()
+                    } else {
+                        t!("HistoryCommand.no_commands").to_string()
+                    }),
             )
     }
 }

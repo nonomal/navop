@@ -1,10 +1,10 @@
 # Teams, sync, and encryption security
 
-Navop supports personal sync and team-shared connection configuration. The website handles OTP sign-in, teams, and membership; the desktop application performs local encryption, decryption, and actual connection use. Cloud storage contains locally produced ciphertext, not directly readable credentials.
+Navop supports personal sync and team-shared connection configuration. Accounts, sign-in, teams, members, and team keys are all managed in the app's **Team** page. The app performs local encryption, decryption, and actual connection use, and cloud storage contains locally produced ciphertext, not directly readable credentials.
 
 ## Sign in and assign roles
 
-Use the one-time OTP sent by the website. Team roles are Owner, Admin, and Member. Owners handle highest-level management and handoff, Admins manage members and team configuration, and Members use authorized resources. Follow the current UI permission messages.
+Sign in from the app with your email password or a one-time OTP. Team roles are Owner, Admin, and Member. Owners handle highest-level management and handoff, Admins manage members and team configuration, and Members use authorized resources. Follow the current UI permission messages.
 
 Verify email and least-required role before inviting. Removing, leaving, or downgrading affects sync access. The only Owner should transfer responsibility before departure.
 
@@ -13,6 +13,8 @@ Verify email and least-required role before inviting. Removing, leaving, or down
 The master key encrypts database passwords, SSH private keys, and related secrets locally. Personal sync uploads ciphertext. A new device still needs the correct master key, and the website cannot recover one that is forgotten.
 
 Back it up through a secure offline method. Never send it through chat, email, shared Notes, or reuse it as an account password. The home workspace groups personal and team keys separately, so confirm which key type a connection uses before opening or creating it; a team key only applies to authorized shared connections.
+
+Personal sync can target a Folder, a Git repository, or a WebDAV server: Folder and Git need a local directory or repository, while WebDAV only needs a server URL, user name, and password — the password is sealed to disk rather than stored in the clear, which suits Jianguoyun, Synology, Nextcloud, and self-hosted servers. WebDAV has no local directory to watch, so a 60-second scan drives syncing; a collection is created on the server before the first write, and if the server reports the directory as unavailable, create it or check write permission rather than retrying. The settings page shows only the items of the selected backend.
 
 ## Resolve sync conflicts
 

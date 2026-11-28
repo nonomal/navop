@@ -3,7 +3,7 @@ use gpui_component::Placement;
 use one_core::tab_container::{TabContent as _, TabContentEvent};
 
 use super::pane_tab_transfer::TerminalPaneTabMetadata;
-use super::{TerminalPaneId, TerminalWorkspace};
+use super::{TerminalPaneId, TerminalWorkspace, TerminalWorkspaceEvent};
 use crate::view::{TerminalPaneEvent, TerminalView};
 
 impl TerminalWorkspace {
@@ -17,14 +17,19 @@ impl TerminalWorkspace {
         let Some(source_pane) = self.panes.get(&target).cloned() else {
             return false;
         };
+        if source_pane.update(cx, |pane, cx| pane.split_tmux_window(placement, window, cx)) {
+            return true;
+        }
         if !source_pane.read(cx).duplicate_supported(cx) {
             return false;
         }
         let Some(source) = source_pane.read(cx).duplicate_source_snapshot(cx) else {
             return false;
         };
+        let profile_title = source_pane.read(cx).local_profile_title();
         let pane = cx.new(|cx| {
-            TerminalView::new_from_duplicate_source(source, window, cx).with_workspace_pane()
+            TerminalView::new_from_duplicate_source(source, profile_title, window, cx)
+                .with_workspace_pane()
         });
         self.insert_pane(
             target,
@@ -46,8 +51,23 @@ impl TerminalWorkspace {
         let focus_subscription = cx.subscribe_in(
             &pane,
             window,
-            |this, pane, event: &TerminalPaneEvent, _window, cx| match event {
+            move |this, pane, event: &TerminalPaneEvent, window, cx| match event {
                 TerminalPaneEvent::Focused => this.activate_entity(pane.clone(), cx),
+                TerminalPaneEvent::OpenSftp(connection) => {
+                    cx.emit(TerminalWorkspaceEvent::OpenSftp(connection.clone()));
+                }
+                TerminalPaneEvent::SaveAsConnection(connection) => {
+                    cx.emit(TerminalWorkspaceEvent::SaveAsConnection(connection.clone()));
+                }
+                // Ctrl+D 断开后再按一次：单 pane 标签关整个标签页，多 pane 只关当前 pane。
+                TerminalPaneEvent::RecordingChanged => cx.notify(),
+                TerminalPaneEvent::ClosePaneRequested => {
+                    if this.panes.len() <= 1 {
+                        cx.emit(TabContentEvent::CloseRequested);
+                    } else {
+                        this.request_close_pane(pane_id, window, cx);
+                    }
+                }
             },
         );
         let content_subscription = cx.subscribe_in(
@@ -191,5 +211,20 @@ mod tests {
             TerminalPaneId::new(2),
             &TabContentEvent::StateChanged,
         ));
+    }
+
+    #[test]
+    fn workspace_split_proxies_tmux_before_creating_a_navop_pane() {
+        let source = include_str!("actions.rs");
+        let tmux_split = source
+            .find("pane.split_tmux_window(placement, window, cx)")
+            .expect("tmux split route");
+        let duplicate_source = source
+            .find("duplicate_source_snapshot(cx)")
+            .expect("duplicate fallback");
+        assert!(
+            tmux_split < duplicate_source,
+            "tmux split must be attempted before duplicating a Navop pane"
+        );
     }
 }

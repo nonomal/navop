@@ -5,10 +5,8 @@ use dashmap::DashMap;
 use gpui::Global;
 use parking_lot::RwLock;
 
-use super::connector::{LlmConnector, LlmProvider};
-use super::onet_cli_provider::OnetCliLLMProvider;
-use super::types::{ProviderConfig, ProviderType};
-use crate::cloud_sync::client::CloudApiClient;
+use super::connector::{LLM_CLIENT_TIMEOUT_SECS, LlmConnector, LlmProvider};
+use super::types::ProviderConfig;
 use crate::settings::GlobalProxySettings;
 
 struct ProviderCacheEntry {
@@ -18,22 +16,17 @@ struct ProviderCacheEntry {
 
 pub struct ProviderManager {
     providers: Arc<DashMap<i64, ProviderCacheEntry>>,
-    cloud_client: RwLock<Option<Arc<dyn CloudApiClient>>>,
     proxy_url: RwLock<Option<String>>,
+    request_timeout_secs: RwLock<Option<u64>>,
 }
 
 impl ProviderManager {
     pub fn new() -> Self {
         Self {
             providers: Arc::new(DashMap::new()),
-            cloud_client: RwLock::new(None),
             proxy_url: RwLock::new(None),
+            request_timeout_secs: RwLock::new(None),
         }
-    }
-
-    /// 设置云端 API 客户端（用于 OnetCli Provider）
-    pub fn set_cloud_client(&self, client: Arc<dyn CloudApiClient>) {
-        *self.cloud_client.write() = Some(client);
     }
 
     pub fn set_proxy_url(&self, proxy_url: Option<String>) {
@@ -51,9 +44,31 @@ impl ProviderManager {
         self.proxy_url.read().clone()
     }
 
+    /// 设置模型请求空闲超时（秒）；`None` 时回落到 LLM 客户端默认值。
+    pub fn set_request_timeout_secs(&self, request_timeout_secs: Option<u64>) {
+        let mut current = self.request_timeout_secs.write();
+        if *current != request_timeout_secs {
+            *current = request_timeout_secs;
+            self.clear_cache();
+        }
+    }
+
+    pub fn request_timeout_secs(&self) -> Option<u64> {
+        *self.request_timeout_secs.read()
+    }
+
     pub async fn get_provider(&self, config: &ProviderConfig) -> Result<Arc<dyn LlmProvider>> {
         let id = config.id;
-        let proxy_url = self.proxy_url();
+        // 供应商级代理解析：显式配置优先，留空则跟随全局代理。
+        let provider_proxy = config
+            .proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let global_proxy = self.proxy_url();
+        let proxy_url = provider_proxy
+            .map(str::to_string)
+            .or_else(|| global_proxy.clone());
         let signature = provider_cache_signature(config, proxy_url.as_deref());
 
         if let Some(entry) = self.providers.get(&id)
@@ -66,21 +81,13 @@ impl ProviderManager {
             anyhow::bail!("Provider is disabled: {}", id);
         }
 
-        let provider: Arc<dyn LlmProvider> = match config.provider_type {
-            ProviderType::OnetCli => {
-                let cloud_client = self.cloud_client.read().clone().ok_or_else(|| {
-                    anyhow::anyhow!("CloudApiClient not set for OnetCli provider")
-                })?;
-
-                let onet_provider = OnetCliLLMProvider::new(cloud_client);
-
-                Arc::new(onet_provider)
-            }
-            _ => {
-                let connector = LlmConnector::from_config_with_proxy(config, proxy_url.as_deref())?;
-                Arc::new(connector)
-            }
-        };
+        let provider: Arc<dyn LlmProvider> =
+            Arc::new(LlmConnector::from_config_with_proxy_and_timeout(
+                config,
+                proxy_url.as_deref(),
+                self.request_timeout_secs()
+                    .unwrap_or(LLM_CLIENT_TIMEOUT_SECS),
+            )?);
 
         self.providers.insert(
             id,
@@ -109,8 +116,9 @@ impl Default for ProviderManager {
 }
 
 fn provider_cache_signature(config: &ProviderConfig, proxy_url: Option<&str>) -> String {
+    let extra_headers = serde_json::to_string(&config.extra_headers).unwrap_or_default();
     format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         config.provider_type.as_str(),
         config.model,
         config.api_base.as_deref().unwrap_or_default(),
@@ -119,6 +127,8 @@ fn provider_cache_signature(config: &ProviderConfig, proxy_url: Option<&str>) ->
         config.enabled,
         config.name,
         proxy_url.unwrap_or_default(),
+        extra_headers,
+        config.proxy.as_deref().unwrap_or_default(),
     )
 }
 
@@ -145,11 +155,6 @@ impl GlobalProviderState {
         Arc::clone(&self.manager)
     }
 
-    /// 设置云端 API 客户端
-    pub fn set_cloud_client(&self, client: Arc<dyn CloudApiClient>) {
-        self.manager.set_cloud_client(client);
-    }
-
     pub fn set_proxy_settings(&self, proxy_settings: &GlobalProxySettings) -> Result<(), String> {
         self.manager.set_proxy_url(
             proxy_settings
@@ -161,6 +166,11 @@ impl GlobalProviderState {
 
     pub fn set_proxy_url(&self, proxy_url: Option<String>) {
         self.manager.set_proxy_url(proxy_url);
+    }
+
+    /// 设置模型请求空闲超时（秒）；`None` 时使用 LLM 客户端默认值。
+    pub fn set_request_timeout_secs(&self, request_timeout_secs: Option<u64>) {
+        self.manager.set_request_timeout_secs(request_timeout_secs);
     }
 }
 
@@ -175,6 +185,7 @@ impl Global for GlobalProviderState {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::types::ProviderType;
 
     #[test]
     fn provider_cache_signature_changes_with_model() {
@@ -188,6 +199,26 @@ mod tests {
         };
         let mut changed = base.clone();
         changed.model = "qwen3.5-plus".to_string();
+
+        assert_ne!(
+            provider_cache_signature(&base, None),
+            provider_cache_signature(&changed, None)
+        );
+    }
+
+    #[test]
+    fn provider_cache_signature_changes_with_extra_headers() {
+        let base = ProviderConfig {
+            id: 1,
+            provider_type: ProviderType::OpenAICompatible,
+            name: "opencode-go".to_string(),
+            api_key: Some("sk-test".to_string()),
+            api_base: Some("https://opencode.ai/inference/go/openai/v1".to_string()),
+            model: "deepseek-v4.1-flash".to_string(),
+            ..Default::default()
+        };
+        let mut changed = base.clone();
+        changed.extra_headers = vec![("x-opencode-session".to_string(), "ses_changed".to_string())];
 
         assert_ne!(
             provider_cache_signature(&base, None),
@@ -226,6 +257,19 @@ mod tests {
 
         manager.set_proxy_url(None);
         assert_eq!(manager.proxy_url(), None);
+    }
+
+    #[test]
+    fn provider_manager_tracks_current_request_timeout() {
+        let manager = ProviderManager::new();
+
+        assert_eq!(manager.request_timeout_secs(), None);
+
+        manager.set_request_timeout_secs(Some(600));
+        assert_eq!(manager.request_timeout_secs(), Some(600));
+
+        manager.set_request_timeout_secs(None);
+        assert_eq!(manager.request_timeout_secs(), None);
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! depend on asset paths or scatter project-specific icon choices throughout
 //! the renderer.
 
-use gpui_component::IconName;
+use one_assets::IconName;
 
 use crate::components::CalloutVariant;
 
@@ -27,4 +27,12 @@ pub(crate) mod indicators {
     use super::IconName;
 
     pub(crate) const CHECKED: IconName = IconName::Check;
+}
+
+pub(crate) mod alignment {
+    use super::IconName;
+
+    pub(crate) const LEFT: IconName = IconName::PanelLeft;
+    pub(crate) const CENTER: IconName = IconName::Menu;
+    pub(crate) const RIGHT: IconName = IconName::PanelRight;
 }

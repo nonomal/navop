@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use crate::{RusshChannel, RusshClient, ShellIntegrationSetup, SshClient, SshConnectConfig};
+use crate::{RusshChannel, RusshClient, SshClient, SshConnectConfig};
 
 /// 缓存命中时探活节流窗口：距离上次成功 ping 小于该值跳过 ping。
 const PING_THROTTLE: Duration = Duration::from_secs(5);
@@ -15,6 +15,9 @@ const PING_THROTTLE: Duration = Duration::from_secs(5);
 #[async_trait]
 trait SharedSessionClient: Send + Sync {
     fn is_connected(&self) -> bool;
+    fn x11_status(&self) -> Option<crate::X11ForwardingStatus> {
+        None
+    }
     async fn ping(&self) -> Result<()>;
     async fn disconnect(&mut self) -> Result<()>;
 }
@@ -26,8 +29,6 @@ trait SharedSessionConnector<C>: Send + Sync {
 
 struct SessionState<C> {
     client: Option<Arc<Mutex<C>>>,
-    /// 与 `client` 同生命周期的 shell integration 结果缓存。`invalidate`/`disconnect` 会一并清空。
-    shell_integration: Option<ShellIntegrationSetup>,
     /// 正在进行的 connect 协程会登记一个 sticky completion token，其他等待者订阅它以避免并发
     /// connect。CancellationToken 的完成信号不会像一次性 Notify wakeup 那样丢失。
     connecting: Option<Arc<ConnectionFlight>>,
@@ -39,7 +40,6 @@ impl<C> Default for SessionState<C> {
     fn default() -> Self {
         Self {
             client: None,
-            shell_integration: None,
             connecting: None,
             last_ping: None,
         }
@@ -107,6 +107,8 @@ struct SessionPool<C, K> {
     config: RwLock<SessionConfig>,
     connector: K,
     state: Mutex<SessionState<C>>,
+    /// 最近一次已解析的 transport X11 状态，供锁忙或重连窗口无阻塞读取。
+    last_x11_status: RwLock<Option<crate::X11ForwardingStatus>>,
     shutdown: CancellationToken,
     /// Serializes successful client checkout/publication with the synchronous
     /// shutdown gate.  Once `request_shutdown()` returns, no connection can
@@ -132,6 +134,7 @@ where
             }),
             connector,
             state: Mutex::new(SessionState::default()),
+            last_x11_status: RwLock::new(None),
             shutdown: CancellationToken::new(),
             shutdown_publication: RwLock::new(()),
         }
@@ -139,6 +142,36 @@ where
 
     fn config(&self) -> SshConnectConfig {
         self.config_snapshot().0
+    }
+
+    fn x11_status(&self) -> Option<crate::X11ForwardingStatus> {
+        let client = match self.state.try_lock() {
+            Ok(state) => state.client.clone(),
+            Err(_) => return self.cached_x11_status(),
+        };
+        let Some(client) = client else {
+            return self.cached_x11_status();
+        };
+        let status = match client.try_lock() {
+            Ok(client) => client.x11_status(),
+            Err(_) => return self.cached_x11_status(),
+        };
+        self.cache_x11_status(status.clone());
+        status
+    }
+
+    fn cached_x11_status(&self) -> Option<crate::X11ForwardingStatus> {
+        self.last_x11_status
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn cache_x11_status(&self, status: Option<crate::X11ForwardingStatus>) {
+        *self
+            .last_x11_status
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = status;
     }
 
     fn replace_config(&self, config: SshConnectConfig) {
@@ -268,7 +301,6 @@ where
                         .unwrap_or_else(|error| error.into_inner());
                     if self.shutdown.is_cancelled() {
                         state.client = None;
-                        state.shell_integration = None;
                         state.last_ping = None;
                         drop(publication);
                         drop(state);
@@ -289,23 +321,23 @@ where
                         flight_guard.complete();
                         continue;
                     }
-                    match result {
+                    return match result {
                         Ok(new_client) => {
+                            self.cache_x11_status(new_client.x11_status());
                             let arc = Arc::new(Mutex::new(new_client));
                             state.connecting = None;
                             state.client = Some(arc.clone());
-                            state.shell_integration = None;
                             state.last_ping = Some(Instant::now());
                             flight_guard.complete();
-                            return Ok(arc);
+                            Ok(arc)
                         }
                         Err(err) => {
                             // 只清 connecting，等待者重跑一轮循环继续尝试（会再次走 Connect 分支）。
                             state.connecting = None;
                             flight_guard.complete();
-                            return Err(err);
+                            Err(err)
                         }
-                    }
+                    };
                 }
             }
         }
@@ -369,7 +401,6 @@ where
         if let Some(current) = &state.client {
             if Arc::ptr_eq(current, expected) {
                 state.client = None;
-                state.shell_integration = None;
                 state.last_ping = None;
                 return true;
             }
@@ -384,18 +415,17 @@ where
     async fn invalidate(&self) {
         let mut state = self.state.lock().await;
         state.client = None;
-        state.shell_integration = None;
         state.last_ping = None;
     }
 
     async fn disconnect(&self) -> Result<()> {
         let client = {
             let mut state = self.state.lock().await;
-            state.shell_integration = None;
             state.last_ping = None;
             state.client.take()
         };
 
+        self.cache_x11_status(None);
         if let Some(client) = client {
             client.lock().await.disconnect().await?;
         }
@@ -413,6 +443,7 @@ where
             .write()
             .unwrap_or_else(|error| error.into_inner());
         self.shutdown.cancel();
+        self.cache_x11_status(None);
     }
 
     /// Permanently close this manager and wait for both its cached client and
@@ -425,7 +456,6 @@ where
 
         let (client, connecting) = {
             let mut state = self.state.lock().await;
-            state.shell_integration = None;
             state.last_ping = None;
             let connecting = state.connecting.clone();
             (state.client.take(), connecting)
@@ -446,25 +476,6 @@ where
         }
 
         disconnect_result
-    }
-
-    async fn cached_shell_integration(&self) -> Option<ShellIntegrationSetup> {
-        self.state.lock().await.shell_integration.clone()
-    }
-
-    /// 缓存一次 shell integration 安装结果。只有 `for_client` 与当前 state 中的 client 指向同一
-    /// session 时才生效，防止我们把老 session 的 session_dir 绑到重建后的新 session 上。
-    async fn set_shell_integration(
-        &self,
-        for_client: &Arc<Mutex<C>>,
-        setup: ShellIntegrationSetup,
-    ) {
-        let mut state = self.state.lock().await;
-        if let Some(current) = &state.client {
-            if Arc::ptr_eq(current, for_client) {
-                state.shell_integration = Some(setup);
-            }
-        }
     }
 }
 
@@ -488,6 +499,10 @@ struct RusshClientConnector;
 impl SharedSessionClient for RusshClient {
     fn is_connected(&self) -> bool {
         SshClient::is_connected(self)
+    }
+
+    fn x11_status(&self) -> Option<crate::X11ForwardingStatus> {
+        SshClient::x11_status(self)
     }
 
     async fn ping(&self) -> Result<()> {
@@ -531,6 +546,11 @@ impl SshSessionManager {
 
     pub async fn client(&self) -> Result<Arc<Mutex<RusshClient>>> {
         self.inner.client().await
+    }
+
+    /// 无副作用读取已缓存连接的 X11 状态；未连接或连接正被使用时返回 None。
+    pub fn x11_status(&self) -> Option<crate::X11ForwardingStatus> {
+        self.inner.x11_status()
     }
 
     pub async fn open_channel(&self) -> Result<RusshChannel> {
@@ -580,29 +600,13 @@ impl SshSessionManager {
     pub(crate) fn request_shutdown(&self) {
         self.inner.request_shutdown();
     }
-
-    /// 读取已缓存的 shell integration 结果；缓存会跟随当前 session 生命周期一起失效。
-    pub async fn cached_shell_integration(&self) -> Option<ShellIntegrationSetup> {
-        self.inner.cached_shell_integration().await
-    }
-
-    /// 在当前 session 上记录 shell integration 结果。`for_client` 必须是 `client()` 返回的 Arc，
-    /// 否则写入会被静默丢弃（防止串到已重建的新 session）。
-    pub async fn set_shell_integration(
-        &self,
-        for_client: &Arc<Mutex<RusshClient>>,
-        setup: ShellIntegrationSetup,
-    ) {
-        self.inner.set_shell_integration(for_client, setup).await;
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{PING_THROTTLE, SessionPool, SharedSessionClient, SharedSessionConnector};
     use crate::{
-        HostKeyVerifier, JumpServerConnectConfig, ProxyConnectConfig, ShellIntegrationSetup,
-        SshAuth, SshConnectConfig,
+        HostKeyVerifier, JumpServerConnectConfig, ProxyConnectConfig, SshAuth, SshConnectConfig,
     };
     use anyhow::{Result, anyhow};
     use async_trait::async_trait;
@@ -682,6 +686,13 @@ mod tests {
     impl SharedSessionClient for FakeClient {
         fn is_connected(&self) -> bool {
             self.connected.load(Ordering::SeqCst)
+        }
+
+        fn x11_status(&self) -> Option<crate::X11ForwardingStatus> {
+            self.is_connected()
+                .then(|| crate::X11ForwardingStatus::External {
+                    server: "fake X server".into(),
+                })
         }
 
         async fn ping(&self) -> Result<()> {
@@ -877,6 +888,9 @@ mod tests {
             host_key_verifier: HostKeyVerifier::default(),
             x11_forwarding: false,
             allow_legacy_algorithms: false,
+            forward_agent: false,
+            agent_identities: Vec::new(),
+            proxy_command: None,
         }
     }
 
@@ -939,15 +953,6 @@ mod tests {
         let first = pool.client().await.expect("first client should connect");
         assert!(pool.invalidate_client(&first).await);
         let replacement = pool.client().await.expect("replacement should connect");
-        pool.set_shell_integration(
-            &replacement,
-            ShellIntegrationSetup {
-                home_dir: "/replacement/home".into(),
-                session_dir: "/replacement/session".into(),
-                login_shell: Some("/bin/zsh".into()),
-            },
-        )
-        .await;
 
         assert!(
             !pool.invalidate_client(&first).await,
@@ -960,13 +965,62 @@ mod tests {
 
         assert!(Arc::ptr_eq(&replacement, &checked_out));
         assert_eq!(connector.connect_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn cached_x11_status_never_connects_and_clears_on_disconnect() {
+        let connector = Arc::new(FakeConnector::default());
+        let pool = SessionPool::new(test_config(), connector.clone());
+
+        assert_eq!(pool.x11_status(), None);
+        assert_eq!(connector.connect_count.load(Ordering::SeqCst), 0);
+        let _client = pool.client().await.expect("client should connect");
         assert_eq!(
-            pool.cached_shell_integration()
-                .await
-                .expect("replacement integration cache should survive")
-                .session_dir,
-            "/replacement/session"
+            pool.x11_status(),
+            Some(crate::X11ForwardingStatus::External {
+                server: "fake X server".into(),
+            })
         );
+        assert_eq!(connector.connect_count.load(Ordering::SeqCst), 1);
+
+        pool.disconnect().await.expect("disconnect should succeed");
+        assert_eq!(pool.x11_status(), None);
+        assert_eq!(connector.connect_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn x11_status_uses_last_snapshot_when_locks_are_busy_or_client_is_missing() {
+        let connector = Arc::new(FakeConnector::default());
+        let pool = SessionPool::new(test_config(), connector.clone());
+        let expected = Some(crate::X11ForwardingStatus::External {
+            server: "fake X server".into(),
+        });
+        let client = pool.client().await.expect("client should connect");
+        assert_eq!(pool.x11_status(), expected);
+
+        let state = pool.state.lock().await;
+        assert_eq!(
+            pool.x11_status(),
+            expected,
+            "state 锁忙时必须返回最后一次成功读取的快照"
+        );
+        drop(state);
+
+        let client_guard = client.lock().await;
+        assert_eq!(
+            pool.x11_status(),
+            expected,
+            "client 锁忙时不能把已有状态闪成 None"
+        );
+        drop(client_guard);
+
+        assert!(pool.invalidate_client(&client).await);
+        assert_eq!(
+            pool.x11_status(),
+            expected,
+            "重连前的无 client 窗口应保留最后快照"
+        );
+        assert_eq!(connector.connect_count.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -1288,51 +1342,5 @@ mod tests {
         }
 
         assert_eq!(ping_count.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn shell_integration_cache_invalidates_with_client() {
-        let connector = Arc::new(FakeConnector::default());
-        let pool = SessionPool::new(test_config(), connector.clone());
-
-        let first = pool.client().await.expect("首次连接应成功");
-        pool.set_shell_integration(
-            &first,
-            ShellIntegrationSetup {
-                home_dir: "/tmp/home".into(),
-                session_dir: "/tmp/home/.config/onetcli/sessions/1".into(),
-                login_shell: Some("/bin/zsh".into()),
-            },
-        )
-        .await;
-        assert!(pool.cached_shell_integration().await.is_some());
-
-        pool.invalidate().await;
-        assert!(
-            pool.cached_shell_integration().await.is_none(),
-            "invalidate 后 integration 缓存必须清空"
-        );
-    }
-
-    #[tokio::test]
-    async fn stale_integration_write_is_dropped_after_reconnect() {
-        let connector = Arc::new(FakeConnector::default());
-        let pool = SessionPool::new(test_config(), connector.clone());
-
-        let old = pool.client().await.expect("首次连接");
-        pool.invalidate().await;
-        let _new = pool.client().await.expect("重连");
-
-        // 拿旧 Arc 写缓存，不应该被接受（防止串到新 session）。
-        pool.set_shell_integration(
-            &old,
-            ShellIntegrationSetup {
-                home_dir: "/stale".into(),
-                session_dir: "/stale".into(),
-                login_shell: None,
-            },
-        )
-        .await;
-        assert!(pool.cached_shell_integration().await.is_none());
     }
 }

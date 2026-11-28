@@ -20,33 +20,52 @@ impl TerminalView {
             UnbracketedPasteHazard::UnterminatedQuote => {
                 t!("TerminalView.unbracketed_paste_quote_message").to_string()
             }
-            UnbracketedPasteHazard::LineContinuation => {
-                t!("TerminalView.unbracketed_paste_continuation_message").to_string()
-            }
         };
-        let preview_text = Self::paste_preview_text(text);
+        let text = text.to_string();
+        let preview_text = Self::paste_preview_text(&text);
+        let summary_text = Self::paste_summary_text(&text);
+        let view = cx.entity().clone();
 
         window.open_dialog(cx, move |dialog, _window, _cx| {
+            let view_ok = view.clone();
+            let text_ok = text.clone();
+
             dialog
                 .title(title.clone())
-                .alert()
                 .child(
-                    div()
-                        .flex()
-                        .flex_col()
+                    v_flex()
                         .gap_2()
+                        .min_h_0()
                         .child(div().text_sm().child(message.clone()))
-                        .child(div().text_xs().child(t!("TerminalView.paste_preview")))
                         .child(
-                            div()
-                                .max_h(px(180.0))
-                                .overflow_hidden()
+                            h_flex()
+                                .justify_between()
+                                .child(div().text_xs().child(t!("TerminalView.paste_preview")))
+                                .child(div().text_xs().child(summary_text.clone())),
+                        )
+                        .child(
+                            v_flex()
+                                .id("paste-preview")
+                                .max_h(px(160.0))
+                                .overflow_y_scroll()
                                 .text_xs()
                                 .child(preview_text.clone()),
                         )
                         .into_any_element(),
                 )
-                .button_props(DialogButtonProps::default().ok_text(t!("Common.close")))
+                .confirm()
+                .button_props(
+                    DialogButtonProps::default()
+                        .show_cancel(true)
+                        .ok_text(t!("TerminalView.paste_anyway"))
+                        .cancel_text(t!("Common.cancel")),
+                )
+                .on_ok(move |_event, window, cx| {
+                    view_ok.update(cx, |this, cx| {
+                        this.paste_text_unchecked(&text_ok, window, cx);
+                    });
+                    true
+                })
         });
     }
 

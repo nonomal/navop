@@ -9,7 +9,7 @@
 //!   socket 命名空间依赖,便于 dev/debug。
 
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -41,6 +41,12 @@ pub struct SpawnConfig {
     pub args: Vec<String>,
     /// 工作目录;None 时继承宿主当前目录。
     pub cwd: Option<PathBuf>,
+    /// If set, the executable must resolve below this directory immediately
+    /// before spawning. The resolved executable path is then used for spawn.
+    pub program_root: Option<PathBuf>,
+    /// If set, the working directory must resolve below this directory
+    /// immediately before spawning. The resolved directory is then used.
+    pub cwd_root: Option<PathBuf>,
     /// 额外环境变量(会覆盖同名继承变量)。
     pub env: HashMap<String, String>,
     /// transport 配置。
@@ -57,6 +63,8 @@ impl SpawnConfig {
             program: program.into(),
             args: Vec::new(),
             cwd: None,
+            program_root: None,
+            cwd_root: None,
             env: HashMap::new(),
             transport: SpawnTransport::LocalSocket {
                 name: default_socket_name(),
@@ -77,6 +85,16 @@ impl SpawnConfig {
 
     pub fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
         self.cwd = Some(cwd.into());
+        self
+    }
+
+    pub fn with_program_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.program_root = Some(root.into());
+        self
+    }
+
+    pub fn with_cwd_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.cwd_root = Some(root.into());
         self
     }
 
@@ -132,6 +150,13 @@ pub fn default_socket_name() -> String {
 pub struct ProcessHandle {
     child: Option<Child>,
     pub stream: Option<LocalSocketStream>,
+    /// 子进程 stderr 的尾部若干行。
+    ///
+    /// 此前这个 tail 只活在 `spawn_local_socket` 的局部变量里,仅在
+    /// "ready 之前就退出"那条错误路径上被用过一次;进程 ready 之后再死,
+    /// tail 就彻底不可达,provider 为什么死因此永远是个谜。存在 handle 里,
+    /// 让 `exit_diagnosis` 能把它带进宿主日志。
+    stderr_tail: StderrTail,
 }
 
 impl std::fmt::Debug for ProcessHandle {
@@ -157,6 +182,27 @@ impl ProcessHandle {
     /// 取得子进程 pid(平台原生 id)。
     pub fn pid(&self) -> Option<u32> {
         self.child.as_ref().and_then(|c| c.id())
+    }
+
+    /// 子进程已经退出时,返回"为什么没了"的诊断文本(退出码 + stderr 尾部)。
+    ///
+    /// 仍在运行、或句柄已被 kill/reap 掉时返回 `None`。这是宿主唯一能解释
+    /// "provider 进程怎么消失的"的信息来源:进程被替换后,旧 session 只会
+    /// 以 `HostError::Closed` 的形式暴露给上层,没有任何退出原因。
+    pub fn exit_diagnosis(&mut self) -> Option<String> {
+        let status = match self.child.as_mut() {
+            Some(child) => match child.try_wait() {
+                Ok(Some(status)) => status.to_string(),
+                // 还在跑:没有可报告的退出原因
+                Ok(None) => return None,
+                Err(error) => format!("unknown (try_wait failed: {error})"),
+            },
+            None => "unknown (child handle already reaped)".to_string(),
+        };
+        Some(with_stderr_tail(
+            format!("exited with {status}"),
+            &self.stderr_tail,
+        ))
     }
 
     /// kill 子进程并等待退出。
@@ -199,6 +245,7 @@ async fn spawn_local_socket(config: SpawnConfig, socket_name: String) -> HostRes
         .create_tokio()
         .map_err(HostError::Io)?;
 
+    let config = validate_spawn_paths(config)?;
     let mut command = Command::new(&config.program);
     process_util::configure_tokio_background_child(&mut command);
     command.args(&config.args).env(SOCKET_ENV_VAR, &socket_name);
@@ -266,7 +313,38 @@ async fn spawn_local_socket(config: SpawnConfig, socket_name: String) -> HostRes
     Ok(ProcessHandle {
         child: Some(child),
         stream: Some(stream),
+        stderr_tail,
     })
+}
+
+/// Re-check policy-controlled paths at the last host-side boundary before
+/// constructing `tokio::process::Command`. Canonical paths are used for the
+/// resulting command/cwd so the normal spawn path does not perform a second
+/// manifest-relative lookup.
+fn validate_spawn_paths(mut config: SpawnConfig) -> HostResult<SpawnConfig> {
+    if let Some(root) = &config.program_root {
+        config.program = canonicalize_within(root, &config.program)?;
+    }
+    if let Some(root) = &config.cwd_root {
+        if let Some(cwd) = &config.cwd {
+            config.cwd = Some(canonicalize_within(root, cwd)?);
+        }
+    }
+    Ok(config)
+}
+
+fn canonicalize_within(root: &Path, candidate: &Path) -> HostResult<PathBuf> {
+    let canonical_root = root.canonicalize().map_err(HostError::Io)?;
+    let canonical_candidate = candidate.canonicalize().map_err(HostError::Io)?;
+    if canonical_candidate.starts_with(&canonical_root) {
+        Ok(canonical_candidate)
+    } else {
+        Err(HostError::Config(format!(
+            "spawn path `{}` escapes allowed root `{}`",
+            candidate.display(),
+            root.display()
+        )))
+    }
 }
 
 fn new_stderr_tail() -> StderrTail {
@@ -307,8 +385,36 @@ async fn forward_stderr(stderr: tokio::process::ChildStderr, label: String, tail
             }
             guard.push_back(line.clone());
         }
-        tracing::debug!(target: "extension_host::stderr", program = %label, "{line}");
+        // provider 的诊断几乎都走 stderr,而 debug 级在默认日志配置下看不到:
+        // 崩溃之后留在日志里的只有"会话已关闭",没有任何原因。像错误/崩溃的
+        // 行一律提到 warn,其余仍留在 debug,避免刷屏。
+        if looks_like_diagnostic(&line) {
+            tracing::warn!(target: "extension_host::stderr", program = %label, "{line}");
+        } else {
+            tracing::debug!(target: "extension_host::stderr", program = %label, "{line}");
+        }
     }
+}
+
+/// stderr 行是否像一条失败/崩溃诊断(而不是扩展的正常输出)。
+fn looks_like_diagnostic(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    const NEEDLES: &[&str] = &[
+        "error",
+        "panic",
+        "fatal",
+        "failed",
+        "failure",
+        "exceed",
+        "refused",
+        "timed out",
+        "timeout",
+        "denied",
+        "unavailable",
+        "closed",
+        "abort",
+    ];
+    NEEDLES.iter().any(|needle| lower.contains(needle))
 }
 
 #[cfg(test)]
@@ -321,6 +427,8 @@ mod tests {
         assert_eq!(c.program, PathBuf::from("/bin/echo"));
         assert!(c.args.is_empty());
         assert!(c.cwd.is_none());
+        assert!(c.program_root.is_none());
+        assert!(c.cwd_root.is_none());
         assert!(c.env.is_empty());
         assert!(c.capture_stderr);
         assert_eq!(c.ready_timeout, Duration::from_secs(10));
@@ -334,14 +442,39 @@ mod tests {
         let c = SpawnConfig::new("/bin/x")
             .with_args(["--driver", "cassandra"])
             .with_cwd("/tmp")
+            .with_program_root("/bin")
+            .with_cwd_root("/")
             .with_env("FOO", "bar")
             .with_ready_timeout(Duration::from_secs(3))
             .without_stderr_capture();
         assert_eq!(c.args, vec!["--driver", "cassandra"]);
         assert_eq!(c.cwd, Some(PathBuf::from("/tmp")));
+        assert_eq!(c.program_root, Some(PathBuf::from("/bin")));
+        assert_eq!(c.cwd_root, Some(PathBuf::from("/")));
         assert_eq!(c.env.get("FOO").map(String::as_str), Some("bar"));
         assert_eq!(c.ready_timeout, Duration::from_secs(3));
         assert!(!c.capture_stderr);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_path_policy_rejects_program_symlink_escape() {
+        use std::os::unix::fs::symlink;
+
+        let extension = tempfile::TempDir::new().unwrap();
+        let outside = tempfile::TempDir::new().unwrap();
+        let outside_program = outside.path().join("provider");
+        std::fs::write(&outside_program, b"provider").unwrap();
+        let extension_bin = extension.path().join("bin");
+        std::fs::create_dir_all(&extension_bin).unwrap();
+        let linked_program = extension_bin.join("provider");
+        symlink(&outside_program, &linked_program).unwrap();
+
+        let error = validate_spawn_paths(
+            SpawnConfig::new(linked_program).with_program_root(extension.path()),
+        )
+        .expect_err("symlink escape must be rejected at the spawn boundary");
+        assert!(matches!(error, HostError::Config(_)));
     }
 
     #[test]

@@ -14,9 +14,12 @@ use super::sync_type::SyncTypeHandler;
 use super::workspace_sync::WorkspaceSyncType;
 use crate::cloud_sync::CloudAccountScope;
 use crate::cloud_sync::client::{CloudApiClient, CloudApiError};
-use crate::cloud_sync::models::{ConflictResolution, SyncResult, Team, TeamMember, TeamRole};
+use crate::cloud_sync::models::{
+    ConflictResolution, SyncResult, Team, TeamMember, TeamMemberWithEmail, TeamRole,
+};
 use crate::cloud_sync::queue::OperationQueue;
 use crate::cloud_sync::service::{CloudSyncService, SyncError};
+use crate::cloud_sync::team_admin::team_admin_error_message;
 use crate::cloud_sync::team_key_envelope::TeamKeyKdfParams;
 use crate::cloud_sync::team_key_manager::{TeamKeyError, TeamKeyLoadStatus, TeamKeyManager};
 use crate::crypto;
@@ -34,6 +37,14 @@ pub type SyncFuture<'a> = Pin<Box<dyn Future<Output = Result<SyncResult, SyncErr
 const TEAM_MEMBER_FETCH_CONCURRENCY: usize = 4;
 
 type TeamRoleLookup = (Team, Result<Option<TeamRole>, CloudApiError>);
+
+/// 团队管理接口错误 → `SyncError`
+///
+/// 服务端原文先在 `team_admin` 里映射成中文，这里用 `TeamAdmin` 承载，
+/// 展示时不会再被加上「网络错误:」这类前缀。
+fn team_admin_sync_error(error: CloudApiError) -> SyncError {
+    SyncError::TeamAdmin(team_admin_error_message(&error))
+}
 
 fn sync_execution_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
@@ -139,16 +150,18 @@ impl SyncEngine {
 
     /// 确保加密服务已解锁
     fn ensure_unlocked(&self) -> Result<(), SyncError> {
-        // 如果本地 crypto 模块已解锁但同步服务未解锁，同步密钥状态
+        // 以本地 crypto 模块为准：主密钥刚被修改过时，服务里可能还留着旧密钥，
+        // 那样会用旧密钥去解已经换成新密文的云端数据。
         if crypto::has_master_key() {
             if let Some(raw_key) = crypto::get_raw_master_key() {
                 let mut service_write = self
                     .crypto_service
                     .write()
                     .map_err(|_| SyncError::StorageError("同步服务锁获取失败".to_string()))?;
-                if !service_write.is_unlocked() {
-                    tracing::info!("[同步引擎] 从本地 crypto 模块同步密钥状态");
-                    service_write.set_master_key_directly(raw_key);
+                if !service_write.master_key_pinned() && !service_write.master_key_matches(&raw_key)
+                {
+                    tracing::info!("[同步引擎] 主密钥已变更，重新注入同步服务");
+                    service_write.set_master_key_from_local(raw_key);
                 }
             }
         }
@@ -162,6 +175,40 @@ impl SyncEngine {
             return Err(SyncError::NotUnlocked);
         }
 
+        Ok(())
+    }
+
+    /// 同步前比对云端上报的密钥版本
+    ///
+    /// 云端版本高于本机时，说明主密钥已在其他设备上更换。此时本机密钥一定能
+    /// 通过本地验证（否则根本走不到同步），所以直接给出"请输入新的主密钥"，
+    /// 而不是让用户面对一串解密失败。
+    async fn ensure_cloud_key_version(&self) -> Result<(), SyncError> {
+        if !crate::master_key_meta::exists() {
+            // 本机没有版本记录（升级来的老安装），不做判定，避免误报
+            return Ok(());
+        }
+        let local_version = crate::master_key_meta::key_version();
+        let Ok(Some(config)) = self
+            .cloud_client
+            .get_user_config()
+            .await
+            .map_err(|error| SyncError::NetworkError(format!("{error:?}")))
+        else {
+            // 云端还没有配置（例如首次设置尚未上报），不阻塞同步
+            return Ok(());
+        };
+        if config.key_verification.is_empty() {
+            return Ok(());
+        }
+        if config.key_version > local_version {
+            tracing::warn!(
+                "[同步引擎] 云端密钥版本 {} 高于本机 {}，需要新的主密钥",
+                config.key_version,
+                local_version
+            );
+            return Err(SyncError::MasterKeyChangedOnCloud);
+        }
         Ok(())
     }
 
@@ -180,6 +227,7 @@ impl SyncEngine {
         tracing::info!("========== 开始云同步 ==========");
 
         self.ensure_unlocked()?;
+        self.ensure_cloud_key_version().await?;
 
         match self.refresh_team_key_cache_unlocked().await {
             Ok(count) => {
@@ -689,6 +737,120 @@ impl SyncEngine {
         Ok(())
     }
 
+    // ========================================================================
+    // 团队管理（写操作）
+    // ========================================================================
+
+    /// 创建团队并把当前用户设为 owner，返回新团队 ID。
+    pub async fn create_team(
+        &self,
+        name: &str,
+        description: Option<&str>,
+    ) -> Result<String, SyncError> {
+        let team_id = self
+            .cloud_client
+            .create_team_with_owner(name, description)
+            .await
+            .map_err(team_admin_sync_error)?;
+        self.refresh_team_cache_best_effort("创建团队").await;
+        Ok(team_id)
+    }
+
+    /// 更新团队资料（名称 / 描述）。
+    pub async fn update_team_profile(
+        &self,
+        team_id: &str,
+        name: &str,
+        description: Option<&str>,
+    ) -> Result<(), SyncError> {
+        let team = self
+            .cloud_client
+            .update_team_profile(team_id, name, description)
+            .await
+            .map_err(team_admin_sync_error)?;
+        // 服务端已经回传完整团队记录，直接更新缓存，省掉一次列表请求
+        self.update_cached_team(team)?;
+        Ok(())
+    }
+
+    /// 按邮箱把已注册用户加入团队。
+    pub async fn add_team_member(
+        &self,
+        team_id: &str,
+        email: &str,
+        role: TeamRole,
+    ) -> Result<(), SyncError> {
+        self.cloud_client
+            .add_team_member_by_email(team_id, email, role)
+            .await
+            .map_err(team_admin_sync_error)?;
+        self.refresh_team_cache_best_effort("添加团队成员").await;
+        Ok(())
+    }
+
+    /// 获取带邮箱的团队成员列表。
+    pub async fn list_team_members_with_email(
+        &self,
+        team_id: &str,
+    ) -> Result<Vec<TeamMemberWithEmail>, SyncError> {
+        self.cloud_client
+            .list_team_members_with_email(team_id)
+            .await
+            .map_err(team_admin_sync_error)
+    }
+
+    /// 修改成员角色。
+    pub async fn set_team_member_role(
+        &self,
+        team_id: &str,
+        member_id: &str,
+        role: TeamRole,
+    ) -> Result<(), SyncError> {
+        self.cloud_client
+            .set_team_member_role(team_id, member_id, role)
+            .await
+            .map_err(team_admin_sync_error)?;
+        self.refresh_team_cache_best_effort("修改成员角色").await;
+        Ok(())
+    }
+
+    /// 管理员移除成员（owner 与 admin 都不可被直接移除；RPC 不支持成员自助退出）。
+    pub async fn remove_team_member(
+        &self,
+        team_id: &str,
+        member_id: &str,
+    ) -> Result<(), SyncError> {
+        self.cloud_client
+            .remove_team_member(team_id, member_id)
+            .await
+            .map_err(team_admin_sync_error)?;
+        self.refresh_team_cache_best_effort("移除团队成员").await;
+        Ok(())
+    }
+
+    /// 当前用户退出团队。
+    ///
+    /// owner 不能直接退出；服务端 RLS 和触发器会拒绝越权删除。
+    pub async fn leave_team(&self, team_id: &str) -> Result<(), SyncError> {
+        self.cloud_client
+            .leave_team(team_id)
+            .await
+            .map_err(team_admin_sync_error)?;
+        self.refresh_team_cache_best_effort("退出团队").await;
+        Ok(())
+    }
+
+    /// 刷新本地团队缓存，失败只记日志，不影响已经成功的写操作。
+    async fn refresh_team_cache_best_effort(&self, action: &str) {
+        if let Err(error) = self.refresh_team_key_cache().await {
+            tracing::warn!(
+                "[团队管理] {}后刷新团队缓存失败（不影响主操作）: {}",
+                action,
+                error
+            );
+        }
+    }
+
     /// 使用指定的策略映射应用冲突解决方案
     ///
     /// 允许为每个冲突单独指定解决策略，而不是使用全局策略
@@ -784,9 +946,12 @@ impl SyncEngine {
                 drop(service);
                 updated.id = resolved.conflict.local.id;
                 updated.cloud_id = Some(resolved.conflict.cloud.id.clone());
-                updated.workspace_id = self.local_workspace_id_for_connection(
-                    resolved.conflict.cloud.team_id.as_deref(),
+                let connection_name = updated.name.clone();
+                updated.workspace_id = self.resolve_download_workspace_id(
+                    &resolved.conflict.cloud,
                     workspace_cloud_id.as_deref(),
+                    resolved.conflict.local.workspace_id,
+                    &connection_name,
                 )?;
                 updated.last_synced_at = Some(Self::current_timestamp());
 
@@ -833,9 +998,12 @@ impl SyncEngine {
                 drop(service);
                 updated.id = resolved.conflict.local.id;
                 updated.cloud_id = Some(resolved.conflict.cloud.id.clone());
-                updated.workspace_id = self.local_workspace_id_for_connection(
-                    resolved.conflict.cloud.team_id.as_deref(),
+                let connection_name = updated.name.clone();
+                updated.workspace_id = self.resolve_download_workspace_id(
+                    &resolved.conflict.cloud,
                     workspace_cloud_id.as_deref(),
+                    resolved.conflict.local.workspace_id,
+                    &connection_name,
                 )?;
                 updated.last_synced_at = Some(Self::current_timestamp());
 
@@ -938,7 +1106,9 @@ mod tests {
     use crate::cloud_sync::client::{
         AuthResponse, CloudApiClient, CloudApiError, OAuthResponse, UserInfo,
     };
-    use crate::cloud_sync::models::{CloudSyncData, CloudUserConfig, Team, TeamMember, TeamRole};
+    use crate::cloud_sync::models::{
+        CloudSyncData, CloudUserConfig, Team, TeamMember, TeamMemberWithEmail, TeamRole,
+    };
     use crate::cloud_sync::{CloudAccountScope, CloudSyncService, SyncEngine, TeamKeyLoadStatus};
     use crate::storage::connection::SqliteConnection;
     use crate::storage::migration::run_migrations;
@@ -1170,6 +1340,60 @@ mod tests {
             Ok(team.clone())
         }
 
+        async fn create_team_with_owner(
+            &self,
+            _name: &str,
+            _description: Option<&str>,
+        ) -> Result<String, CloudApiError> {
+            Err(CloudApiError::Unknown("not used".to_string()))
+        }
+
+        async fn update_team_profile(
+            &self,
+            _team_id: &str,
+            _name: &str,
+            _description: Option<&str>,
+        ) -> Result<Team, CloudApiError> {
+            Err(CloudApiError::Unknown("not used".to_string()))
+        }
+
+        async fn add_team_member_by_email(
+            &self,
+            _team_id: &str,
+            _email: &str,
+            _role: TeamRole,
+        ) -> Result<String, CloudApiError> {
+            Err(CloudApiError::Unknown("not used".to_string()))
+        }
+
+        async fn list_team_members_with_email(
+            &self,
+            _team_id: &str,
+        ) -> Result<Vec<TeamMemberWithEmail>, CloudApiError> {
+            Err(CloudApiError::Unknown("not used".to_string()))
+        }
+
+        async fn set_team_member_role(
+            &self,
+            _team_id: &str,
+            _member_id: &str,
+            _role: TeamRole,
+        ) -> Result<(), CloudApiError> {
+            Err(CloudApiError::Unknown("not used".to_string()))
+        }
+
+        async fn remove_team_member(
+            &self,
+            _team_id: &str,
+            _member_id: &str,
+        ) -> Result<(), CloudApiError> {
+            Err(CloudApiError::Unknown("not used".to_string()))
+        }
+
+        async fn leave_team(&self, _team_id: &str) -> Result<(), CloudApiError> {
+            Err(CloudApiError::Unknown("not used".to_string()))
+        }
+
         async fn chat(
             &self,
             _request: &llm_connector::ChatRequest,
@@ -1225,6 +1449,9 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_team_key_cache_loads_cloud_team_metadata() {
+        let _crypto_guard = crate::crypto::crypto_test_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (storage, repo, membership_repo) = test_storage();
         let service = Arc::new(RwLock::new(CloudSyncService::new()));
         service
@@ -1267,6 +1494,9 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_team_roles_uses_bounded_concurrency() {
+        let _crypto_guard = crate::crypto::crypto_test_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (storage, _, _) = test_storage();
         let service = Arc::new(RwLock::new(CloudSyncService::new()));
         service
@@ -1304,6 +1534,9 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_team_roles_prefers_aggregate_membership_query() {
+        let _crypto_guard = crate::crypto::crypto_test_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (storage, _, _) = test_storage();
         let service = Arc::new(RwLock::new(CloudSyncService::new()));
         service
@@ -1346,6 +1579,9 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_removes_departed_team_cache_and_runtime_key() {
+        let _crypto_guard = crate::crypto::crypto_test_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (storage, repo, membership_repo) = test_storage();
         membership_repo
             .upsert(&TeamMembershipCache {
@@ -1417,6 +1653,9 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_removes_team_when_membership_is_confirmed_absent() {
+        let _crypto_guard = crate::crypto::crypto_test_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (storage, repo, membership_repo) = test_storage();
         repo.upsert(&TeamKeyCache {
             scope: test_scope(),
@@ -1476,6 +1715,9 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_failure_marks_membership_unknown_without_clearing_key() {
+        let _crypto_guard = crate::crypto::crypto_test_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (storage, repo, membership_repo) = test_storage();
         membership_repo
             .upsert(&TeamMembershipCache {
@@ -1547,6 +1789,9 @@ mod tests {
 
     #[tokio::test]
     async fn save_or_initialize_team_key_initializes_missing_verification() {
+        let _crypto_guard = crate::crypto::crypto_test_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (storage, repo, _) = test_storage();
         repo.upsert(&TeamKeyCache {
             scope: test_scope(),

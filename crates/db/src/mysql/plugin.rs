@@ -12,6 +12,7 @@ use crate::import_export::{
     ExportConfig, ExportProgressSender, ExportResult, ImportConfig, ImportProgressSender,
     ImportResult,
 };
+use crate::manifest_helpers::ssh_auth_options;
 use crate::mysql::connection::MysqlDbConnection;
 use crate::plugin::{DatabasePlugin, DatabaseUserOperationRequest, SqlCompletionInfo};
 use crate::plugin_manifest::{
@@ -83,6 +84,51 @@ fn executable_mysql_option(value: Option<&str>) -> Option<&str> {
         .then_some(value)
 }
 
+fn is_mysql_character_type(data_type: &str) -> bool {
+    let base_type = data_type
+        .split_once('(')
+        .map(|(base_type, _)| base_type)
+        .unwrap_or(data_type)
+        .trim()
+        .to_ascii_lowercase();
+
+    matches!(
+        base_type.as_str(),
+        "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" | "set"
+    )
+}
+
+fn append_mysql_character_metadata(
+    definition: &mut String,
+    data_type: &str,
+    charset: Option<&str>,
+    collation: Option<&str>,
+) {
+    if !is_mysql_character_type(data_type) {
+        return;
+    }
+
+    if let Some(charset) = executable_mysql_option(charset) {
+        definition.push_str(" CHARACTER SET ");
+        definition.push_str(charset);
+    }
+    if let Some(collation) = executable_mysql_option(collation) {
+        definition.push_str(" COLLATE ");
+        definition.push_str(collation);
+    }
+}
+
+const DEFAULT_MYSQL_METADATA_CHARSET: &str = "utf8mb4";
+
+fn mysql_metadata_charset(connection: &dyn DbConnection) -> &str {
+    connection
+        .config()
+        .get_param("charset")
+        .map(|charset| charset.trim())
+        .filter(|charset| !charset.is_empty())
+        .unwrap_or(DEFAULT_MYSQL_METADATA_CHARSET)
+}
+
 impl MySqlPlugin {
     pub fn new() -> Self {
         Self
@@ -107,11 +153,38 @@ impl MySqlPlugin {
     fn foreign_key_changed(left: &ForeignKeyDefinition, right: &ForeignKeyDefinition) -> bool {
         left.columns != right.columns
             || left.ref_table != right.ref_table
+            || left.ref_schema != right.ref_schema
             || left.ref_columns != right.ref_columns
             || Self::foreign_key_action_sql(&left.on_delete)
                 != Self::foreign_key_action_sql(&right.on_delete)
             || Self::foreign_key_action_sql(&left.on_update)
                 != Self::foreign_key_action_sql(&right.on_update)
+    }
+
+    fn index_changed(left: &IndexDefinition, right: &IndexDefinition) -> bool {
+        left.is_primary != right.is_primary
+            || left.is_unique != right.is_unique
+            || left.columns.len() != right.columns.len()
+            || left
+                .columns
+                .iter()
+                .zip(&right.columns)
+                .any(|(left, right)| !left.eq_ignore_ascii_case(right))
+    }
+
+    fn primary_key_columns(design: &TableDesign) -> Vec<String> {
+        if let Some(primary_index) = design.indexes.iter().find(|index| index.is_primary) {
+            if !primary_index.columns.is_empty() {
+                return primary_index.columns.clone();
+            }
+        }
+
+        design
+            .columns
+            .iter()
+            .filter(|column| column.is_primary_key)
+            .map(|column| column.name.clone())
+            .collect()
     }
 
     fn column_change_reasons(
@@ -171,6 +244,7 @@ fn build_mysql_ui_manifest() -> DatabaseUiManifest {
             supports_schema: false,
             uses_schema_as_database: false,
             supports_views: true,
+            supports_materialized_views: false,
             supports_indexes: true,
             supports_users: true,
             supports_user_create: true,
@@ -207,8 +281,8 @@ fn mysql_engine_names() -> Vec<String> {
 
 fn mysql_foreign_keys_sql(database: &str, table: &str) -> String {
     format!(
-        "SELECT k.CONSTRAINT_NAME, k.COLUMN_NAME, k.REFERENCED_TABLE_NAME, \
-         k.REFERENCED_COLUMN_NAME, rc.DELETE_RULE, rc.UPDATE_RULE \
+        "SELECT k.CONSTRAINT_NAME, k.COLUMN_NAME, k.REFERENCED_TABLE_SCHEMA, \
+         k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME, rc.DELETE_RULE, rc.UPDATE_RULE \
          FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE k \
          LEFT JOIN INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS rc \
            ON rc.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA \
@@ -250,16 +324,17 @@ fn parse_mysql_foreign_keys(rows: Vec<Vec<Option<String>>>) -> Vec<ForeignKeyDef
             foreign_keys.push(ForeignKeyDefinition {
                 name: name.clone(),
                 columns: Vec::new(),
-                ref_table: row_value(&row, 2),
+                ref_table: row_value(&row, 3),
+                ref_schema: Some(row_value(&row, 2)).filter(|value| value.is_empty() == false),
                 ref_columns: Vec::new(),
-                on_delete: row_value(&row, 4),
-                on_update: row_value(&row, 5),
+                on_delete: row_value(&row, 5),
+                on_update: row_value(&row, 6),
             });
             foreign_keys.len() - 1
         });
 
         foreign_keys[index].columns.push(row_value(&row, 1));
-        foreign_keys[index].ref_columns.push(row_value(&row, 3));
+        foreign_keys[index].ref_columns.push(row_value(&row, 4));
     }
 
     foreign_keys
@@ -583,11 +658,7 @@ fn mysql_connection_form() -> DatabaseFormManifest {
                     )
                     .optional()
                     .with_default("password")
-                    .with_options(vec![
-                        option("password", "ConnectionForm.ssh_auth_password"),
-                        option("private_key", "ConnectionForm.ssh_auth_private_key"),
-                        option("agent", "ConnectionForm.ssh_auth_agent"),
-                    ])
+                    .with_options(ssh_auth_options())
                     .with_visibility(ssh_enabled_rules()),
                     ssh_password_field(
                         "ssh_password",
@@ -1130,6 +1201,20 @@ impl DatabasePlugin for MySqlPlugin {
         mysql_quote_identifier(identifier)
     }
 
+    /// MySQL 没有 schema 层级，`库.表` 里的前缀就是数据库名（见 `qualified_table_parts`）。
+    fn resolve_metadata_table_identity(
+        &self,
+        database: &str,
+        schema: Option<&str>,
+        table: &str,
+    ) -> (String, Option<String>, String) {
+        let schema = schema.map(str::to_string);
+        let Some((prefix, bare_table)) = crate::plugin::qualified_table_parts(table) else {
+            return (database.to_string(), schema, table.to_string());
+        };
+        (prefix.to_string(), schema, bare_table.to_string())
+    }
+
     fn get_completion_info(&self) -> SqlCompletionInfo {
         SqlCompletionInfo {
             keywords: vec![
@@ -1244,11 +1329,16 @@ impl DatabasePlugin for MySqlPlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list databases: {}", e))?;
 
         if let SqlResult::Query(query_result) = result {
-            Ok(query_result
-                .rows
-                .iter()
-                .filter_map(|row| row.first().and_then(|v| v.clone()))
-                .collect())
+            let charset = mysql_metadata_charset(connection);
+            let mut names = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                if let Some(name) =
+                    crate::metadata_read::metadata_text(&query_result, row_index, 0, charset)?
+                {
+                    names.push(name);
+                }
+            }
+            Ok(names)
         } else {
             Err(anyhow::anyhow!("Unexpected result type"))
         }
@@ -1315,28 +1405,37 @@ impl DatabasePlugin for MySqlPlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list databases: {}", e))?;
 
         if let SqlResult::Query(query_result) = result {
-            let databases: Vec<DatabaseInfo> = query_result
-                .rows
-                .iter()
-                .filter_map(|row| {
-                    let name = row.first().and_then(|v| v.clone())?;
-                    let charset = row.get(1).and_then(|v| v.clone());
-                    let collation = row.get(2).and_then(|v| v.clone());
-                    let table_count = row
-                        .get(3)
-                        .and_then(|v| v.clone())
-                        .and_then(|s| s.parse::<i64>().ok());
-
-                    Some(DatabaseInfo {
-                        name,
+            let charset = mysql_metadata_charset(connection);
+            let mut databases = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                let Some(name) =
+                    crate::metadata_read::metadata_text(&query_result, row_index, 0, charset)?
+                else {
+                    continue;
+                };
+                databases.push(DatabaseInfo {
+                    name,
+                    charset: crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        1,
                         charset,
-                        collation,
-                        size: None,
-                        table_count,
-                        comment: None,
-                    })
-                })
-                .collect();
+                    )?,
+                    collation: crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        2,
+                        charset,
+                    )?,
+                    size: None,
+                    table_count: crate::metadata_read::metadata_integer(
+                        &query_result,
+                        row_index,
+                        3,
+                    )?,
+                    comment: None,
+                });
+            }
             Ok(databases)
         } else {
             Err(anyhow::anyhow!("Unexpected result type"))
@@ -1355,18 +1454,17 @@ impl DatabasePlugin for MySqlPlugin {
         database: &str,
         _schema: Option<String>,
     ) -> Result<Vec<TableInfo>> {
-        // Query to get all tables with their description/metadata
         let sql = format!(
             "SELECT \
-                TABLE_NAME, \
-                TABLE_COMMENT, \
-                ENGINE, \
-                TABLE_ROWS, \
-                CREATE_TIME, \
-                TABLE_COLLATION \
-             FROM INFORMATION_SCHEMA.TABLES \
-             WHERE TABLE_SCHEMA = '{}' AND TABLE_TYPE IN ('BASE TABLE','SYSTEM VIEW') \
-             ORDER BY TABLE_NAME",
+            TABLE_NAME, \
+            TABLE_COMMENT, \
+            ENGINE, \
+            CREATE_TIME, \
+            TABLE_COLLATION, \
+            TABLE_TYPE \
+         FROM INFORMATION_SCHEMA.TABLES \
+         WHERE TABLE_SCHEMA = '{}' \
+         ORDER BY TABLE_NAME",
             database
         );
 
@@ -1376,34 +1474,39 @@ impl DatabasePlugin for MySqlPlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list tables: {}", e))?;
 
         if let SqlResult::Query(query_result) = result {
-            let tables: Vec<TableInfo> = query_result
-                .rows
-                .iter()
-                .map(|row| {
-                    let collation = row.get(5).and_then(|v| v.clone());
-                    // Extract charset from collation (e.g., "utf8mb4_general_ci" -> "utf8mb4")
-                    let charset = collation
-                        .as_ref()
-                        .and_then(|c| c.split('_').next().map(|s| s.to_string()));
-
-                    // Parse row count
-                    let row_count = row
-                        .get(3)
-                        .and_then(|v| v.clone())
-                        .and_then(|s| s.parse::<i64>().ok());
-
-                    TableInfo {
-                        name: row.first().and_then(|v| v.clone()).unwrap_or_default(),
-                        schema: None,
-                        comment: row.get(1).and_then(|v| v.clone()).filter(|s| !s.is_empty()),
-                        engine: row.get(2).and_then(|v| v.clone()),
-                        row_count,
-                        create_time: row.get(4).and_then(|v| v.clone()),
+            let charset = mysql_metadata_charset(connection);
+            let mut tables = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                let cell = |column_index| {
+                    crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        column_index,
                         charset,
-                        collation,
-                    }
-                })
-                .collect();
+                    )
+                };
+
+                // 索引顺序：0名, 1注释, 2引擎, 3时间, 4排序, 5类型
+                let collation = cell(4)?;
+                let charset_name = collation
+                    .as_ref()
+                    .and_then(|c| c.split('_').next().map(|s| s.to_string()));
+
+                tables.push(TableInfo {
+                    name: cell(0)?.unwrap_or_default(),
+                    object_type: match cell(5)?.as_deref() {
+                        Some("VIEW" | "SYSTEM VIEW") => TableObjectType::View,
+                        _ => TableObjectType::Table,
+                    },
+                    schema: None,
+                    comment: cell(1)?.filter(|s| !s.is_empty()),
+                    engine: cell(2)?,
+                    // row_count 字段已根据要求移除
+                    create_time: cell(3)?,
+                    charset: charset_name,
+                    collation,
+                });
+            }
 
             Ok(tables)
         } else {
@@ -1417,40 +1520,78 @@ impl DatabasePlugin for MySqlPlugin {
         database: &str,
         _schema: Option<String>,
     ) -> Result<ObjectView> {
-        let tables = self.list_tables(connection, database, None).await?;
-
+        // UI需要展示的列
         let columns = vec![
             Column::localized("name", "ObjectView.columns.name").width(200.0),
             Column::localized("engine", "ObjectView.columns.engine").width(150.0),
             Column::localized("rows", "ObjectView.columns.rows")
                 .width(100.0)
                 .text_right(),
+            Column::localized("size", "ObjectView.columns.size")
+                .width(100.0)
+                .text_right(),
             Column::localized("created", "ObjectView.columns.created").width(180.0),
             Column::localized("comment", "ObjectView.columns.comment").width(300.0),
         ];
 
-        let rows: Vec<Vec<String>> = tables
-            .iter()
-            .map(|table| {
-                vec![
-                    table.name.clone(),
-                    table.engine.as_deref().unwrap_or("-").to_string(),
-                    table
-                        .row_count
-                        .map(|n| n.to_string())
-                        .unwrap_or_else(|| "-".to_string()),
-                    table.create_time.as_deref().unwrap_or("-").to_string(),
-                    table.comment.as_deref().unwrap_or("").to_string(),
-                ]
-            })
-            .collect();
+        // 独立写 SQL 获取 UI 需要的所有信息
+        let sql = format!(
+            "SELECT \
+            TABLE_NAME, \
+            ENGINE, \
+            TABLE_ROWS, \
+            ROUND((DATA_LENGTH + INDEX_LENGTH) / 1024 / 1024, 2) AS SIZE_MB, \
+            CREATE_TIME, \
+            TABLE_COMMENT \
+         FROM INFORMATION_SCHEMA.TABLES \
+         WHERE TABLE_SCHEMA = '{}' \
+         ORDER BY TABLE_NAME",
+            database
+        );
 
-        Ok(ObjectView {
-            db_node_type: DbNodeType::Table,
-            title: t!("ObjectView.counts.tables", count = tables.len()).to_string(),
-            columns,
-            rows,
-        })
+        let result = connection
+            .query(&sql)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to list tables view: {}", e))?;
+
+        if let SqlResult::Query(query_result) = result {
+            let charset = mysql_metadata_charset(connection);
+            let mut rows: Vec<Vec<String>> = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                let cell = |column_index| {
+                    crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        column_index,
+                        charset,
+                    )
+                };
+
+                // 索引顺序：0名, 1引擎, 2行数, 3大小(MB), 4创建时间, 5注释
+                let row_count =
+                    crate::metadata_read::metadata_integer(&query_result, row_index, 2)?
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "-".to_string());
+
+                rows.push(vec![
+                    cell(0)?.unwrap_or_default(),
+                    cell(1)?.unwrap_or_else(|| "-".to_string()),
+                    row_count,
+                    cell(3)?.unwrap_or_else(|| "-".to_string()),
+                    cell(4)?.unwrap_or_else(|| "-".to_string()),
+                    cell(5)?.unwrap_or_default(),
+                ]);
+            }
+
+            Ok(ObjectView {
+                db_node_type: DbNodeType::Table,
+                title: t!("ObjectView.counts.tables", count = rows.len()).to_string(),
+                columns,
+                rows,
+            })
+        } else {
+            Err(anyhow::anyhow!("Unexpected result type"))
+        }
     }
 
     // === Table Operations ===
@@ -1464,7 +1605,7 @@ impl DatabasePlugin for MySqlPlugin {
     ) -> Result<Vec<ColumnInfo>> {
         let sql = format!(
             "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT, COLUMN_COMMENT, \
-             CHARACTER_SET_NAME, COLLATION_NAME \
+             CHARACTER_SET_NAME, COLLATION_NAME, EXTRA \
              FROM INFORMATION_SCHEMA.COLUMNS \
              WHERE TABLE_SCHEMA = '{}' AND TABLE_NAME = '{}' \
              ORDER BY ORDINAL_POSITION",
@@ -1477,28 +1618,34 @@ impl DatabasePlugin for MySqlPlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list columns: {}", e))?;
 
         if let SqlResult::Query(query_result) = result {
-            Ok(query_result
-                .rows
-                .iter()
-                .map(|row| ColumnInfo {
-                    name: row.first().and_then(|v| v.clone()).unwrap_or_default(),
-                    data_type: row.get(1).and_then(|v| v.clone()).unwrap_or_default(),
-                    is_nullable: row
-                        .get(2)
-                        .and_then(|v| v.clone())
-                        .map(|v| v == "YES")
-                        .unwrap_or(true),
-                    is_primary_key: row
-                        .get(3)
-                        .and_then(|v| v.clone())
-                        .map(|v| v == "PRI")
-                        .unwrap_or(false),
-                    default_value: row.get(4).and_then(|v| v.clone()),
-                    comment: row.get(5).and_then(|v| v.clone()),
-                    charset: row.get(6).and_then(|v| v.clone()),
-                    collation: row.get(7).and_then(|v| v.clone()),
-                })
-                .collect())
+            let charset = mysql_metadata_charset(connection);
+            let mut columns = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                let cell = |column_index| {
+                    crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        column_index,
+                        charset,
+                    )
+                };
+
+                columns.push(ColumnInfo {
+                    name: cell(0)?.unwrap_or_default(),
+                    data_type: cell(1)?.unwrap_or_default(),
+                    is_nullable: cell(2)?.map(|v| v == "YES").unwrap_or(true),
+                    is_primary_key: cell(3)?.map(|v| v == "PRI").unwrap_or(false),
+                    default_value: cell(4)?,
+                    comment: cell(5)?,
+                    charset: cell(6)?,
+                    collation: cell(7)?,
+                    // AUTO_INCREMENT 只出现在 EXTRA 里，COLUMN_TYPE 看不到。
+                    is_auto_increment: cell(8)?
+                        .is_some_and(|extra| extra.to_lowercase().contains("auto_increment")),
+                });
+            }
+
+            Ok(columns)
         } else {
             Err(anyhow::anyhow!("Unexpected result type"))
         }
@@ -1567,17 +1714,22 @@ impl DatabasePlugin for MySqlPlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list indexes: {}", e))?;
 
         if let SqlResult::Query(query_result) = result {
+            let charset = mysql_metadata_charset(connection);
             let mut indexes: HashMap<String, IndexInfo> = HashMap::new();
 
-            for row in query_result.rows {
-                let index_name = row.first().and_then(|v| v.clone()).unwrap_or_default();
-                let column_name = row.get(1).and_then(|v| v.clone()).unwrap_or_default();
-                let is_unique = row
-                    .get(2)
-                    .and_then(|v| v.clone())
-                    .map(|v| v == "0")
-                    .unwrap_or(false);
-                let index_type = row.get(3).and_then(|v| v.clone());
+            for row_index in 0..query_result.rows.len() {
+                let cell = |column_index| {
+                    crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        column_index,
+                        charset,
+                    )
+                };
+                let index_name = cell(0)?.unwrap_or_default();
+                let column_name = cell(1)?.unwrap_or_default();
+                let is_unique = cell(2)?.map(|v| v == "0").unwrap_or(false);
+                let index_type = cell(3)?;
 
                 indexes
                     .entry(index_name.clone())
@@ -1650,6 +1802,8 @@ impl DatabasePlugin for MySqlPlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list foreign keys: {}", e))?;
 
         if let SqlResult::Query(query_result) = result {
+            // Legacy 路径：外键解析器依赖 owned `rows` 的列式分组语义，暂不迁移到
+            // 共享受检读取器，避免重写复合外键解析逻辑时引入回归。
             Ok(parse_mysql_foreign_keys(query_result.rows))
         } else {
             Err(anyhow::anyhow!("Unexpected result type"))
@@ -1670,6 +1824,8 @@ impl DatabasePlugin for MySqlPlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list table triggers: {}", e))?;
 
         if let SqlResult::Query(query_result) = result {
+            // Legacy 路径：触发器解析器直接消费 owned `rows`，当前保留以避免重写
+            // 解析器；元数据列举主路径已迁移到共享受检读取器。
             Ok(parse_mysql_triggers(query_result.rows))
         } else {
             Err(anyhow::anyhow!("Unexpected result type"))
@@ -1678,7 +1834,7 @@ impl DatabasePlugin for MySqlPlugin {
 
     async fn list_table_checks(
         &self,
-        _connection: &dyn DbConnection,
+        connection: &dyn DbConnection,
         _database: &str,
         _schema: Option<String>,
         _table: &str,
@@ -1695,21 +1851,32 @@ impl DatabasePlugin for MySqlPlugin {
             _database, _table
         );
 
-        let result = _connection
+        let result = connection
             .query(&sql)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to list check constraints: {}", e))?;
 
         if let SqlResult::Query(query_result) = result {
-            Ok(query_result
-                .rows
-                .iter()
-                .map(|row| CheckInfo {
-                    name: row.first().and_then(|v| v.clone()).unwrap_or_default(),
-                    table_name: row.get(1).and_then(|v| v.clone()).unwrap_or_default(),
-                    definition: row.get(2).and_then(|v| v.clone()),
-                })
-                .collect())
+            let charset = mysql_metadata_charset(connection);
+            let mut checks = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                let cell = |column_index| {
+                    crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        column_index,
+                        charset,
+                    )
+                };
+
+                checks.push(CheckInfo {
+                    name: cell(0)?.unwrap_or_default(),
+                    table_name: cell(1)?.unwrap_or_default(),
+                    definition: cell(2)?,
+                });
+            }
+
+            Ok(checks)
         } else {
             Err(anyhow::anyhow!("Unexpected result type"))
         }
@@ -1737,16 +1904,27 @@ impl DatabasePlugin for MySqlPlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list views: {}", e))?;
 
         if let SqlResult::Query(query_result) = result {
-            Ok(query_result
-                .rows
-                .iter()
-                .map(|row| ViewInfo {
-                    name: row.first().and_then(|v| v.clone()).unwrap_or_default(),
+            let charset = mysql_metadata_charset(connection);
+            let mut views = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                let cell = |column_index| {
+                    crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        column_index,
+                        charset,
+                    )
+                };
+
+                views.push(ViewInfo {
+                    name: cell(0)?.unwrap_or_default(),
                     schema: None,
-                    definition: row.get(1).and_then(|v| v.clone()),
+                    definition: cell(1)?,
                     comment: None,
-                })
-                .collect())
+                });
+            }
+
+            Ok(views)
         } else {
             Err(anyhow::anyhow!("Unexpected result type"))
         }
@@ -1803,20 +1981,31 @@ impl DatabasePlugin for MySqlPlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list functions: {}", e))?;
 
         if let SqlResult::Query(query_result) = result {
-            Ok(query_result
-                .rows
-                .iter()
-                .map(|row| FunctionInfo {
-                    name: row.first().and_then(|v| v.clone()).unwrap_or_default(),
+            let charset = mysql_metadata_charset(connection);
+            let mut functions = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                let cell = |column_index| {
+                    crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        column_index,
+                        charset,
+                    )
+                };
+
+                functions.push(FunctionInfo {
+                    name: cell(0)?.unwrap_or_default(),
                     schema: None,
-                    return_type: row.get(1).and_then(|v| v.clone()),
+                    return_type: cell(1)?,
                     parameters: Vec::new(),
                     identity_arguments: None,
                     object_id: None,
                     definition: None,
                     comment: None,
-                })
-                .collect())
+                });
+            }
+
+            Ok(functions)
         } else {
             Err(anyhow::anyhow!("Unexpected result type"))
         }
@@ -2004,11 +2193,20 @@ impl DatabasePlugin for MySqlPlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list procedures: {}", e))?;
 
         if let SqlResult::Query(query_result) = result {
-            Ok(query_result
-                .rows
-                .iter()
-                .map(|row| FunctionInfo {
-                    name: row.first().and_then(|v| v.clone()).unwrap_or_default(),
+            let charset = mysql_metadata_charset(connection);
+            let mut procedures = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                let cell = |column_index| {
+                    crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        column_index,
+                        charset,
+                    )
+                };
+
+                procedures.push(FunctionInfo {
+                    name: cell(0)?.unwrap_or_default(),
                     schema: None,
                     return_type: None,
                     parameters: Vec::new(),
@@ -2016,8 +2214,10 @@ impl DatabasePlugin for MySqlPlugin {
                     object_id: None,
                     definition: None,
                     comment: None,
-                })
-                .collect())
+                });
+            }
+
+            Ok(procedures)
         } else {
             Err(anyhow::anyhow!("Unexpected result type"))
         }
@@ -2123,17 +2323,28 @@ impl DatabasePlugin for MySqlPlugin {
             .map_err(|e| anyhow::anyhow!("Failed to list triggers: {}", e))?;
 
         if let SqlResult::Query(query_result) = result {
-            Ok(query_result
-                .rows
-                .iter()
-                .map(|row| TriggerInfo {
-                    name: row.first().and_then(|v| v.clone()).unwrap_or_default(),
-                    table_name: row.get(1).and_then(|v| v.clone()).unwrap_or_default(),
-                    event: row.get(2).and_then(|v| v.clone()).unwrap_or_default(),
-                    timing: row.get(3).and_then(|v| v.clone()).unwrap_or_default(),
+            let charset = mysql_metadata_charset(connection);
+            let mut triggers = Vec::new();
+            for row_index in 0..query_result.rows.len() {
+                let cell = |column_index| {
+                    crate::metadata_read::metadata_text(
+                        &query_result,
+                        row_index,
+                        column_index,
+                        charset,
+                    )
+                };
+
+                triggers.push(TriggerInfo {
+                    name: cell(0)?.unwrap_or_default(),
+                    table_name: cell(1)?.unwrap_or_default(),
+                    event: cell(2)?.unwrap_or_default(),
+                    timing: cell(3)?.unwrap_or_default(),
                     definition: None,
-                })
-                .collect())
+                });
+            }
+
+            Ok(triggers)
         } else {
             Err(anyhow::anyhow!("Unexpected result type"))
         }
@@ -2210,6 +2421,12 @@ impl DatabasePlugin for MySqlPlugin {
         }
 
         def.push_str(&column.data_type);
+        append_mysql_character_metadata(
+            &mut def,
+            &column.data_type,
+            column.charset.as_deref(),
+            column.collation.as_deref(),
+        );
 
         if !column.is_nullable {
             def.push_str(" NOT NULL");
@@ -2228,6 +2445,54 @@ impl DatabasePlugin for MySqlPlugin {
         }
 
         def
+    }
+
+    fn build_create_database_sql(
+        &self,
+        request: &crate::plugin::DatabaseOperationRequest,
+    ) -> String {
+        let db_name = self.quote_identifier(&request.database_name);
+        let charset = request
+            .field_values
+            .get("charset")
+            .map(|s| s.as_str())
+            .unwrap_or("utf8mb4");
+        let collation = request
+            .field_values
+            .get("collation")
+            .map(|s| s.as_str())
+            .unwrap_or("utf8mb4_general_ci");
+
+        format!(
+            "CREATE DATABASE {} CHARACTER SET {} COLLATE {};",
+            db_name, charset, collation
+        )
+    }
+
+    fn build_modify_database_sql(
+        &self,
+        request: &crate::plugin::DatabaseOperationRequest,
+    ) -> String {
+        let db_name = self.quote_identifier(&request.database_name);
+        let charset = request
+            .field_values
+            .get("charset")
+            .map(|s| s.as_str())
+            .unwrap_or("utf8mb4");
+        let collation = request
+            .field_values
+            .get("collation")
+            .map(|s| s.as_str())
+            .unwrap_or("utf8mb4_general_ci");
+
+        format!(
+            "ALTER DATABASE {} CHARACTER SET {} COLLATE {};",
+            db_name, charset, collation
+        )
+    }
+
+    fn build_drop_database_sql(&self, database_name: &str) -> String {
+        format!("DROP DATABASE {};", self.quote_identifier(database_name))
     }
 
     // === Database Management Operations ===
@@ -2349,54 +2614,6 @@ ORDER BY User, Host;"#
             scope,
             mysql_user_account(request)
         ))
-    }
-
-    fn build_create_database_sql(
-        &self,
-        request: &crate::plugin::DatabaseOperationRequest,
-    ) -> String {
-        let db_name = self.quote_identifier(&request.database_name);
-        let charset = request
-            .field_values
-            .get("charset")
-            .map(|s| s.as_str())
-            .unwrap_or("utf8mb4");
-        let collation = request
-            .field_values
-            .get("collation")
-            .map(|s| s.as_str())
-            .unwrap_or("utf8mb4_general_ci");
-
-        format!(
-            "CREATE DATABASE {} CHARACTER SET {} COLLATE {};",
-            db_name, charset, collation
-        )
-    }
-
-    fn build_modify_database_sql(
-        &self,
-        request: &crate::plugin::DatabaseOperationRequest,
-    ) -> String {
-        let db_name = self.quote_identifier(&request.database_name);
-        let charset = request
-            .field_values
-            .get("charset")
-            .map(|s| s.as_str())
-            .unwrap_or("utf8mb4");
-        let collation = request
-            .field_values
-            .get("collation")
-            .map(|s| s.as_str())
-            .unwrap_or("utf8mb4_general_ci");
-
-        format!(
-            "ALTER DATABASE {} CHARACTER SET {} COLLATE {};",
-            db_name, charset, collation
-        )
-    }
-
-    fn build_drop_database_sql(&self, database_name: &str) -> String {
-        format!("DROP DATABASE {};", self.quote_identifier(database_name))
     }
 
     fn build_limit_clause(&self) -> String {
@@ -2907,6 +3124,12 @@ ORDER BY User, Host;"#
 
         let type_str = self.build_type_string(col);
         def.push_str(&type_str);
+        append_mysql_character_metadata(
+            &mut def,
+            &col.data_type,
+            col.charset.as_deref(),
+            col.collation.as_deref(),
+        );
 
         if col.is_unsigned {
             def.push_str(" UNSIGNED");
@@ -2931,6 +3154,14 @@ ORDER BY User, Host;"#
         }
 
         def
+    }
+
+    fn build_drop_foreign_key_sql(&self, table_name: &str, foreign_key_name: &str) -> String {
+        format!(
+            "ALTER TABLE {} DROP FOREIGN KEY {};",
+            self.quote_identifier(table_name),
+            self.quote_identifier(foreign_key_name)
+        )
     }
 
     fn build_create_table_sql(&self, design: &TableDesign) -> String {
@@ -3074,6 +3305,43 @@ ORDER BY User, Host;"#
             }
         }
 
+        let original_indexes: HashMap<&str, &IndexDefinition> = original
+            .indexes
+            .iter()
+            .map(|i| (i.name.as_str(), i))
+            .collect();
+        let new_indexes: HashMap<&str, &IndexDefinition> =
+            new.indexes.iter().map(|i| (i.name.as_str(), i)).collect();
+
+        let original_pk = Self::primary_key_columns(original);
+        let new_pk = Self::primary_key_columns(new);
+        let primary_key_changed = original_pk.len() != new_pk.len()
+            || original_pk
+                .iter()
+                .zip(&new_pk)
+                .any(|(left, right)| !left.eq_ignore_ascii_case(right));
+        if primary_key_changed && !original_pk.is_empty() {
+            statements.push(format!("ALTER TABLE {} DROP PRIMARY KEY;", table_name));
+        }
+
+        for (name, original_index) in &original_indexes {
+            if original_index.is_primary {
+                continue;
+            }
+            match new_indexes.get(name) {
+                Some(new_index)
+                    if !new_index.is_primary && !Self::index_changed(original_index, new_index) => {
+                }
+                _ => {
+                    statements.push(format!(
+                        "ALTER TABLE {} DROP INDEX {};",
+                        table_name,
+                        self.quote_identifier(name)
+                    ));
+                }
+            }
+        }
+
         for name in original_cols.keys() {
             if !new_cols.contains_key(name) {
                 statements.push(format!(
@@ -3160,43 +3428,20 @@ ORDER BY User, Host;"#
             }
         }
 
-        let original_indexes: HashMap<&str, &IndexDefinition> = original
-            .indexes
-            .iter()
-            .map(|i| (i.name.as_str(), i))
-            .collect();
-        let new_indexes: HashMap<&str, &IndexDefinition> =
-            new.indexes.iter().map(|i| (i.name.as_str(), i)).collect();
-
-        for (name, idx) in &original_indexes {
-            if !new_indexes.contains_key(name) {
-                if idx.is_primary {
-                    statements.push(format!("ALTER TABLE {} DROP PRIMARY KEY;", table_name));
-                } else {
-                    statements.push(format!(
-                        "ALTER TABLE {} DROP INDEX {};",
-                        table_name,
-                        self.quote_identifier(name)
-                    ));
-                }
-            }
-        }
-
         for (name, idx) in &new_indexes {
-            if !original_indexes.contains_key(name) {
-                let idx_cols: Vec<String> = idx
-                    .columns
-                    .iter()
-                    .map(|c| self.quote_identifier(c))
-                    .collect();
+            if idx.is_primary {
+                continue;
+            }
+            match original_indexes.get(name) {
+                Some(original_index)
+                    if !original_index.is_primary && !Self::index_changed(original_index, idx) => {}
+                _ => {
+                    let idx_cols: Vec<String> = idx
+                        .columns
+                        .iter()
+                        .map(|c| self.quote_identifier(c))
+                        .collect();
 
-                if idx.is_primary {
-                    statements.push(format!(
-                        "ALTER TABLE {} ADD PRIMARY KEY ({});",
-                        table_name,
-                        idx_cols.join(", ")
-                    ));
-                } else {
                     let idx_type = if idx.is_unique {
                         "UNIQUE INDEX"
                     } else {
@@ -3211,6 +3456,18 @@ ORDER BY User, Host;"#
                     ));
                 }
             }
+        }
+
+        if primary_key_changed && !new_pk.is_empty() {
+            let idx_cols: Vec<String> = new_pk
+                .iter()
+                .map(|column| self.quote_identifier(column))
+                .collect();
+            statements.push(format!(
+                "ALTER TABLE {} ADD PRIMARY KEY ({});",
+                table_name,
+                idx_cols.join(", ")
+            ));
         }
 
         for (name, new_foreign_key) in &new_foreign_keys {
@@ -3280,14 +3537,6 @@ ORDER BY User, Host;"#
         }
     }
 
-    fn build_drop_foreign_key_sql(&self, table_name: &str, foreign_key_name: &str) -> String {
-        format!(
-            "ALTER TABLE {} DROP FOREIGN KEY {};",
-            self.quote_identifier(table_name),
-            self.quote_identifier(foreign_key_name)
-        )
-    }
-
     /// MySQL 使用 CHANGE COLUMN 语法进行列重命名，需要完整列定义。
     fn build_column_rename_sql(
         &self,
@@ -3352,12 +3601,140 @@ impl Default for MySqlPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connection::StreamingProgress;
+    use crate::executor::{ExecOptions, QueryResult, SqlSource};
     use crate::plugin::DatabasePlugin;
     use crate::types::{ColumnDefinition, IndexDefinition, TableDesign, TableOptions};
     use crate::{DatabaseActionId, DatabaseFormKind, FormValueCondition, ReferenceDataKind};
+    use db_value::{CellState, ColumnDescriptor, DbValue, Nullability, ResultBatch, ResultRow};
 
     fn create_plugin() -> MySqlPlugin {
         MySqlPlugin::new()
+    }
+
+    fn column(name: &str, data_type: &str, is_primary_key: bool) -> ColumnInfo {
+        ColumnInfo {
+            name: name.to_string(),
+            data_type: data_type.to_string(),
+            is_nullable: !is_primary_key,
+            is_primary_key,
+            default_value: None,
+            comment: None,
+            charset: None,
+            collation: None,
+            is_auto_increment: false,
+        }
+    }
+
+    #[test]
+    fn test_generate_table_changes_sql_formats_mysql_bit_values_as_literals() {
+        let plugin = create_plugin();
+        let request = TableSaveRequest {
+            database: "comi_app_test".to_string(),
+            schema: None,
+            table: "test_bit".to_string(),
+            columns: vec![
+                column("bit_name", "MYSQL_TYPE_BIT", true),
+                column("text_value", "varchar(20)", false),
+            ],
+            index_infos: vec![],
+            changes: vec![TableRowChange::Updated {
+                original_data: vec!["1".into(), "old".into()],
+                changes: vec![
+                    TableCellChange {
+                        column_index: 0,
+                        column_name: "bit_name".to_string(),
+                        old_value: "1".into(),
+                        new_value: "0".into(),
+                    },
+                    TableCellChange {
+                        column_index: 1,
+                        column_name: "text_value".to_string(),
+                        old_value: "old".into(),
+                        new_value: "1".into(),
+                    },
+                ],
+                rowid: None,
+            }],
+        };
+
+        assert_eq!(
+            "UPDATE `comi_app_test`.`test_bit` SET `bit_name` = 0, `text_value` = '1' WHERE `bit_name` = 1 LIMIT 1;",
+            plugin.generate_table_changes_sql(&request)
+        );
+    }
+
+    #[test]
+    fn test_generate_table_changes_sql_formats_mysql_bit_insert_and_preserves_null() {
+        let plugin = create_plugin();
+        let request = TableSaveRequest {
+            database: "comi_app_test".to_string(),
+            schema: None,
+            table: "test_bit".to_string(),
+            columns: vec![
+                column("id", "tinyint", true),
+                column("bit_name", "bit(1)", false),
+                column("text_value", "varchar(20)", false),
+            ],
+            index_infos: vec![],
+            changes: vec![TableRowChange::Added {
+                data: vec!["1".into(), "b'1'".into(), "1".into()],
+            }],
+        };
+
+        assert_eq!(
+            "INSERT INTO `comi_app_test`.`test_bit` (`id`, `bit_name`, `text_value`) VALUES (1, b'1', '1');",
+            plugin.generate_table_changes_sql(&request)
+        );
+
+        let null_request = TableSaveRequest {
+            changes: vec![TableRowChange::Updated {
+                original_data: vec!["1".into(), "1".into(), "1".into()],
+                changes: vec![TableCellChange {
+                    column_index: 1,
+                    column_name: "bit_name".to_string(),
+                    old_value: "1".into(),
+                    new_value: TableCellValue::Null,
+                }],
+                rowid: None,
+            }],
+            ..request
+        };
+
+        assert_eq!(
+            "UPDATE `comi_app_test`.`test_bit` SET `bit_name` = NULL WHERE `id` = 1 LIMIT 1;",
+            plugin.generate_table_changes_sql(&null_request)
+        );
+    }
+
+    #[test]
+    fn test_generate_table_changes_sql_decodes_mysql_binary_base64() {
+        let plugin = create_plugin();
+        let request = TableSaveRequest {
+            database: "app".to_string(),
+            schema: None,
+            table: "files".to_string(),
+            columns: vec![
+                column("id", "int", true),
+                column("payload", "varbinary(16)", false),
+            ],
+            index_infos: vec![],
+            changes: vec![TableRowChange::Updated {
+                original_data: vec!["1".into(), "AQI=".into()],
+                changes: vec![TableCellChange {
+                    column_index: 1,
+                    column_name: "payload".to_string(),
+                    old_value: "AQI=".into(),
+                    new_value: TableCellValue::Binary(vec![0xde, 0xad, 0xbe, 0xef]),
+                }],
+                rowid: None,
+            }],
+        };
+
+        assert_eq!(
+            "UPDATE `app`.`files` SET `payload` = X'deadbeef' WHERE `id` = 1 LIMIT 1;",
+            plugin.generate_table_changes_sql(&request)
+        );
     }
 
     fn cell(value: &str) -> Option<String> {
@@ -3373,8 +3750,8 @@ mod tests {
         host: Option<&str>,
         database: Option<&str>,
         values: &[(&str, &str)],
-    ) -> crate::plugin::DatabaseUserOperationRequest {
-        crate::plugin::DatabaseUserOperationRequest {
+    ) -> DatabaseUserOperationRequest {
+        DatabaseUserOperationRequest {
             user_name: user_name.to_string(),
             host: host.map(str::to_string),
             database: database.map(str::to_string),
@@ -3383,6 +3760,106 @@ mod tests {
                 .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
                 .collect(),
         }
+    }
+
+    struct MetadataConnection {
+        config: DbConnectionConfig,
+        result: QueryResult,
+    }
+
+    impl MetadataConnection {
+        fn new(charset: &str, result: QueryResult) -> Self {
+            let config = DbConnectionConfig {
+                id: String::new(),
+                database_type: DatabaseType::MySQL,
+                name: "mysql".to_string(),
+                host: "localhost".to_string(),
+                port: 3306,
+                username: "root".to_string(),
+                password: String::new(),
+                database: None,
+                service_name: None,
+                sid: None,
+                workspace_id: None,
+                proxy: None,
+                credential_reference: None,
+                extra_params: [("charset".to_string(), charset.to_string())]
+                    .into_iter()
+                    .collect(),
+            };
+            Self { config, result }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DbConnection for MetadataConnection {
+        fn config(&self) -> &DbConnectionConfig {
+            &self.config
+        }
+
+        fn set_config_database(&mut self, database: Option<String>) {
+            self.config.database = database;
+        }
+
+        async fn connect(&mut self) -> std::result::Result<(), DbError> {
+            Ok(())
+        }
+
+        async fn disconnect(&mut self) -> std::result::Result<(), DbError> {
+            Ok(())
+        }
+
+        async fn execute(
+            &self,
+            _plugin: &dyn DatabasePlugin,
+            _script: &str,
+            _options: ExecOptions,
+        ) -> std::result::Result<Vec<SqlResult>, DbError> {
+            Ok(Vec::new())
+        }
+
+        async fn query(&self, _query: &str) -> std::result::Result<SqlResult, DbError> {
+            Ok(SqlResult::Query(self.result.clone()))
+        }
+
+        async fn current_database(&self) -> std::result::Result<Option<String>, DbError> {
+            Ok(None)
+        }
+
+        async fn switch_database(&self, _database: &str) -> std::result::Result<(), DbError> {
+            Ok(())
+        }
+
+        async fn execute_streaming(
+            &self,
+            _plugin: &dyn DatabasePlugin,
+            _source: SqlSource,
+            _options: ExecOptions,
+            _sender: tokio::sync::mpsc::Sender<StreamingProgress>,
+        ) -> std::result::Result<(), DbError> {
+            Ok(())
+        }
+    }
+
+    fn typed_metadata_result(column_names: &[&str], cells: Vec<CellState>) -> QueryResult {
+        let columns = column_names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| ColumnDescriptor {
+                id: format!("column:{index}"),
+                label: (*name).to_string(),
+                native_type: "VARCHAR".to_string(),
+                logical_type: "Text".to_string(),
+                nullable: Nullability::Unknown,
+                charset: None,
+                collation: None,
+                precision: None,
+                scale: None,
+            })
+            .collect();
+        let batch =
+            ResultBatch::try_new(0, columns, vec![ResultRow { id: 0, cells }], true).unwrap();
+        QueryResult::from_typed_batch("metadata".to_string(), batch, 0).unwrap()
     }
 
     // ==================== Basic Plugin Info Tests ====================
@@ -3429,6 +3906,7 @@ mod tests {
             row(&[
                 "fk_order_items_order",
                 "tenant_id",
+                "audit",
                 "orders",
                 "tenant_id",
                 "CASCADE",
@@ -3437,6 +3915,7 @@ mod tests {
             row(&[
                 "fk_order_items_order",
                 "order_id",
+                "audit",
                 "orders",
                 "id",
                 "CASCADE",
@@ -3451,6 +3930,7 @@ mod tests {
             foreign_keys[0].columns
         );
         assert_eq!("orders", foreign_keys[0].ref_table);
+        assert_eq!(Some("audit".to_string()), foreign_keys[0].ref_schema);
         assert_eq!(
             vec!["tenant_id".to_string(), "id".to_string()],
             foreign_keys[0].ref_columns
@@ -3488,6 +3968,124 @@ mod tests {
             Some("SET NEW.created_at = NOW()".to_string()),
             triggers[0].definition
         );
+    }
+
+    // ==================== Metadata Listing Tests ====================
+
+    #[tokio::test]
+    async fn test_list_tables_decodes_ambiguous_binary_with_connection_charset() {
+        let result = typed_metadata_result(
+            &[
+                "TABLE_NAME",
+                "TABLE_COMMENT",
+                "ENGINE",
+                "CREATE_TIME",
+                "TABLE_COLLATION",
+                "TABLE_TYPE",
+            ],
+            vec![
+                CellState::Decoded(DbValue::Binary(vec![0xE9])),
+                CellState::Decoded(DbValue::Text("main table".to_string())),
+                CellState::Decoded(DbValue::Text("InnoDB".to_string())),
+                CellState::Decoded(DbValue::Text("2024-01-02 03:04:05".to_string())),
+                CellState::Decoded(DbValue::Binary(b"utf8mb4_general_ci".to_vec())),
+                CellState::Decoded(DbValue::Text("VIEW".to_string())),
+            ],
+        );
+        let connection = MetadataConnection::new("latin1", result);
+
+        let tables = create_plugin()
+            .list_tables(&connection, "app", None)
+            .await
+            .unwrap();
+
+        assert_eq!(1, tables.len());
+        assert_eq!("\u{e9}", tables[0].name);
+        assert_eq!(TableObjectType::View, tables[0].object_type);
+        assert_eq!(Some("main table".to_string()), tables[0].comment);
+        assert_eq!(Some("InnoDB".to_string()), tables[0].engine);
+        assert_eq!(
+            Some("2024-01-02 03:04:05".to_string()),
+            tables[0].create_time
+        );
+        assert_eq!(Some("utf8mb4".to_string()), tables[0].charset);
+        assert_eq!(Some("utf8mb4_general_ci".to_string()), tables[0].collation);
+    }
+
+    #[tokio::test]
+    async fn test_list_tables_fails_on_undecodable_metadata_instead_of_hex() {
+        let result = typed_metadata_result(
+            &[
+                "TABLE_NAME",
+                "TABLE_COMMENT",
+                "ENGINE",
+                "CREATE_TIME",
+                "TABLE_COLLATION",
+                "TABLE_TYPE",
+            ],
+            vec![
+                CellState::Decoded(DbValue::Binary(vec![0xFF, 0xFE])),
+                CellState::Decoded(DbValue::Null),
+                CellState::Decoded(DbValue::Null),
+                CellState::Decoded(DbValue::Null),
+                CellState::Decoded(DbValue::Null),
+                CellState::Decoded(DbValue::Text("BASE TABLE".to_string())),
+            ],
+        );
+        let connection = MetadataConnection::new("utf8mb4", result);
+
+        let error = create_plugin()
+            .list_tables(&connection, "app", None)
+            .await
+            .err()
+            .expect("invalid bytes should fail");
+
+        assert!(
+            error.to_string().contains("invalid for charset"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_list_columns_maps_flags_and_decodes_binary_columns() {
+        let result = typed_metadata_result(
+            &[
+                "COLUMN_NAME",
+                "COLUMN_TYPE",
+                "IS_NULLABLE",
+                "COLUMN_KEY",
+                "COLUMN_DEFAULT",
+                "COLUMN_COMMENT",
+                "CHARACTER_SET_NAME",
+                "COLLATION_NAME",
+            ],
+            vec![
+                CellState::Decoded(DbValue::Binary(b"id".to_vec())),
+                CellState::Decoded(DbValue::Text("bigint".to_string())),
+                CellState::Decoded(DbValue::Text("NO".to_string())),
+                CellState::Decoded(DbValue::Text("PRI".to_string())),
+                CellState::Decoded(DbValue::Null),
+                CellState::Decoded(DbValue::Binary(vec![0xE9])),
+                CellState::Decoded(DbValue::Binary(b"utf8mb4".to_vec())),
+                CellState::Decoded(DbValue::Null),
+            ],
+        );
+        let connection = MetadataConnection::new("latin1", result);
+
+        let columns = create_plugin()
+            .list_columns(&connection, "app", None, "orders")
+            .await
+            .unwrap();
+
+        assert_eq!(1, columns.len());
+        assert_eq!("id", columns[0].name);
+        assert_eq!("bigint", columns[0].data_type);
+        assert!(!columns[0].is_nullable);
+        assert!(columns[0].is_primary_key);
+        assert_eq!(None, columns[0].default_value);
+        assert_eq!(Some("\u{e9}".to_string()), columns[0].comment);
+        assert_eq!(Some("utf8mb4".to_string()), columns[0].charset);
+        assert_eq!(None, columns[0].collation);
     }
 
     // ==================== DDL SQL Generation Tests ====================
@@ -3713,6 +4311,63 @@ mod tests {
     }
 
     #[test]
+    fn test_build_column_def_preserves_character_set_and_collation() {
+        let plugin = create_plugin();
+        let col = ColumnDefinition {
+            name: "display_name".to_string(),
+            data_type: "VARCHAR".to_string(),
+            length: Some(100),
+            charset: Some("utf8mb4".to_string()),
+            collation: Some("utf8mb4_bin".to_string()),
+            ..ColumnDefinition::new("display_name")
+        };
+
+        let def = plugin.build_column_def(&col);
+
+        assert!(def.contains("VARCHAR(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"));
+    }
+
+    #[test]
+    fn test_build_column_def_ignores_character_metadata_for_numeric_types() {
+        let plugin = create_plugin();
+        let col = ColumnDefinition {
+            name: "score".to_string(),
+            data_type: "INT".to_string(),
+            charset: Some("utf8mb4".to_string()),
+            collation: Some("utf8mb4_bin".to_string()),
+            ..ColumnDefinition::new("score")
+        };
+
+        let def = plugin.build_column_def(&col);
+
+        assert!(!def.contains("CHARACTER SET"));
+        assert!(!def.contains("COLLATE"));
+    }
+
+    #[test]
+    fn test_build_column_definition_preserves_character_set_and_collation() {
+        let plugin = create_plugin();
+        let column = ColumnInfo {
+            name: "display_name".to_string(),
+            data_type: "varchar(100)".to_string(),
+            is_nullable: true,
+            is_primary_key: false,
+            default_value: None,
+            comment: None,
+            charset: Some("utf8mb4".to_string()),
+            collation: Some("utf8mb4_bin".to_string()),
+            is_auto_increment: false,
+        };
+
+        let def = plugin.build_column_definition(&column, true);
+
+        assert_eq!(
+            def,
+            "`display_name` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
+        );
+    }
+
+    #[test]
     fn test_build_column_def_unsigned() {
         let plugin = create_plugin();
         let mut col = ColumnDefinition::new("age").data_type("INT");
@@ -3873,6 +4528,7 @@ mod tests {
                 name: "fk_order_items_order".to_string(),
                 columns: vec!["order_id".to_string()],
                 ref_table: "orders".to_string(),
+                ref_schema: None,
                 ref_columns: vec!["id".to_string()],
                 on_delete: "CASCADE".to_string(),
                 on_update: "RESTRICT".to_string(),
@@ -4091,6 +4747,177 @@ mod tests {
     }
 
     #[test]
+    fn test_build_alter_table_sql_preserves_changed_character_metadata() {
+        let plugin = create_plugin();
+        let original_column = ColumnDefinition {
+            name: "name".to_string(),
+            data_type: "VARCHAR".to_string(),
+            length: Some(100),
+            charset: Some("utf8".to_string()),
+            collation: Some("utf8_general_ci".to_string()),
+            ..ColumnDefinition::new("name")
+        };
+        let new_column = ColumnDefinition {
+            charset: Some("utf8mb4".to_string()),
+            collation: Some("utf8mb4_bin".to_string()),
+            ..original_column.clone()
+        };
+        let original = TableDesign {
+            database_name: "test_db".to_string(),
+            table_name: "users".to_string(),
+            columns: vec![original_column],
+            indexes: vec![],
+            foreign_keys: vec![],
+            options: TableOptions::default(),
+        };
+        let new = TableDesign {
+            columns: vec![new_column],
+            ..original.clone()
+        };
+
+        let sql = plugin.build_alter_table_sql(&original, &new);
+
+        assert!(sql.contains(
+            "MODIFY COLUMN `name` VARCHAR(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
+        ));
+    }
+
+    #[test]
+    fn test_build_alter_table_sql_rebuilds_same_named_index_when_columns_change() {
+        let plugin = create_plugin();
+
+        let original = TableDesign {
+            table_name: "users".to_string(),
+            columns: vec![
+                ColumnDefinition::new("id").data_type("INT"),
+                ColumnDefinition::new("email")
+                    .data_type("VARCHAR")
+                    .length(100),
+                ColumnDefinition::new("name")
+                    .data_type("VARCHAR")
+                    .length(100),
+            ],
+            indexes: vec![
+                IndexDefinition::new("idx_users_email").columns(vec!["email".to_string()]),
+            ],
+            ..TableDesign::default()
+        };
+        let new = TableDesign {
+            columns: vec![
+                ColumnDefinition::new("id").data_type("INT"),
+                ColumnDefinition::new("email")
+                    .data_type("VARCHAR")
+                    .length(200),
+                ColumnDefinition::new("name")
+                    .data_type("VARCHAR")
+                    .length(100),
+            ],
+            indexes: vec![
+                IndexDefinition::new("idx_users_email").columns(vec!["name".to_string()]),
+            ],
+            ..original.clone()
+        };
+
+        let sql = plugin.build_alter_table_sql(&original, &new);
+        assert!(sql.contains("DROP INDEX `idx_users_email`;"));
+        assert!(sql.contains("ADD INDEX `idx_users_email` (`name`);"));
+    }
+
+    #[test]
+    fn test_build_alter_table_sql_rebuilds_same_named_index_when_unique_changes() {
+        let plugin = create_plugin();
+
+        let original = TableDesign {
+            table_name: "users".to_string(),
+            columns: vec![
+                ColumnDefinition::new("email")
+                    .data_type("VARCHAR")
+                    .length(100),
+            ],
+            indexes: vec![
+                IndexDefinition::new("idx_users_email").columns(vec!["email".to_string()]),
+            ],
+            ..TableDesign::default()
+        };
+        let new = TableDesign {
+            indexes: vec![
+                IndexDefinition::new("idx_users_email")
+                    .columns(vec!["email".to_string()])
+                    .unique(true),
+            ],
+            ..original.clone()
+        };
+
+        let sql = plugin.build_alter_table_sql(&original, &new);
+        assert!(sql.contains("DROP INDEX `idx_users_email`;"));
+        assert!(sql.contains("ADD UNIQUE INDEX `idx_users_email` (`email`);"));
+    }
+
+    #[test]
+    fn test_build_alter_table_sql_rebuilds_primary_key_when_columns_change() {
+        let plugin = create_plugin();
+
+        let original = TableDesign {
+            table_name: "users".to_string(),
+            columns: vec![
+                ColumnDefinition::new("id")
+                    .data_type("INT")
+                    .primary_key(true),
+                ColumnDefinition::new("email")
+                    .data_type("VARCHAR")
+                    .length(100),
+            ],
+            ..TableDesign::default()
+        };
+        let new = TableDesign {
+            columns: vec![
+                ColumnDefinition::new("id")
+                    .data_type("INT")
+                    .primary_key(true),
+                ColumnDefinition::new("email")
+                    .data_type("VARCHAR")
+                    .length(100)
+                    .primary_key(true),
+            ],
+            ..original.clone()
+        };
+
+        let sql = plugin.build_alter_table_sql(&original, &new);
+        assert!(sql.contains("DROP PRIMARY KEY;"));
+        assert!(sql.contains("ADD PRIMARY KEY (`id`, `email`);"));
+    }
+
+    #[test]
+    fn test_build_alter_table_sql_drops_index_before_indexed_column() {
+        let plugin = create_plugin();
+
+        let original = TableDesign {
+            table_name: "users".to_string(),
+            columns: vec![
+                ColumnDefinition::new("id").data_type("INT"),
+                ColumnDefinition::new("legacy_email")
+                    .data_type("VARCHAR")
+                    .length(100),
+            ],
+            indexes: vec![
+                IndexDefinition::new("idx_users_legacy_email")
+                    .columns(vec!["legacy_email".to_string()]),
+            ],
+            ..TableDesign::default()
+        };
+        let new = TableDesign {
+            columns: vec![ColumnDefinition::new("id").data_type("INT")],
+            indexes: vec![],
+            ..original.clone()
+        };
+
+        let sql = plugin.build_alter_table_sql(&original, &new);
+        let drop_index = sql.find("DROP INDEX").expect("drop index statement");
+        let drop_column = sql.find("DROP COLUMN").expect("drop column statement");
+        assert!(drop_index < drop_column, "{sql}");
+    }
+
+    #[test]
     fn test_build_alter_table_sql_add_and_drop_foreign_keys() {
         let plugin = create_plugin();
 
@@ -4107,6 +4934,7 @@ mod tests {
                 name: "fk_order_items_legacy".to_string(),
                 columns: vec!["legacy_order_id".to_string()],
                 ref_table: "orders".to_string(),
+                ref_schema: None,
                 ref_columns: vec!["id".to_string()],
                 on_delete: String::new(),
                 on_update: String::new(),
@@ -4125,6 +4953,7 @@ mod tests {
                 name: "fk_order_items_order".to_string(),
                 columns: vec!["order_id".to_string()],
                 ref_table: "orders".to_string(),
+                ref_schema: None,
                 ref_columns: vec!["id".to_string()],
                 on_delete: "CASCADE".to_string(),
                 on_update: "RESTRICT".to_string(),

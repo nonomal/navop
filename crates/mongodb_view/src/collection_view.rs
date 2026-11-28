@@ -9,22 +9,25 @@ use gpui::{
     Window, div, prelude::FluentBuilder, px,
 };
 use gpui_component::{
-    ActiveTheme, BrandIcon, Disableable, Icon, IconName, IconSize, ObjectIcon, Sizable, Size,
-    StyledExt, WindowExt as _,
-    button::{Button, ButtonVariants as _, IconButton},
-    content_state::ContentState,
+    ActiveTheme, Disableable, Icon, Sizable, Size, StyledExt, WindowExt as _,
+    button::{Button, ButtonVariants as _},
     dialog::DialogButtonProps,
     h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{Editor, EditorState, Input, InputEvent, InputState},
     notification::Notification,
     spinner::Spinner,
     tab::{Tab, TabBar},
     v_flex,
 };
 use mongodb_runtime::MongoFindOptions as FindOptions;
+use one_assets::IconName;
 use one_core::gpui_tokio::Tokio;
 use one_core::tab_container::{TabContent, TabContentEvent};
-use one_ui::edit_table::{EditTable, EditTableEvent, EditTableState};
+use one_ui::IconSize;
+use one_ui::{
+    ContentState, IconButton, IconSize as OneIconSize,
+    edit_table::{EditTable, EditTableEvent, EditTableState},
+};
 use rust_i18n::t;
 use tracing::{error, info, warn};
 
@@ -318,16 +321,16 @@ pub struct CollectionView {
     projection_input: Entity<InputState>,
     page_size_input: Entity<InputState>,
     skip_input: Entity<InputState>,
-    editor_input: Entity<InputState>,
-    explain_input: Entity<InputState>,
-    aggregation_input: Entity<InputState>,
-    aggregation_output: Entity<InputState>,
-    schema_output: Entity<InputState>,
+    editor_input: Entity<EditorState>,
+    explain_input: Entity<EditorState>,
+    aggregation_input: Entity<EditorState>,
+    aggregation_output: Entity<EditorState>,
+    schema_output: Entity<EditorState>,
     index_name_input: Entity<InputState>,
-    index_keys_input: Entity<InputState>,
+    index_keys_input: Entity<EditorState>,
     index_drop_input: Entity<InputState>,
-    indexes_output: Entity<InputState>,
-    validation_input: Entity<InputState>,
+    indexes_output: Entity<EditorState>,
+    validation_input: Entity<EditorState>,
     document_table: Entity<EditTableState<MongoDocumentTableDelegate>>,
     documents: Vec<DocumentItem>,
     selected_index: Option<usize>,
@@ -392,44 +395,39 @@ impl CollectionView {
             state
         });
         let editor_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .code_editor("json")
+            EditorState::new(window, cx)
+                .language("json")
                 .line_number(false)
-                .rows(16)
                 .soft_wrap(false)
                 .placeholder(t!("MongoCollection.document_placeholder").to_string())
         });
         let explain_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .code_editor("json")
+            EditorState::new(window, cx)
+                .language("json")
                 .line_number(false)
-                .rows(16)
                 .soft_wrap(false)
                 .placeholder(t!("MongoCollection.explain_placeholder").to_string())
         });
         let aggregation_input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx)
-                .code_editor("json")
+            let mut state = EditorState::new(window, cx)
+                .language("json")
                 .line_number(false)
-                .rows(10)
                 .soft_wrap(false)
                 .placeholder(t!("MongoCollection.pipeline_placeholder").to_string());
             state.set_value("[]".to_string(), window, cx);
             state
         });
         let aggregation_output = cx.new(|cx| {
-            InputState::new(window, cx)
-                .code_editor("json")
+            EditorState::new(window, cx)
+                .language("json")
                 .line_number(false)
-                .rows(16)
                 .soft_wrap(false)
                 .placeholder(t!("MongoCollection.aggregation_output_placeholder").to_string())
         });
         let schema_output = cx.new(|cx| {
-            InputState::new(window, cx)
-                .code_editor("json")
+            EditorState::new(window, cx)
+                .language("json")
                 .line_number(false)
-                .rows(16)
                 .soft_wrap(false)
                 .placeholder(t!("MongoCollection.schema_placeholder").to_string())
         });
@@ -438,10 +436,9 @@ impl CollectionView {
                 .placeholder(t!("MongoCollection.index_name_optional").to_string())
         });
         let index_keys_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .code_editor("json")
+            EditorState::new(window, cx)
+                .language("json")
                 .line_number(false)
-                .rows(6)
                 .soft_wrap(false)
                 .placeholder(t!("MongoCollection.index_keys_placeholder").to_string())
         });
@@ -450,18 +447,16 @@ impl CollectionView {
                 .placeholder(t!("MongoCollection.index_name_placeholder").to_string())
         });
         let indexes_output = cx.new(|cx| {
-            InputState::new(window, cx)
-                .code_editor("json")
+            EditorState::new(window, cx)
+                .language("json")
                 .line_number(false)
-                .rows(16)
                 .soft_wrap(false)
                 .placeholder(t!("MongoCollection.indexes_placeholder").to_string())
         });
         let validation_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .code_editor("json")
+            EditorState::new(window, cx)
+                .language("json")
                 .line_number(false)
-                .rows(16)
                 .soft_wrap(false)
                 .placeholder(t!("MongoCollection.validation_placeholder").to_string())
         });
@@ -1317,10 +1312,9 @@ impl CollectionView {
     ) {
         let language = language.to_string();
         let editor = cx.new(|cx| {
-            let mut state = InputState::new(window, cx)
-                .code_editor(language.clone())
+            let mut state = EditorState::new(window, cx)
+                .language(language.clone())
                 .line_number(false)
-                .rows(18)
                 .soft_wrap(false);
             state.set_value(content.clone(), window, cx);
             state
@@ -1339,15 +1333,16 @@ impl CollectionView {
                 .child(
                     v_flex()
                         .size_full()
-                        .child(Input::new(&editor).size_full().disabled(true)),
+                        .child(Editor::new(&editor).size_full().disabled(true)),
                 )
                 .confirm()
                 .button_props(
                     DialogButtonProps::default()
                         .ok_text(t!("Common.copy").to_string())
-                        .cancel_text(t!("Common.close").to_string()),
+                        .cancel_text(t!("Common.close").to_string())
+                        .show_cancel(true),
                 )
-                .on_ok(move |_, window, cx| {
+                .on_ok(move |_, window, cx: &mut App| {
                     cx.write_to_clipboard(ClipboardItem::new_string(content.clone()));
                     window.push_notification(
                         Notification::success(
@@ -2114,7 +2109,7 @@ impl CollectionView {
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let geometry = cx.theme().geometry.clone();
+        let geometry = one_ui::theme_geometry().clone();
         let title = match (&self.database_name, &self.collection_name) {
             (Some(database), Some(collection)) => format!("{} / {}", database, collection),
             _ => t!("MongoCollection.select_collection").to_string(),
@@ -2125,9 +2120,9 @@ impl CollectionView {
             .items_center()
             .gap(geometry.spacing.space_2)
             .child(
-                BrandIcon::new(IconName::MongoDB)
+                Icon::new(IconName::MongoDB)
                     .with_size(IconSize::Medium)
-                    .into_icon(),
+                    .color(),
             )
             .child(
                 div()
@@ -2159,7 +2154,7 @@ impl CollectionView {
     }
 
     fn render_query_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let geometry = cx.theme().geometry.clone();
+        let geometry = one_ui::theme_geometry().clone();
         let is_loading = self.is_loading;
         h_flex()
             .min_h(geometry.layout.command_bar)
@@ -2225,7 +2220,7 @@ impl CollectionView {
             return div().into_any_element();
         }
 
-        let geometry = cx.theme().geometry.clone();
+        let geometry = one_ui::theme_geometry().clone();
         v_flex()
             .gap(geometry.spacing.space_2)
             .p(geometry.spacing.space_2)
@@ -2269,7 +2264,7 @@ impl CollectionView {
     }
 
     fn render_action_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let geometry = cx.theme().geometry.clone();
+        let geometry = one_ui::theme_geometry().clone();
         let has_selection = self.selected_index.is_some();
         let is_loading = self.is_loading;
         let has_table_changes = self.document_table.read(cx).delegate().has_changes();
@@ -2405,7 +2400,11 @@ impl CollectionView {
         } else {
             div()
                 .size_full()
-                .child(Input::new(&self.aggregation_output).h_full().disabled(true))
+                .child(
+                    Editor::new(&self.aggregation_output)
+                        .h_full()
+                        .disabled(true),
+                )
                 .into_any_element()
         };
 
@@ -2467,7 +2466,7 @@ impl CollectionView {
                                     .text_color(cx.theme().muted_foreground)
                                     .child(t!("MongoCollection.pipeline_label").to_string()),
                             )
-                            .child(Input::new(&self.aggregation_input).h_full()),
+                            .child(Editor::new(&self.aggregation_input).h_full()),
                     )
                     .child(
                         v_flex()
@@ -2514,7 +2513,7 @@ impl CollectionView {
         } else {
             div()
                 .size_full()
-                .child(Input::new(&self.schema_output).h_full().disabled(true))
+                .child(Editor::new(&self.schema_output).h_full().disabled(true))
                 .into_any_element()
         };
 
@@ -2582,7 +2581,7 @@ impl CollectionView {
         } else {
             div()
                 .size_full()
-                .child(Input::new(&self.indexes_output).h_full().disabled(true))
+                .child(Editor::new(&self.indexes_output).h_full().disabled(true))
                 .into_any_element()
         };
 
@@ -2641,7 +2640,7 @@ impl CollectionView {
                                             })),
                                     ),
                             )
-                            .child(Input::new(&self.index_keys_input).w_full()),
+                            .child(Editor::new(&self.index_keys_input).w_full()),
                     )
                     .child(
                         v_flex()
@@ -2695,11 +2694,11 @@ impl CollectionView {
         } else {
             div()
                 .size_full()
-                .child(Input::new(&self.validation_input).h_full())
+                .child(Editor::new(&self.validation_input).h_full())
                 .into_any_element()
         };
 
-        let geometry = cx.theme().geometry.clone();
+        let geometry = one_ui::theme_geometry().clone();
         v_flex()
             .flex_1()
             .min_h_0()
@@ -2786,7 +2785,7 @@ impl CollectionView {
     }
 
     fn render_collapsed_detail_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let geometry = cx.theme().geometry.clone();
+        let geometry = one_ui::theme_geometry().clone();
         v_flex()
             .h_full()
             .w(geometry.control.default)
@@ -2798,7 +2797,7 @@ impl CollectionView {
             .child(
                 IconButton::new("mongo-expand-preview", IconName::ChevronLeft)
                     .hit_size(Size::XSmall)
-                    .glyph_size(IconSize::Small)
+                    .glyph_size(OneIconSize::Small)
                     .tooltip(t!("MongoCollection.expand_preview").to_string())
                     .on_click(cx.listener(|this, _, _window, cx| {
                         this.toggle_detail_panel(cx);
@@ -2837,26 +2836,26 @@ impl CollectionView {
             div()
                 .flex_1()
                 .min_h_0()
-                .child(Input::new(&self.explain_input).h_full().disabled(true))
+                .child(Editor::new(&self.explain_input).h_full().disabled(true))
                 .into_any_element()
         } else if is_editing || self.selected_index.is_some() {
             div()
                 .flex_1()
                 .min_h_0()
                 .child(
-                    Input::new(&self.editor_input)
+                    Editor::new(&self.editor_input)
                         .h_full()
                         .disabled(!is_editing),
                 )
                 .into_any_element()
         } else {
             ContentState::empty(t!("MongoCollection.select_document").to_string())
-                .icon(ObjectIcon::new(IconName::File).with_size(IconSize::Large))
+                .icon(Icon::new(IconName::File).with_size(IconSize::Large))
                 .compact()
                 .into_any_element()
         };
 
-        let geometry = cx.theme().geometry.clone();
+        let geometry = one_ui::theme_geometry().clone();
         h_flex()
             .flex_1()
             .h_full()
@@ -2876,7 +2875,7 @@ impl CollectionView {
                     .child(
                         IconButton::new("mongo-collapse-preview", IconName::ChevronRight)
                             .hit_size(Size::XSmall)
-                            .glyph_size(IconSize::Small)
+                            .glyph_size(OneIconSize::Small)
                             .tooltip(t!("MongoCollection.collapse_preview").to_string())
                             .on_click(cx.listener(|this, _, _window, cx| {
                                 this.toggle_detail_panel(cx);
@@ -2948,7 +2947,7 @@ impl CollectionView {
     }
 
     fn render_pagination_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let geometry = cx.theme().geometry.clone();
+        let geometry = one_ui::theme_geometry().clone();
         let inputs = self.read_query_inputs_or_default(cx);
         let page_size = inputs.page_size;
         let skip_base = inputs.skip_base;
@@ -3012,7 +3011,7 @@ impl CollectionView {
                     .child(
                         IconButton::new("mongo-prev", IconName::ChevronLeft)
                             .hit_size(Size::XSmall)
-                            .glyph_size(IconSize::Small)
+                            .glyph_size(OneIconSize::Small)
                             .outline()
                             .tooltip(t!("MongoCollection.previous_page").to_string())
                             .disabled(!can_prev)
@@ -3043,7 +3042,7 @@ impl CollectionView {
                     .child(
                         IconButton::new("mongo-next", IconName::ChevronRight)
                             .hit_size(Size::XSmall)
-                            .glyph_size(IconSize::Small)
+                            .glyph_size(OneIconSize::Small)
                             .outline()
                             .tooltip(t!("MongoCollection.next_page").to_string())
                             .disabled(!can_next)
@@ -3169,7 +3168,11 @@ impl Render for CollectionView {
 
         let body = if self.collection_name.is_none() {
             ContentState::empty(t!("MongoCollection.select_collection_prompt").to_string())
-                .icon(BrandIcon::new(IconName::MongoDB).with_size(IconSize::Large))
+                .icon(
+                    Icon::new(IconName::MongoDB)
+                        .with_size(IconSize::Large)
+                        .color(),
+                )
                 .into_any_element()
         } else {
             match self.active_tab {

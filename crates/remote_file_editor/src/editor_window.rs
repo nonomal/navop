@@ -1,10 +1,11 @@
+use crate::diagnostics::{self, EditorTaskDetail, EditorTaskGuard, EditorTaskKind};
 use crate::file_policy::{
-    EditorMode, FilePolicy, MAX_EDITABLE_FILE_SIZE, decode_text_content, determine_file_policy,
+    EditorMode, FilePolicy, decode_text_content, determine_file_policy_with_limit,
 };
-use crate::language::language_for_path;
+use crate::formatting::{FormatOutcome, format_document, validate_document};
+use crate::language::load_language_for_path;
 use crate::{
-    CloseIntercept, RemoteMutationCallback, active_index_after_close, active_index_after_open,
-    decide_close_intercept,
+    CloseIntercept, RemoteMutationCallback, active_index_after_close, decide_close_intercept,
 };
 use gpui::{
     AnyWindowHandle, App, AppContext, Context, Entity, InteractiveElement as _, IntoElement,
@@ -14,7 +15,7 @@ use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, Size, WindowExt,
     button::Button,
     h_flex,
-    input::{Input, InputEvent, InputState, Search},
+    input::{Editor, EditorState, InputEvent},
     notification::Notification,
     tab::{Tab, TabBar},
     v_flex,
@@ -26,17 +27,23 @@ use one_core::{
     window_close::set_window_close_handler,
 };
 use rust_i18n::t;
-use sftp::{RusshSftpClient, SftpClient};
+use sftp::{RemoteFileClient, SharedRemoteFileClient};
 use std::sync::{Arc, Mutex as StdMutex, Once, OnceLock};
-use tokio::sync::Mutex;
 
-actions!(remote_file_editor, [OpenSearch, OpenReplace]);
+actions!(
+    remote_file_editor,
+    [OpenSearch, OpenReplace, FormatDocument]
+);
 
 const REMOTE_FILE_EDITOR_CONTEXT: &str = "RemoteFileEditor";
 #[cfg(target_os = "macos")]
 const REMOTE_EDITOR_SEARCH_SHORTCUT: &str = "cmd-f";
 #[cfg(not(target_os = "macos"))]
 const REMOTE_EDITOR_SEARCH_SHORTCUT: &str = "ctrl-f";
+#[cfg(target_os = "macos")]
+const REMOTE_EDITOR_FORMAT_SHORTCUT: &str = "cmd-shift-f";
+#[cfg(not(target_os = "macos"))]
+const REMOTE_EDITOR_FORMAT_SHORTCUT: &str = "ctrl-shift-f";
 #[cfg(target_os = "macos")]
 const REMOTE_EDITOR_REPLACE_SHORTCUT: &str = "cmd-r";
 #[cfg(not(target_os = "macos"))]
@@ -53,7 +60,7 @@ struct RemoteEditorWindowRef {
 
 pub fn open_remote_file_editor<T: 'static>(
     remote_path: String,
-    client: Arc<Mutex<RusshSftpClient>>,
+    client: SharedRemoteFileClient,
     on_remote_changed: RemoteMutationCallback,
     cx: &mut Context<T>,
 ) {
@@ -63,6 +70,7 @@ pub fn open_remote_file_editor<T: 'static>(
         let result = cx.update(|cx| {
             if open_in_existing_window(
                 remote_path.clone(),
+                client.clone(),
                 on_remote_changed.clone(),
                 cx,
             )? {
@@ -89,6 +97,7 @@ pub fn open_remote_file_editor<T: 'static>(
                     register_window_close_handler(window.window_handle(), view.downgrade(), cx);
                     view
                 },
+                None,
                 cx,
             );
 
@@ -104,6 +113,7 @@ pub fn open_remote_file_editor<T: 'static>(
 
 fn open_in_existing_window(
     remote_path: String,
+    client: SharedRemoteFileClient,
     on_remote_changed: RemoteMutationCallback,
     cx: &mut App,
 ) -> anyhow::Result<bool> {
@@ -116,7 +126,7 @@ fn open_in_existing_window(
         editor_window
             .view
             .update(cx, |this, cx| {
-                this.open_or_focus_tab(remote_path, on_remote_changed, window, cx);
+                this.open_or_focus_tab(remote_path, client, on_remote_changed, window, cx);
             })
             .is_ok()
     });
@@ -198,12 +208,38 @@ fn init_keybinding_items(cx: &App) -> Vec<KeyBinding> {
     keybindings.extend(
         shortcuts_for(cx, action_id::REMOTE_EDITOR_SEARCH, &[search_shortcut()])
             .into_iter()
-            .map(|key| KeyBinding::new(&key, OpenSearch, Some(REMOTE_FILE_EDITOR_CONTEXT))),
+            .map(|key| {
+                one_core::keybindings::load_dynamic_keybinding(
+                    &key,
+                    OpenSearch,
+                    Some(REMOTE_FILE_EDITOR_CONTEXT),
+                    cx,
+                )
+            }),
     );
     keybindings.extend(
         shortcuts_for(cx, action_id::REMOTE_EDITOR_REPLACE, &[replace_shortcut()])
             .into_iter()
-            .map(|key| KeyBinding::new(&key, OpenReplace, Some(REMOTE_FILE_EDITOR_CONTEXT))),
+            .map(|key| {
+                one_core::keybindings::load_dynamic_keybinding(
+                    &key,
+                    OpenReplace,
+                    Some(REMOTE_FILE_EDITOR_CONTEXT),
+                    cx,
+                )
+            }),
+    );
+    keybindings.extend(
+        shortcuts_for(cx, action_id::REMOTE_EDITOR_FORMAT, &[format_shortcut()])
+            .into_iter()
+            .map(|key| {
+                one_core::keybindings::load_dynamic_keybinding(
+                    &key,
+                    FormatDocument,
+                    Some(REMOTE_FILE_EDITOR_CONTEXT),
+                    cx,
+                )
+            }),
     );
     keybindings
 }
@@ -224,6 +260,13 @@ fn refreshable_keybindings(cx: &App) -> Vec<KeyBinding> {
         Some(REMOTE_FILE_EDITOR_CONTEXT),
         OpenReplace,
     ));
+    keybindings.extend(rebind_keybindings(
+        cx,
+        action_id::REMOTE_EDITOR_FORMAT,
+        &[format_shortcut()],
+        Some(REMOTE_FILE_EDITOR_CONTEXT),
+        FormatDocument,
+    ));
     keybindings
 }
 
@@ -233,6 +276,10 @@ fn search_shortcut() -> &'static str {
 
 fn replace_shortcut() -> &'static str {
     REMOTE_EDITOR_REPLACE_SHORTCUT
+}
+
+fn format_shortcut() -> &'static str {
+    REMOTE_EDITOR_FORMAT_SHORTCUT
 }
 
 fn editor_window_title(remote_path: &str) -> String {
@@ -253,14 +300,15 @@ struct LoadedFile {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PendingCloseAction {
     Window,
-    Tab(usize),
+    Tab(u64),
 }
 
 struct RemoteEditorTab {
     id: u64,
+    client: SharedRemoteFileClient,
     remote_path: String,
     display_name: String,
-    editor: Option<Entity<InputState>>,
+    editor: Option<Entity<EditorState>>,
     subscriptions: Vec<gpui::Subscription>,
     saved_text: String,
     file_size: usize,
@@ -274,9 +322,15 @@ struct RemoteEditorTab {
 }
 
 impl RemoteEditorTab {
-    fn new(id: u64, remote_path: String, on_remote_changed: RemoteMutationCallback) -> Self {
+    fn new(
+        id: u64,
+        remote_path: String,
+        client: SharedRemoteFileClient,
+        on_remote_changed: RemoteMutationCallback,
+    ) -> Self {
         Self {
             id,
+            client,
             display_name: display_name_from_path(&remote_path),
             remote_path,
             editor: None,
@@ -312,34 +366,44 @@ impl RemoteEditorTab {
 }
 
 struct RemoteFileEditorWindow {
-    client: Arc<Mutex<RusshSftpClient>>,
     tabs: Vec<RemoteEditorTab>,
     active_tab: usize,
     close_prompt_open: bool,
     pending_close_action: Option<PendingCloseAction>,
     close_window_after_saves: bool,
     next_tab_id: u64,
+    prompt_generation: u64,
+}
+
+/// Releases the per-view and per-tab gauges at the true end of the view's
+/// lifetime — including every tab still open when the window is removed
+/// without ever going through [`RemoteFileEditorWindow::close_clean_tab`].
+impl Drop for RemoteFileEditorWindow {
+    fn drop(&mut self) {
+        let _ = diagnostics::record_editor_view_released_with_tabs(self.tabs.len());
+    }
 }
 
 impl RemoteFileEditorWindow {
     fn new(
         remote_path: String,
-        client: Arc<Mutex<RusshSftpClient>>,
+        client: SharedRemoteFileClient,
         on_remote_changed: RemoteMutationCallback,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut this = Self {
-            client,
             tabs: Vec::new(),
             active_tab: 0,
             close_prompt_open: false,
             pending_close_action: None,
             close_window_after_saves: false,
             next_tab_id: 1,
+            prompt_generation: 0,
         };
+        diagnostics::record_editor_view_created();
         this.register_close_guard(window, cx);
-        this.open_or_focus_tab(remote_path, on_remote_changed, window, cx);
+        this.open_or_focus_tab(remote_path, client, on_remote_changed, window, cx);
         this
     }
 
@@ -354,17 +418,26 @@ impl RemoteFileEditorWindow {
     fn open_or_focus_tab(
         &mut self,
         remote_path: String,
+        client: SharedRemoteFileClient,
         on_remote_changed: RemoteMutationCallback,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let paths = self.tab_paths();
-        let active_index = active_index_after_open(&paths, &remote_path);
+        let active_index = self
+            .tabs
+            .iter()
+            .position(|tab| tab.remote_path == remote_path && Arc::ptr_eq(&tab.client, &client))
+            .unwrap_or(self.tabs.len());
         if active_index == self.tabs.len() {
             let tab_id = self.next_tab_id;
             self.next_tab_id += 1;
-            self.tabs
-                .push(RemoteEditorTab::new(tab_id, remote_path, on_remote_changed));
+            self.tabs.push(RemoteEditorTab::new(
+                tab_id,
+                remote_path,
+                client,
+                on_remote_changed,
+            ));
+            diagnostics::record_editor_tab_created();
             self.active_tab = active_index;
             self.reload_tab(active_index, window, cx);
         } else {
@@ -374,13 +447,6 @@ impl RemoteFileEditorWindow {
             cx.notify();
         }
         self.update_window_title(window);
-    }
-
-    fn tab_paths(&self) -> Vec<String> {
-        self.tabs
-            .iter()
-            .map(|tab| tab.remote_path.clone())
-            .collect()
     }
 
     fn tab_index_by_identity(&self, tab_id: u64, remote_path: &str) -> Option<usize> {
@@ -420,18 +486,29 @@ impl RemoteFileEditorWindow {
         let tab_id = tab.id;
         let remote_path = tab.remote_path.clone();
         let task_remote_path = remote_path.clone();
-        let client = self.client.clone();
+        let client = tab.client.clone();
+        let max_bytes = one_core::settings::AppSettings::current(cx)
+            .remote_file_editor
+            .max_file_size_bytes();
         let task = Tokio::spawn(cx, async move {
             let bytes = {
                 let mut client = client.lock().await;
-                client
-                    .read_file(&task_remote_path, MAX_EDITABLE_FILE_SIZE)
-                    .await?
+                client.read_file(&task_remote_path, max_bytes).await?
             };
             let file_size = bytes.len();
-            let policy = determine_file_policy(file_size)?;
+            let policy = determine_file_policy_with_limit(file_size, max_bytes)?;
             let text = decode_text_content(&bytes)?;
-            let language = language_for_path(&task_remote_path, policy.is_large_file);
+            let language = {
+                let _parse_guard = EditorTaskGuard::begin(
+                    EditorTaskKind::Parse,
+                    tab_id,
+                    EditorTaskDetail {
+                        size_bytes: Some(file_size),
+                        language: None,
+                    },
+                );
+                load_language_for_path(&task_remote_path, policy.is_large_file)?
+            };
             Ok::<_, anyhow::Error>(LoadedFile {
                 text,
                 policy,
@@ -440,27 +517,56 @@ impl RemoteFileEditorWindow {
             })
         });
 
-        let view = cx.entity().clone();
+        // A weak reference keeps a slow remote read from pinning the whole
+        // editor window (and every tab it owns) after the user closed it, and
+        // the load guard keeps the draining work visible in diagnostics.
+        let view = cx.entity().downgrade();
         window
-            .spawn(cx, async move |cx| match task.await {
-                Ok(Ok(loaded)) => {
-                    let _ = view.update_in(cx, |this, window, cx| {
-                        this.apply_loaded_file(tab_id, &remote_path, loaded, window, cx);
-                    });
-                }
-                Ok(Err(error)) => {
-                    let message = error.to_string();
-                    let _ = view.update_in(cx, |this, window, cx| {
-                        this.apply_load_error(tab_id, &remote_path, message.clone(), cx);
-                        window.push_notification(Notification::error(message), cx);
-                    });
-                }
-                Err(error) => {
-                    let message = error.to_string();
-                    let _ = view.update_in(cx, |this, window, cx| {
-                        this.apply_load_error(tab_id, &remote_path, message.clone(), cx);
-                        window.push_notification(Notification::error(message), cx);
-                    });
+            .spawn(cx, async move |cx| {
+                let _load_guard = EditorTaskGuard::begin(
+                    EditorTaskKind::Load,
+                    tab_id,
+                    EditorTaskDetail::default(),
+                );
+                match task.await {
+                    Ok(Ok(loaded)) => {
+                        if view
+                            .update_in(cx, |this, window, cx| {
+                                this.apply_loaded_file(tab_id, &remote_path, loaded, window, cx);
+                            })
+                            .is_err()
+                        {
+                            diagnostics::log_task_result_discarded(EditorTaskKind::Load, tab_id);
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        let message = error.to_string();
+                        if view
+                            .update_in(cx, |this, window, cx| {
+                                if this.apply_load_error(tab_id, &remote_path, message.clone(), cx)
+                                {
+                                    window.push_notification(Notification::error(message), cx);
+                                }
+                            })
+                            .is_err()
+                        {
+                            diagnostics::log_task_result_discarded(EditorTaskKind::Load, tab_id);
+                        }
+                    }
+                    Err(error) => {
+                        let message = error.to_string();
+                        if view
+                            .update_in(cx, |this, window, cx| {
+                                if this.apply_load_error(tab_id, &remote_path, message.clone(), cx)
+                                {
+                                    window.push_notification(Notification::error(message), cx);
+                                }
+                            })
+                            .is_err()
+                        {
+                            diagnostics::log_task_result_discarded(EditorTaskKind::Load, tab_id);
+                        }
+                    }
                 }
             })
             .detach();
@@ -490,8 +596,8 @@ impl RemoteFileEditorWindow {
         let initial_text = text.clone();
         let soft_wrap = tab.soft_wrap;
         let editor = cx.new(|cx| {
-            let mut state = InputState::new(window, cx)
-                .code_editor(language)
+            let mut state = EditorState::new(window, cx)
+                .language(language)
                 .line_number(true)
                 .searchable(true)
                 .soft_wrap(soft_wrap);
@@ -509,7 +615,7 @@ impl RemoteFileEditorWindow {
         );
 
         if index == self.active_tab {
-            editor.update(cx, |state: &mut InputState, cx| {
+            editor.update(cx, |state: &mut EditorState, cx| {
                 state.focus(window, cx);
             });
         }
@@ -535,17 +641,18 @@ impl RemoteFileEditorWindow {
         remote_path: &str,
         message: String,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let Some(index) = self.tab_index_by_identity(tab_id, remote_path) else {
-            return;
+            return false;
         };
         let Some(tab) = self.tabs.get_mut(index) else {
-            return;
+            return false;
         };
         tab.loading = false;
         tab.load_error = Some(message);
         tab.status_message = t!("RemoteFileEditor.status.load_failed").to_string();
         cx.notify();
+        true
     }
 
     fn save(&mut self, close_after_save: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -574,6 +681,23 @@ impl RemoteFileEditorWindow {
         }
 
         let text = editor.read(cx).text().to_string();
+        // 保存前对 JSON/YAML 做一次校验：语法错误只提示、不阻断保存，
+        // 避免用户因为没注意到的缩进问题丢改动（issue #621）。
+        if let Some(Err(error)) = validate_document(&tab.remote_path, &text) {
+            let message = match (error.line, error.column) {
+                (Some(line), Some(column)) => t!(
+                    "RemoteFileEditor.notification.saved_with_parse_error_at",
+                    line = line,
+                    column = column,
+                    message = error.message
+                ),
+                _ => t!(
+                    "RemoteFileEditor.notification.saved_with_parse_error",
+                    message = error.message
+                ),
+            };
+            window.push_notification(Notification::warning(message.to_string()), cx);
+        }
         tab.saving = true;
         tab.status_message = t!("RemoteFileEditor.status.saving").to_string();
         cx.notify();
@@ -581,7 +705,8 @@ impl RemoteFileEditorWindow {
         let tab_id = tab.id;
         let remote_path = tab.remote_path.clone();
         let task_remote_path = remote_path.clone();
-        let client = self.client.clone();
+        let client = tab.client.clone();
+        let save_bytes = text.len();
         let task = Tokio::spawn(cx, async move {
             let mut client = client.lock().await;
             client
@@ -590,34 +715,67 @@ impl RemoteFileEditorWindow {
             Ok::<_, anyhow::Error>(text)
         });
 
-        let view = cx.entity().clone();
+        // The write itself still runs to completion after the window is gone;
+        // only the UI update turns into a no-op. The weak reference stops the
+        // detached task from pinning the closed window while it drains, and the
+        // save guard keeps the in-flight write observable in diagnostics.
+        let view = cx.entity().downgrade();
         window
-            .spawn(cx, async move |cx| match task.await {
-                Ok(Ok(saved_text)) => {
-                    let _ = view.update_in(cx, |this, window, cx| {
-                        this.apply_saved_file(
-                            tab_id,
-                            &remote_path,
-                            saved_text,
-                            close_after_save,
-                            window,
-                            cx,
-                        );
-                    });
-                }
-                Ok(Err(error)) => {
-                    let message = error.to_string();
-                    let _ = view.update_in(cx, |this, window, cx| {
-                        this.apply_save_error(tab_id, &remote_path, message.clone(), cx);
-                        window.push_notification(Notification::error(message), cx);
-                    });
-                }
-                Err(error) => {
-                    let message = error.to_string();
-                    let _ = view.update_in(cx, |this, window, cx| {
-                        this.apply_save_error(tab_id, &remote_path, message.clone(), cx);
-                        window.push_notification(Notification::error(message), cx);
-                    });
+            .spawn(cx, async move |cx| {
+                let _save_guard = EditorTaskGuard::begin(
+                    EditorTaskKind::Save,
+                    tab_id,
+                    EditorTaskDetail {
+                        size_bytes: Some(save_bytes),
+                        language: None,
+                    },
+                );
+                match task.await {
+                    Ok(Ok(saved_text)) => {
+                        if view
+                            .update_in(cx, |this, window, cx| {
+                                this.apply_saved_file(
+                                    tab_id,
+                                    &remote_path,
+                                    saved_text,
+                                    close_after_save,
+                                    window,
+                                    cx,
+                                );
+                            })
+                            .is_err()
+                        {
+                            diagnostics::log_task_result_discarded(EditorTaskKind::Save, tab_id);
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        let message = error.to_string();
+                        if view
+                            .update_in(cx, |this, window, cx| {
+                                if this.apply_save_error(tab_id, &remote_path, message.clone(), cx)
+                                {
+                                    window.push_notification(Notification::error(message), cx);
+                                }
+                            })
+                            .is_err()
+                        {
+                            diagnostics::log_task_result_discarded(EditorTaskKind::Save, tab_id);
+                        }
+                    }
+                    Err(error) => {
+                        let message = error.to_string();
+                        if view
+                            .update_in(cx, |this, window, cx| {
+                                if this.apply_save_error(tab_id, &remote_path, message.clone(), cx)
+                                {
+                                    window.push_notification(Notification::error(message), cx);
+                                }
+                            })
+                            .is_err()
+                        {
+                            diagnostics::log_task_result_discarded(EditorTaskKind::Save, tab_id);
+                        }
+                    }
                 }
             })
             .detach();
@@ -646,8 +804,7 @@ impl RemoteFileEditorWindow {
 
         if self.close_window_after_saves && !self.has_dirty_tabs(cx) {
             self.close_window_after_saves = false;
-            clear_editor_window();
-            window.remove_window();
+            self.finish_window_close(window, cx);
         } else if close_after_save {
             self.close_clean_tab(index, window, cx);
         } else {
@@ -666,25 +823,76 @@ impl RemoteFileEditorWindow {
         remote_path: &str,
         _message: String,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let Some(index) = self.tab_index_by_identity(tab_id, remote_path) else {
-            return;
+            return false;
         };
         let Some(tab) = self.tabs.get_mut(index) else {
-            return;
+            return false;
         };
         tab.saving = false;
         tab.status_message = t!("RemoteFileEditor.status.save_failed").to_string();
         self.close_window_after_saves = false;
         cx.notify();
+        true
     }
 
-    fn handle_window_should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        match decide_close_intercept(self.has_dirty_tabs(cx), self.close_prompt_open) {
-            CloseIntercept::Allow => {
+    /// Return whether the native/GPUI close may proceed. Keeping the registry
+    /// and the GPUI window alive also keeps AppKit's NSWindow out of dealloc.
+    fn prepare_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match crate::editor_window_visibility::hide_for_reuse(window) {
+            Ok(true) => {
+                window.blur(cx);
+                window.clear_notifications(cx);
+                self.reset_for_reuse();
+                diagnostics::log_snapshot("editor_window_hidden");
+                cx.notify();
+                false
+            }
+            Ok(false) => {
                 clear_editor_window();
                 true
             }
+            Err(error) => {
+                // 受保护模式下**不把「隐藏失败」当成「销毁」**：这条销毁同样会经过 AppKit
+                // 的关闭流程，正是要规避的那条路径。窗口与它的会话保持原样，返回 `false`
+                // 让调用方不要 `remove_window()`；也不清编辑器窗口登记 —— 窗口还活着，
+                // 下一次打开仍然复用它。
+                tracing::error!(
+                    ?error,
+                    "failed to hide the remote editor; keeping it alive instead of destroying it"
+                );
+                false
+            }
+        }
+    }
+
+    fn finish_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.prepare_window_close(window, cx) {
+            window.remove_window();
+        }
+    }
+
+    fn reset_for_reuse(&mut self) {
+        for _ in &self.tabs {
+            diagnostics::record_editor_tab_dropped();
+        }
+        self.tabs.clear();
+        self.active_tab = 0;
+        self.close_prompt_open = false;
+        self.pending_close_action = None;
+        self.close_window_after_saves = false;
+        self.prompt_generation += 1;
+        // Do NOT reset next_tab_id: late I/O from a discarded tab must never
+        // match a newly opened tab, even when its remote path is identical.
+    }
+
+    fn handle_window_should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.close_prompt_open {
+            return false;
+        }
+        match decide_close_intercept(self.has_dirty_tabs(cx), self.close_prompt_open) {
+            CloseIntercept::Allow => self.prepare_window_close(window, cx),
             CloseIntercept::Ignore => false,
             CloseIntercept::Prompt => {
                 if let Some(index) = self.first_dirty_tab(cx) {
@@ -717,7 +925,11 @@ impl RemoteFileEditorWindow {
             CloseIntercept::Allow => self.close_clean_tab(index, window, cx),
             CloseIntercept::Ignore => {}
             CloseIntercept::Prompt => {
-                self.show_unsaved_changes_prompt(PendingCloseAction::Tab(index), window, cx);
+                self.show_unsaved_changes_prompt(
+                    PendingCloseAction::Tab(self.tabs[index].id),
+                    window,
+                    cx,
+                );
             }
         }
     }
@@ -729,14 +941,14 @@ impl RemoteFileEditorWindow {
 
         let next_active = active_index_after_close(self.active_tab, index, self.tabs.len());
         self.tabs.remove(index);
+        diagnostics::record_editor_tab_dropped();
         if let Some(next_active) = next_active {
             self.active_tab = next_active;
             self.update_window_title(window);
             self.focus_editor(window, cx);
             cx.notify();
         } else {
-            clear_editor_window();
-            window.remove_window();
+            self.finish_window_close(window, cx);
         }
     }
 
@@ -747,11 +959,12 @@ impl RemoteFileEditorWindow {
         cx: &mut Context<Self>,
     ) {
         match action {
-            PendingCloseAction::Window => {
-                clear_editor_window();
-                window.remove_window();
+            PendingCloseAction::Window => self.finish_window_close(window, cx),
+            PendingCloseAction::Tab(id) => {
+                if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
+                    self.close_clean_tab(index, window, cx);
+                }
             }
-            PendingCloseAction::Tab(index) => self.close_clean_tab(index, window, cx),
         }
     }
 
@@ -763,7 +976,11 @@ impl RemoteFileEditorWindow {
     ) {
         match action {
             PendingCloseAction::Window => self.save_dirty_tabs_and_close_window(window, cx),
-            PendingCloseAction::Tab(index) => self.save_tab(index, true, window, cx),
+            PendingCloseAction::Tab(id) => {
+                if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
+                    self.save_tab(index, true, window, cx);
+                }
+            }
         }
     }
 
@@ -776,8 +993,7 @@ impl RemoteFileEditorWindow {
             .collect::<Vec<_>>();
 
         if dirty_indexes.is_empty() {
-            clear_editor_window();
-            window.remove_window();
+            self.finish_window_close(window, cx);
             return;
         }
 
@@ -795,6 +1011,8 @@ impl RemoteFileEditorWindow {
     ) {
         self.close_prompt_open = true;
         self.pending_close_action = Some(action);
+        self.prompt_generation += 1;
+        let prompt_generation = self.prompt_generation;
         let prompt_title = t!("RemoteFileEditor.prompt.unsaved_title").to_string();
         let prompt_message = t!("RemoteFileEditor.prompt.unsaved_message").to_string();
         let save_label = t!("RemoteFileEditor.action.save").to_string();
@@ -818,6 +1036,9 @@ impl RemoteFileEditorWindow {
             let selection = answer.await.ok();
             let _ = cx.update_window(window_handle, |_, window, cx| {
                 let _ = this.update(cx, |this, cx| {
+                    if this.prompt_generation != prompt_generation {
+                        return;
+                    }
                     let action = this.pending_close_action.take();
                     this.close_prompt_open = false;
                     match (selection, action) {
@@ -832,8 +1053,14 @@ impl RemoteFileEditorWindow {
     }
 
     fn trigger_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus_editor(window, cx);
-        window.dispatch_action(Box::new(Search), cx);
+        let Some(editor) = self.active_tab().and_then(|tab| tab.editor.as_ref()) else {
+            return;
+        };
+
+        editor.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.open_search(false, cx);
+        });
     }
 
     fn on_action_open_search(
@@ -854,13 +1081,84 @@ impl RemoteFileEditorWindow {
         self.trigger_replace(window, cx);
     }
 
+    fn on_action_format_document(
+        &mut self,
+        _: &FormatDocument,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.format_active_document(window, cx);
+    }
+
+    /// 按扩展名格式化当前页签的 JSON/YAML 文档（issue #621）。
+    fn format_active_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        if tab.loading || tab.saving {
+            return;
+        }
+        let Some(editor) = tab.editor.clone() else {
+            return;
+        };
+        let file_name = tab.remote_path.clone();
+        let text = editor.read(cx).text().to_string();
+        let Some(result) = format_document(&file_name, &text) else {
+            self.set_active_status(
+                t!("RemoteFileEditor.status.format_unsupported").to_string(),
+                cx,
+            );
+            return;
+        };
+
+        match result {
+            Ok(FormatOutcome::Formatted(formatted)) => {
+                editor.update(cx, |state, cx| {
+                    state.set_value(formatted, window, cx);
+                });
+                self.set_active_status(t!("RemoteFileEditor.status.formatted").to_string(), cx);
+            }
+            Ok(FormatOutcome::Unchanged) => {
+                self.set_active_status(
+                    t!("RemoteFileEditor.status.format_unchanged").to_string(),
+                    cx,
+                );
+            }
+            Err(error) => {
+                let message = match (error.line, error.column) {
+                    (Some(line), Some(column)) => t!(
+                        "RemoteFileEditor.status.format_failed_at",
+                        line = line,
+                        column = column,
+                        message = error.message
+                    )
+                    .to_string(),
+                    _ => t!(
+                        "RemoteFileEditor.status.format_failed",
+                        message = error.message
+                    )
+                    .to_string(),
+                };
+                self.set_active_status(message, cx);
+            }
+        }
+    }
+
+    fn set_active_status(&mut self, message: String, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.status_message = message;
+            cx.notify();
+        }
+    }
+
     fn trigger_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editor) = self.active_tab().and_then(|tab| tab.editor.as_ref()) else {
             return;
         };
 
         editor.update(cx, |state, cx| {
-            state.open_search_and_replace(window, cx);
+            state.focus(window, cx);
+            state.open_search(true, cx);
         });
     }
 
@@ -977,6 +1275,15 @@ impl RemoteFileEditorWindow {
                     .disabled(disabled)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.save(false, window, cx);
+                    })),
+            )
+            .child(
+                Button::new("remote-file-format")
+                    .label(t!("RemoteFileEditor.action.format"))
+                    .with_size(Size::Small)
+                    .disabled(disabled)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.format_active_document(window, cx);
                     })),
             )
             .child(
@@ -1129,7 +1436,7 @@ impl RemoteFileEditorWindow {
         match tab.editor.as_ref() {
             Some(editor) => v_flex()
                 .size_full()
-                .child(Input::new(editor).size_full())
+                .child(Editor::new(editor).size_full())
                 .into_any_element(),
             None => v_flex().size_full().into_any_element(),
         }
@@ -1143,6 +1450,7 @@ impl Render for RemoteFileEditorWindow {
             .key_context(REMOTE_FILE_EDITOR_CONTEXT)
             .on_action(cx.listener(Self::on_action_open_search))
             .on_action(cx.listener(Self::on_action_open_replace))
+            .on_action(cx.listener(Self::on_action_format_document))
             .child(self.render_tabs(cx))
             .child(self.render_toolbar(cx))
             .child(v_flex().flex_1().child(self.render_body(window, cx)))
@@ -1169,6 +1477,10 @@ fn format_size(size: usize) -> String {
         format!("{} B", size)
     }
 }
+
+#[cfg(test)]
+#[path = "editor_window_reuse_tests.rs"]
+mod reuse_tests;
 
 #[cfg(test)]
 mod tests {

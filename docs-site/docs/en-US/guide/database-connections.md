@@ -1,6 +1,8 @@
 # Database connections
 
-Navop includes MySQL, PostgreSQL, SQLite, DuckDB, SQL Server, Oracle, and ClickHouse support. Extensions can add Dameng, Kingbase, GBase 8s, OceanBase, openGauss, IoTDB, and other drivers. Fields and advanced capabilities depend on the driver and server version.
+Navop includes built-in MySQL, PostgreSQL, SQLite, DuckDB, SQL Server, Oracle, and ClickHouse support. TDengine is provided as an installable extension driver (official taos WebSocket driver via taosAdapter :6041 — pure Rust with no local C dependency). Extensions can additionally add Dameng, Kingbase, GBase 8s, OceanBase, openGauss, IoTDB, and other drivers. Legacy built-in TDengine connections prompt you to install the driver extension when opened. Fields and advanced capabilities depend on the driver and server version.
+
+The built-in Oracle driver requires the [Oracle Instant Client](https://www.oracle.com/database/technologies/instant-client/downloads.html). To use Oracle without Instant Client, install the pure-Go Oracle driver from the extension marketplace; when connecting to Oracle you can choose between the Native and Go drivers.
 
 ## Connect to a network database
 
@@ -18,7 +20,7 @@ Network drives and cloud-synced folders can introduce locking or consistency pro
 
 Use SOCKS5 or HTTP CONNECT when direct access is unavailable, with proxy authentication if required. A proxy changes the route; it does not replace database TLS or authorization. Test the proxy address, credentials, destination, and policy separately.
 
-An SSH tunnel can reuse a saved SSH/SFTP connection or define a jump host manually. Authentication supports passwords, private-key files, private-key contents, and SSH Agent. Configure the actual tunnel target when the database is not on the SSH host itself. Test SSH first, then the database.
+An SSH tunnel can reuse a saved SSH/SFTP connection or define a jump host manually. Authentication supports passwords, private-key files, private-key contents, and SSH Agent. Configure the actual tunnel target when the database is not on the SSH host itself. Test SSH first, then the database. Disabling a jump host preserves its configuration so you can re-enable it quickly without re-entering credentials.
 
 ## Configure SSL/TLS
 
@@ -31,3 +33,5 @@ After certificate rotation, retest the connection and confirm that an extension 
 Schema filters can hide system objects, include selected schemas, exclude selected schemas, or show everything. They affect navigation only; they do not change account permissions or prevent direct SQL access. When an object appears missing, check the current database, schema, name case, permissions, and filter.
 
 Close dependent editors, data tabs, and comparison jobs before changing connection parameters so active sessions do not continue with stale settings.
+
+External (IPC) drivers time out per call category: user operations such as query, exec, cursor, and import/export default to 30 minutes, while metadata and structure browsing keep 30 seconds. The connection's advanced settings expose a "Request timeout (seconds)" field that overrides the category defaults — leave it empty to follow the defaults, or set 0 for no limit — so large queries and imports on slow databases are no longer cut off by the single 30-second cap.

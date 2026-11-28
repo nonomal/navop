@@ -1,9 +1,17 @@
 use super::*;
-use crate::{RemoteDesktopConnectionOptions, RemoteDesktopProtocol, RemoteDesktopSize};
+use crate::{
+    RemoteDesktopBackendPreference, RemoteDesktopConnectionOptions, RemoteDesktopProtocol,
+    RemoteDesktopSize,
+};
+use one_core::storage::{
+    RdpAudioMode, RdpAudioQuality, RdpDisplayMode, RdpEgfxMode, RdpGatewayCredentialSource,
+    RdpGatewayMode, RdpSettings,
+};
 
 fn rdp_options() -> RemoteDesktopConnectionOptions {
     RemoteDesktopConnectionOptions {
         protocol: RemoteDesktopProtocol::Rdp,
+        backend_preference: RemoteDesktopBackendPreference::Auto,
         destination: "10.2.178.12:3389".to_string(),
         username: Some("administrator".to_string()),
         password: Some("Seeyon123@cd".to_string()),
@@ -16,8 +24,33 @@ fn rdp_options() -> RemoteDesktopConnectionOptions {
             path: std::path::PathBuf::from("/Users/rachel/private-project"),
             read_only: true,
         }],
+        rdp: complete_rdp_settings(),
         proxy: None,
     }
+}
+
+fn complete_rdp_settings() -> RdpSettings {
+    let mut settings = RdpSettings {
+        admin_session: true,
+        ..Default::default()
+    };
+    settings.display.mode = RdpDisplayMode::Fixed;
+    settings.display.width = 1600;
+    settings.display.height = 900;
+    settings.display.smart_sizing = true;
+    settings.audio.mode = RdpAudioMode::Remote;
+    settings.audio.quality = RdpAudioQuality::High;
+    settings.audio.capture = true;
+    settings.gateway.mode = RdpGatewayMode::Explicit;
+    settings.gateway.hostname = Some("gateway.private.example".to_string());
+    settings.gateway.username = Some("gateway-user".to_string());
+    settings.gateway.password = Some("gateway-secret".to_string());
+    settings.gateway.domain = Some("gateway-domain".to_string());
+    settings.gateway.credential_source = RdpGatewayCredentialSource::Password;
+    settings.connection.keep_alive_seconds = 45;
+    settings.connection.timeout_seconds = 120;
+    settings.connection.max_reconnect_attempts = 7;
+    settings
 }
 
 #[test]
@@ -48,6 +81,39 @@ fn connect_request_debug_redacts_credentials_and_shared_folders() {
     ] {
         assert!(!debug.contains(secret));
     }
+}
+
+#[test]
+fn connect_request_preserves_loopback_relay_without_logging_authentication() {
+    let relay = HelperRelay {
+        address: "127.0.0.1:43210".to_string(),
+        authentication: b"relay-secret".to_vec(),
+    };
+    let request = HelperRequest::connect_from_options_with_relay(
+        &rdp_options(),
+        RemoteDesktopSize {
+            width: 1280,
+            height: 720,
+            scale_factor: 100,
+        },
+        Some(relay.clone()),
+    );
+    let decoded = decode_request_line(&encode_request_line(&request).unwrap()).unwrap();
+
+    let HelperRequest::Connect {
+        destination,
+        relay: Some(decoded_relay),
+        ..
+    } = decoded
+    else {
+        panic!("expected relayed connect request");
+    };
+    assert_eq!("10.2.178.12:3389", destination);
+    assert!(relay == decoded_relay);
+    let debug = format!("{request:?}");
+    assert!(debug.contains("relay_present: true"));
+    assert!(!debug.contains("relay-secret"));
+    assert!(!debug.contains("127.0.0.1:43210"));
 }
 
 #[test]
@@ -98,9 +164,11 @@ fn helper_event_debug_reports_metadata_without_payloads() {
         },
         HelperEvent::ConnectionFailure {
             message: "private-connection-error".to_string(),
+            kind: None,
         },
         HelperEvent::Terminated {
             message: "private-termination".to_string(),
+            kind: None,
         },
     ];
 
@@ -160,6 +228,38 @@ fn connect_request_round_trips_audio_playback() {
 }
 
 #[test]
+fn connect_request_preserves_complete_rdp_settings() {
+    let options = rdp_options();
+    let request = HelperRequest::connect_from_options(
+        &options,
+        RemoteDesktopSize {
+            width: 1280,
+            height: 720,
+            scale_factor: 100,
+        },
+    );
+    let line = encode_request_line(&request).expect("connect request encodes");
+    let decoded = decode_request_line(&line).expect("connect request decodes");
+
+    let HelperRequest::Connect { rdp, .. } = decoded else {
+        panic!("decoded request is not Connect");
+    };
+    assert_eq!(options.rdp, *rdp);
+
+    let debug = format!("{request:?}");
+    assert!(debug.contains("rdp_admin_session: true"));
+    assert!(debug.contains("rdp_gateway_mode: Explicit"));
+    for secret in [
+        "gateway.private.example",
+        "gateway-user",
+        "gateway-secret",
+        "gateway-domain",
+    ] {
+        assert!(!debug.contains(secret));
+    }
+}
+
+#[test]
 fn legacy_connect_request_defaults_optional_features() {
     let request: HelperRequest = serde_json::from_str(
         r#"{
@@ -188,6 +288,50 @@ fn legacy_connect_request_defaults_optional_features() {
         Some(&serde_json::Value::Array(Vec::new())),
         encoded.get("shared_folders")
     );
+    assert_eq!(
+        Some(&serde_json::Value::String("auto".to_string())),
+        encoded.get("egfx"),
+        "hosts that never chose a policy keep the safe default"
+    );
+    assert_eq!(
+        serde_json::to_value(RdpSettings::default()).expect("default RDP settings encode"),
+        encoded
+            .get("rdp")
+            .cloned()
+            .expect("legacy request receives default RDP settings")
+    );
+}
+
+#[test]
+fn connect_request_carries_the_graphics_pipeline_policy() {
+    for (mode, wire) in [
+        (RdpEgfxMode::Auto, "auto"),
+        (RdpEgfxMode::Always, "always"),
+        (RdpEgfxMode::Never, "never"),
+    ] {
+        let mut options = rdp_options();
+        options.rdp.graphics.egfx = mode;
+        let request = HelperRequest::connect_from_options(
+            &options,
+            RemoteDesktopSize {
+                width: 1280,
+                height: 720,
+                scale_factor: 100,
+            },
+        );
+        let encoded = serde_json::to_value(&request).expect("connect request encodes");
+        assert_eq!(
+            Some(&serde_json::Value::String(wire.to_string())),
+            encoded.get("egfx")
+        );
+
+        let line = encode_request_line(&request).expect("connect request encodes");
+        let decoded = decode_request_line(&line).expect("connect request decodes");
+        let HelperRequest::Connect { egfx, .. } = decoded else {
+            panic!("decoded request is not Connect");
+        };
+        assert_eq!(mode, egfx);
+    }
 }
 
 #[test]

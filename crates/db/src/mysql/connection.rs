@@ -1,28 +1,29 @@
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use mysql_async::{
-    Conn, Opts, OptsBuilder, SslOpts, Value,
-    consts::{ColumnFlags, ColumnType},
-    prelude::*,
-};
+use mysql_async::{Conn, Opts, OptsBuilder, SslOpts, prelude::*};
+
 use one_core::storage::DbConnectionConfig;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
+
+/// TCP keepalive 空闲间隔（毫秒）：与 SSH 侧 keepalive 默认 30s 对齐。
+const TCP_KEEPALIVE_MS: u32 = 30_000;
 
 use crate::connection::{DbConnection, DbError, StreamingProgress};
 use crate::executor::{
-    BinaryCell, ExecOptions, ExecResult, QueryColumnMeta, QueryResult, SqlErrorInfo, SqlResult,
-    SqlSource, apply_query_max_rows,
+    ExecOptions, ExecResult, QueryColumnMeta, QueryResult, SqlErrorInfo, SqlResult, SqlSource,
 };
+use crate::mysql::codec;
 use crate::rustls_provider::ensure_rustls_crypto_provider;
 use crate::ssh_tunnel::{resolve_connection_target, resolve_tunnel_destination};
-use crate::{DatabasePlugin, format_message, truncate_str};
+use crate::{DatabasePlugin, FieldType, format_message, truncate_str};
 use connection_tunnel::TunnelGuard;
+use db_value::{ColumnDescriptor, Nullability, ResultBatch, ResultRow};
 
 fn is_mysql_access_denied(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
@@ -36,10 +37,9 @@ pub struct MysqlDbConnection {
 }
 
 impl MysqlDbConnection {
-    /// MySQL's column packet calls this field `character_set`, but it carries
-    /// the collation ID. Collation 63 is the binary pseudo-collation used by
-    /// BINARY, VARBINARY, and binary BLOB values.
-    const MYSQL_BINARY_COLLATION_ID: u16 = 63;
+    const DEFAULT_MYSQL_CHARSET: &str = "utf8mb4";
+    const LEGACY_MYSQL_CHARSET: &str = "utf8";
+    const MYSQL_UTF8MB4_MIN_VERSION: (u16, u16, u16) = (5, 5, 3);
 
     pub fn new(config: DbConnectionConfig) -> Self {
         Self {
@@ -70,7 +70,7 @@ impl MysqlDbConnection {
             .map(|value| value.trim())
             .filter(|value| !value.is_empty());
 
-        if !require_ssl && verify_ca && verify_identity && root_cert_path.is_none() {
+        if !require_ssl {
             return None;
         }
 
@@ -92,25 +92,44 @@ impl MysqlDbConnection {
         Some(ssl_opts)
     }
 
-    fn build_init_commands(config: &DbConnectionConfig) -> Result<Vec<String>, DbError> {
-        let charset = config
+    fn configured_charset(config: &DbConnectionConfig) -> Option<&str> {
+        config
             .get_param("charset")
             .map(|value| value.trim())
-            .filter(|value| !value.is_empty());
+            .filter(|value| !value.is_empty())
+    }
+
+    fn session_charset(config: &DbConnectionConfig, server_version: (u16, u16, u16)) -> &str {
+        Self::configured_charset(config).unwrap_or_else(|| {
+            if server_version >= Self::MYSQL_UTF8MB4_MIN_VERSION {
+                Self::DEFAULT_MYSQL_CHARSET
+            } else {
+                Self::LEGACY_MYSQL_CHARSET
+            }
+        })
+    }
+
+    fn build_init_commands(
+        config: &DbConnectionConfig,
+        server_version: (u16, u16, u16),
+    ) -> Result<Vec<String>, DbError> {
+        let configured_charset = Self::configured_charset(config);
         let collation = config
             .get_param("collation")
             .map(|value| value.trim())
             .filter(|value| !value.is_empty());
 
-        if charset.is_none() && collation.is_none() {
-            return Ok(Vec::new());
+        if configured_charset.is_none() && collation.is_some() {
+            return Err(DbError::connection(
+                "collation requires charset for MySQL connection".to_string(),
+            ));
         }
-
-        let charset = charset.ok_or_else(|| {
-            DbError::connection("collation requires charset for MySQL connection".to_string())
-        })?;
+        let charset = Self::session_charset(config, server_version);
 
         Self::validate_mysql_identifier("charset", charset)?;
+        if configured_charset.is_none() {
+            return Ok(vec![format!("SET character_set_results = {charset}")]);
+        }
         let mut command = format!("SET NAMES {}", charset);
 
         if let Some(collation) = collation {
@@ -147,128 +166,6 @@ impl MysqlDbConnection {
         )
     }
 
-    /// Extract value from mysql_async::Value
-    /// For SQL client display, similar to Navicat behavior:
-    /// - NULL -> None (displayed as NULL in UI)
-    /// - Binary data -> hex string with prefix (0x...)
-    /// - Text -> UTF-8 string
-    /// - DateTime -> ISO format with microseconds when present
-    fn extract_value(value: &Value) -> Option<String> {
-        match value {
-            Value::NULL => None,
-            Value::Bytes(b) => Some(Self::format_bytes(b)),
-            Value::Int(i) => Some(i.to_string()),
-            Value::UInt(u) => Some(u.to_string()),
-            Value::Float(f) => Some(f.to_string()),
-            Value::Double(d) => Some(d.to_string()),
-            Value::Date(year, month, day, hour, min, sec, micro) => Some(Self::format_datetime(
-                *year, *month, *day, *hour, *min, *sec, *micro,
-            )),
-            Value::Time(is_neg, days, hours, minutes, seconds, micros) => Some(Self::format_time(
-                *is_neg, *days, *hours, *minutes, *seconds, *micros,
-            )),
-        }
-    }
-
-    fn format_bytes(bytes: &[u8]) -> String {
-        if bytes.is_empty() {
-            return String::new();
-        }
-        if Self::is_valid_utf8_text(bytes) {
-            String::from_utf8_lossy(bytes).into_owned()
-        } else {
-            Self::format_as_hex(bytes)
-        }
-    }
-
-    fn is_valid_utf8_text(bytes: &[u8]) -> bool {
-        match std::str::from_utf8(bytes) {
-            Ok(s) => s
-                .chars()
-                .all(|c| !c.is_control() || c == '\n' || c == '\r' || c == '\t'),
-            Err(_) => false,
-        }
-    }
-
-    fn format_as_hex(bytes: &[u8]) -> String {
-        const MAX_HEX_DISPLAY: usize = 1024;
-        let display_bytes = if bytes.len() > MAX_HEX_DISPLAY {
-            &bytes[..MAX_HEX_DISPLAY]
-        } else {
-            bytes
-        };
-        let hex: String = display_bytes.iter().map(|b| format!("{:02X}", b)).collect();
-        if bytes.len() > MAX_HEX_DISPLAY {
-            format!("0x{}... ({} bytes)", hex, bytes.len())
-        } else {
-            format!("0x{}", hex)
-        }
-    }
-
-    fn is_binary_column(column_type: ColumnType, flags: ColumnFlags, collation_id: u16) -> bool {
-        flags.contains(ColumnFlags::BINARY_FLAG)
-            && collation_id == Self::MYSQL_BINARY_COLLATION_ID
-            && matches!(
-                column_type,
-                ColumnType::MYSQL_TYPE_STRING
-                    | ColumnType::MYSQL_TYPE_VAR_STRING
-                    | ColumnType::MYSQL_TYPE_VARCHAR
-                    | ColumnType::MYSQL_TYPE_TINY_BLOB
-                    | ColumnType::MYSQL_TYPE_MEDIUM_BLOB
-                    | ColumnType::MYSQL_TYPE_LONG_BLOB
-                    | ColumnType::MYSQL_TYPE_BLOB
-                    | ColumnType::MYSQL_TYPE_GEOMETRY
-                    | ColumnType::MYSQL_TYPE_VECTOR
-            )
-    }
-
-    fn format_datetime(
-        year: u16,
-        month: u8,
-        day: u8,
-        hour: u8,
-        min: u8,
-        sec: u8,
-        micro: u32,
-    ) -> String {
-        if year == 0 && month == 0 && day == 0 {
-            return String::from("0000-00-00");
-        }
-        if hour == 0 && min == 0 && sec == 0 && micro == 0 {
-            format!("{:04}-{:02}-{:02}", year, month, day)
-        } else if micro == 0 {
-            format!(
-                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-                year, month, day, hour, min, sec
-            )
-        } else {
-            format!(
-                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:06}",
-                year, month, day, hour, min, sec, micro
-            )
-        }
-    }
-
-    fn format_time(
-        is_neg: bool,
-        days: u32,
-        hours: u8,
-        minutes: u8,
-        seconds: u8,
-        micros: u32,
-    ) -> String {
-        let sign = if is_neg { "-" } else { "" };
-        let total_hours = (days * 24) + hours as u32;
-        if micros == 0 {
-            format!("{}{}:{:02}:{:02}", sign, total_hours, minutes, seconds)
-        } else {
-            format!(
-                "{}{}:{:02}:{:02}.{:06}",
-                sign, total_hours, minutes, seconds, micros
-            )
-        }
-    }
-
     fn build_exec_result(sql: String, rows_affected: u64, elapsed_ms: u128) -> SqlResult {
         let message = format_message(&sql, rows_affected);
         SqlResult::Exec(ExecResult {
@@ -293,28 +190,54 @@ impl MysqlDbConnection {
         if columns_arc.is_none()
             || columns_arc
                 .as_ref()
-                .map_or(true, |cols: &Arc<[mysql_async::Column]>| cols.is_empty())
+                .is_none_or(|cols: &Arc<[mysql_async::Column]>| cols.is_empty())
         {
             return Ok(Self::build_exec_result(sql, affected_rows, elapsed_ms));
         }
 
         let columns_arc = columns_arc.unwrap();
-        let columns: Vec<String> = columns_arc
+
+        let encodings: Vec<codec::MysqlResultEncoding> = columns_arc
             .iter()
-            .map(|col: &mysql_async::Column| col.name_str().to_string())
+            .map(|col: &mysql_async::Column| codec::result_encoding(col.character_set()))
             .collect();
 
         let column_meta: Vec<QueryColumnMeta> = columns_arc
             .iter()
-            .map(|col: &mysql_async::Column| {
+            .zip(&encodings)
+            .map(|(col, encoding)| {
                 let name = col.name_str().to_string();
                 let db_type = format!("{:?}", col.column_type());
-                QueryColumnMeta::new(name, db_type)
+                QueryColumnMeta::new(name, db_type).with_result_encoding(
+                    encoding.charset.clone(),
+                    encoding.collation.clone(),
+                    Some(encoding.collation_id),
+                )
             })
             .collect();
 
-        let mut all_rows = Vec::new();
-        let mut binary_cells = Vec::new();
+        let descriptors: Vec<ColumnDescriptor> = columns_arc
+            .iter()
+            .zip(&encodings)
+            .enumerate()
+            .map(|(index, (col, encoding))| {
+                let native_type = format!("{:?}", col.column_type());
+                ColumnDescriptor {
+                    id: format!("column:{index}"),
+                    label: col.name_str().to_string(),
+                    logical_type: format!("{:?}", FieldType::from_db_type(&native_type)),
+                    native_type,
+                    nullable: Nullability::Yes,
+                    charset: encoding.charset.clone(),
+                    collation: encoding.collation.clone(),
+                    precision: None,
+                    scale: None,
+                }
+            })
+            .collect();
+
+        let mut batch_rows = Vec::new();
+        let mut display_rows = Vec::new();
         loop {
             let Some(row) = query_result
                 .next()
@@ -323,38 +246,36 @@ impl MysqlDbConnection {
             else {
                 break;
             };
-            let row_index = all_rows.len();
-            let row_data: Vec<Option<String>> = (0..row.len())
-                .map(|i| {
-                    if columns_arc.get(i).is_some_and(|column| {
-                        Self::is_binary_column(
-                            column.column_type(),
-                            column.flags(),
-                            column.character_set(),
-                        )
-                    }) {
-                        if let Value::Bytes(bytes) = &row[i] {
-                            binary_cells.push(BinaryCell {
-                                row_index,
-                                column_index: i,
-                                bytes: bytes.clone(),
-                            });
-                        }
-                    }
-                    Self::extract_value(&row[i])
-                })
-                .collect();
-            all_rows.push(row_data);
+            let row_index = batch_rows.len();
+            let mut cells = Vec::with_capacity(columns_arc.len());
+            let mut display_row = Vec::with_capacity(columns_arc.len());
+            for (column_index, value) in row.unwrap().into_iter().enumerate() {
+                let (state, display) = codec::decode_cell(value, columns_arc.get(column_index));
+                cells.push(state);
+                display_row.push(display);
+            }
+            batch_rows.push(ResultRow {
+                id: row_index as u64,
+                cells,
+            });
+            display_rows.push(display_row);
         }
 
-        Ok(SqlResult::Query(QueryResult {
-            sql,
-            columns,
-            column_meta,
-            rows: all_rows,
-            binary_cells,
-            elapsed_ms,
-        }))
+        let batch = ResultBatch::try_new(0, descriptors, batch_rows, true).map_err(|error| {
+            DbError::query(format!("failed to build typed result batch: {error}"))
+        })?;
+        let mut result =
+            QueryResult::from_typed_batch(sql, batch, elapsed_ms).map_err(|error| {
+                DbError::query(format!("failed to build typed query result: {error}"))
+            })?;
+
+        // `from_typed_batch` derives `column_meta` without the raw wire
+        // collation ID and projects binary values with a generic hex preview,
+        // so restore the pre-typed MySQL metadata and bounded display.
+        result.column_meta = column_meta;
+        result.rows = display_rows;
+
+        Ok(SqlResult::Query(result))
     }
 
     async fn execute_single(conn: &mut Conn, sql: &str) -> Result<SqlResult, DbError> {
@@ -411,7 +332,10 @@ impl DbConnection for MysqlDbConnection {
             // 禁用 prefer_socket：远程数据库管理工具始终走 TCP,
             // 同时避免驱动在握手后查询 `@@socket`,从而兼容 StarRocks/Doris
             // 等不支持该系统变量的 MySQL 协议兼容引擎(GitHub issue #36)。
-            .prefer_socket(false);
+            .prefer_socket(false)
+            // TCP keepalive：空闲期让中间设备/NAT 看到 probe，尽早暴露被丢弃的死连接，
+            // 避免长时间挂机后第一次查询才挂在已死 socket 上。
+            .tcp_keepalive(Some(TCP_KEEPALIVE_MS));
 
         if let Some(ref db) = config.database {
             opts_builder = opts_builder.db_name(Some(db));
@@ -423,12 +347,6 @@ impl DbConnection for MysqlDbConnection {
             debug!("[MySQL] SSL/TLS enabled");
         }
 
-        let init_commands = Self::build_init_commands(config)?;
-        if !init_commands.is_empty() {
-            debug!("[MySQL] Applying init commands: {:?}", init_commands);
-            opts_builder = opts_builder.init(init_commands);
-        }
-
         // 获取连接超时，默认 30 秒
         let connect_timeout_secs = config.get_param_as::<u64>("connect_timeout").unwrap_or(30);
 
@@ -437,11 +355,13 @@ impl DbConnection for MysqlDbConnection {
             connect_timeout_secs
         );
         let opts = Opts::from(opts_builder);
+        let connect_timeout = Duration::from_secs(connect_timeout_secs);
+        let connect_started = Instant::now();
 
         // 使用 tokio::timeout 包装连接操作
-        let conn_result = timeout(Duration::from_secs(connect_timeout_secs), Conn::new(opts)).await;
+        let conn_result = timeout(connect_timeout, Conn::new(opts)).await;
 
-        let conn = match conn_result {
+        let mut conn = match conn_result {
             Ok(Ok(conn)) => conn,
             Ok(Err(e)) => {
                 error!("[MySQL] Connection failed: {}", e);
@@ -463,6 +383,29 @@ impl DbConnection for MysqlDbConnection {
             }
         };
 
+        let init_commands = Self::build_init_commands(config, conn.server_version())?;
+        debug!("[MySQL] Applying init commands: {:?}", init_commands);
+        for command in init_commands {
+            let Some(remaining) = connect_timeout.checked_sub(connect_started.elapsed()) else {
+                return Err(DbError::connection(format!(
+                    "MySQL connection initialization timed out after {connect_timeout_secs}s"
+                )));
+            };
+            match timeout(remaining, conn.query_drop(&command)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    return Err(DbError::connection_with_source(
+                        format!("failed to initialize MySQL session with `{command}`"),
+                        error,
+                    ));
+                }
+                Err(_) => {
+                    return Err(DbError::connection(format!(
+                        "MySQL connection initialization timed out after {connect_timeout_secs}s"
+                    )));
+                }
+            }
+        }
         {
             let mut guard = self.conn.lock().await;
             *guard = Some(conn);
@@ -533,13 +476,8 @@ impl DbConnection for MysqlDbConnection {
                     continue;
                 }
 
-                let sql_to_execute = apply_query_max_rows(
-                    plugin.name(),
-                    sql,
-                    options.max_rows,
-                    plugin.is_query_statement(sql),
-                );
-                let sql_to_execute = sql_to_execute.as_ref();
+                let sql_to_execute = plugin.apply_query_max_rows(sql, options.max_rows);
+                let sql_to_execute = sql_to_execute.as_str();
                 let sql_preview = if sql_to_execute.len() > 200 {
                     format!("{}...", truncate_str(sql_to_execute, 200))
                 } else {
@@ -629,12 +567,7 @@ impl DbConnection for MysqlDbConnection {
                     idx + 1,
                     statements.len()
                 );
-                let sql_to_execute = apply_query_max_rows(
-                    plugin.name(),
-                    sql,
-                    options.max_rows,
-                    plugin.is_query_statement(sql),
-                );
+                let sql_to_execute = plugin.apply_query_max_rows(sql, options.max_rows);
                 let result = Self::execute_single(conn, sql_to_execute.as_ref()).await?;
 
                 let is_error = result.is_error();
@@ -659,6 +592,18 @@ impl DbConnection for MysqlDbConnection {
             results.len()
         );
         Ok(results)
+    }
+
+    /// 驱动级 `COM_PING`：不走查询通道、不进 general log，是 MySQL 探活的
+    /// 权威信号（dbx 的 keepalive 也用它）。连接已被驱动回收时返回
+    /// `NotConnected`，同样判死。
+    async fn ping(&self) -> Result<(), DbError> {
+        let mut guard = self.conn.lock().await;
+        let conn = guard.as_mut().ok_or(DbError::NotConnected)?;
+        conn.ping().await.map_err(|error| {
+            warn!("[MySQL] liveness ping failed: {error}");
+            DbError::connection(format!("connection ping failed: {error}"))
+        })
     }
 
     async fn query(&self, query: &str) -> Result<SqlResult, DbError> {
@@ -757,13 +702,8 @@ impl DbConnection for MysqlDbConnection {
                     };
 
                     current += 1;
-                    let sql_to_execute = apply_query_max_rows(
-                        plugin.name(),
-                        &sql,
-                        options.max_rows,
-                        plugin.is_query_statement(&sql),
-                    );
-                    let sql_to_execute = sql_to_execute.as_ref();
+                    let sql_to_execute = plugin.apply_query_max_rows(&sql, options.max_rows);
+                    let sql_to_execute = sql_to_execute.as_str();
                     let sql_preview = if sql_to_execute.len() > 200 {
                         format!("{}...", truncate_str(sql_to_execute, 200))
                     } else {
@@ -870,12 +810,7 @@ impl DbConnection for MysqlDbConnection {
                     current += 1;
                     debug!("[MySQL] Streaming statement {}", current);
 
-                    let sql_to_execute = apply_query_max_rows(
-                        plugin.name(),
-                        &sql,
-                        options.max_rows,
-                        plugin.is_query_statement(&sql),
-                    );
+                    let sql_to_execute = plugin.apply_query_max_rows(&sql, options.max_rows);
                     let result = match Self::execute_single(conn, sql_to_execute.as_ref()).await {
                         Ok(r) => r,
                         Err(e) => {
@@ -939,13 +874,8 @@ impl DbConnection for MysqlDbConnection {
 
                 for (index, sql) in statements.into_iter().enumerate() {
                     let current = index + 1;
-                    let sql_to_execute = apply_query_max_rows(
-                        plugin.name(),
-                        &sql,
-                        options.max_rows,
-                        plugin.is_query_statement(&sql),
-                    );
-                    let sql_to_execute = sql_to_execute.as_ref();
+                    let sql_to_execute = plugin.apply_query_max_rows(&sql, options.max_rows);
+                    let sql_to_execute = sql_to_execute.as_str();
                     let sql_preview = if sql_to_execute.len() > 200 {
                         format!("{}...", truncate_str(sql_to_execute, 200))
                     } else {
@@ -1028,12 +958,7 @@ impl DbConnection for MysqlDbConnection {
                     let current = index + 1;
                     debug!("[MySQL] Streaming statement {}/{}", current, total);
 
-                    let sql_to_execute = apply_query_max_rows(
-                        plugin.name(),
-                        &sql,
-                        options.max_rows,
-                        plugin.is_query_statement(&sql),
-                    );
+                    let sql_to_execute = plugin.apply_query_max_rows(&sql, options.max_rows);
                     let result = match Self::execute_single(conn, sql_to_execute.as_ref()).await {
                         Ok(r) => r,
                         Err(e) => {
@@ -1091,6 +1016,7 @@ mod tests {
             sid: None,
             workspace_id: None,
             proxy: None,
+            credential_reference: None,
             extra_params: extra_params
                 .iter()
                 .map(|(key, value)| (key.to_string(), value.to_string()))
@@ -1101,6 +1027,17 @@ mod tests {
     #[test]
     fn build_ssl_opts_returns_none_when_ssl_not_requested() {
         let config = build_config(&[]);
+
+        assert!(MysqlDbConnection::build_ssl_opts(&config).is_none());
+    }
+
+    #[test]
+    fn build_ssl_opts_returns_none_when_ssl_disabled_even_with_stale_ssl_params() {
+        let config = build_config(&[
+            ("require_ssl", "false"),
+            ("ssl_root_cert_path", "/tmp/wrong-ca.pem"),
+            ("tls_hostname_override", "db.internal"),
+        ]);
 
         assert!(MysqlDbConnection::build_ssl_opts(&config).is_none());
     }
@@ -1124,11 +1061,37 @@ mod tests {
     }
 
     #[test]
+    fn build_init_commands_defaults_result_encoding_to_utf8mb4() {
+        let config = build_config(&[]);
+
+        let commands = MysqlDbConnection::build_init_commands(&config, (8, 0, 45))
+            .expect("default charset should be valid");
+
+        assert_eq!(
+            commands,
+            vec!["SET character_set_results = utf8mb4".to_string()]
+        );
+    }
+
+    #[test]
+    fn build_init_commands_uses_utf8_for_legacy_mysql() {
+        let config = build_config(&[]);
+
+        let commands = MysqlDbConnection::build_init_commands(&config, (5, 5, 2))
+            .expect("legacy default charset should be valid");
+
+        assert_eq!(
+            commands,
+            vec!["SET character_set_results = utf8".to_string()]
+        );
+    }
+
+    #[test]
     fn build_init_commands_uses_charset_only_when_collation_absent() {
         let config = build_config(&[("charset", "gbk")]);
 
-        let commands =
-            MysqlDbConnection::build_init_commands(&config).expect("charset should be valid");
+        let commands = MysqlDbConnection::build_init_commands(&config, (8, 0, 45))
+            .expect("charset should be valid");
 
         assert_eq!(commands, vec!["SET NAMES gbk".to_string()]);
     }
@@ -1137,8 +1100,8 @@ mod tests {
     fn build_init_commands_includes_collation_when_provided() {
         let config = build_config(&[("charset", "gbk"), ("collation", "gbk_chinese_ci")]);
 
-        let commands =
-            MysqlDbConnection::build_init_commands(&config).expect("charset should be valid");
+        let commands = MysqlDbConnection::build_init_commands(&config, (8, 0, 45))
+            .expect("charset should be valid");
 
         assert_eq!(
             commands,
@@ -1150,7 +1113,7 @@ mod tests {
     fn build_init_commands_rejects_collation_without_charset() {
         let config = build_config(&[("collation", "gbk_chinese_ci")]);
 
-        let error = MysqlDbConnection::build_init_commands(&config)
+        let error = MysqlDbConnection::build_init_commands(&config, (8, 0, 45))
             .expect_err("collation alone should fail");
 
         assert!(error.to_string().contains("collation requires charset"));
@@ -1160,7 +1123,7 @@ mod tests {
     fn build_init_commands_rejects_invalid_charset_identifier() {
         let config = build_config(&[("charset", "gbk;drop")]);
 
-        let error = MysqlDbConnection::build_init_commands(&config)
+        let error = MysqlDbConnection::build_init_commands(&config, (8, 0, 45))
             .expect_err("invalid charset should fail");
 
         assert!(error.to_string().contains("invalid MySQL charset"));
@@ -1205,38 +1168,5 @@ mod tests {
             message,
             MysqlDbConnection::enrich_connect_error_message(&config, message)
         );
-    }
-
-    #[test]
-    fn binary_column_detection_requires_the_binary_collation() {
-        use mysql_async::consts::{ColumnFlags, ColumnType};
-
-        const UTF8MB4_BIN_COLLATION_ID: u16 = 46;
-
-        assert!(MysqlDbConnection::is_binary_column(
-            ColumnType::MYSQL_TYPE_BLOB,
-            ColumnFlags::BLOB_FLAG | ColumnFlags::BINARY_FLAG,
-            MysqlDbConnection::MYSQL_BINARY_COLLATION_ID,
-        ));
-        assert!(MysqlDbConnection::is_binary_column(
-            ColumnType::MYSQL_TYPE_VAR_STRING,
-            ColumnFlags::BINARY_FLAG,
-            MysqlDbConnection::MYSQL_BINARY_COLLATION_ID,
-        ));
-        assert!(!MysqlDbConnection::is_binary_column(
-            ColumnType::MYSQL_TYPE_VARCHAR,
-            ColumnFlags::BINARY_FLAG,
-            UTF8MB4_BIN_COLLATION_ID,
-        ));
-        assert!(!MysqlDbConnection::is_binary_column(
-            ColumnType::MYSQL_TYPE_BLOB,
-            ColumnFlags::BLOB_FLAG,
-            MysqlDbConnection::MYSQL_BINARY_COLLATION_ID,
-        ));
-        assert!(!MysqlDbConnection::is_binary_column(
-            ColumnType::MYSQL_TYPE_LONG,
-            ColumnFlags::BINARY_FLAG,
-            MysqlDbConnection::MYSQL_BINARY_COLLATION_ID,
-        ));
     }
 }

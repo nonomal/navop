@@ -23,6 +23,43 @@ fn assert_function_guard_precedes(
 }
 
 #[test]
+fn quick_command_parameters_are_handled_by_every_execution_entry() {
+    let sidebar = include_str!("../../sidebar/quick_command_panel.rs");
+    let command_bar = include_str!("../command_bar/interaction.rs");
+    let quick_command_bar = include_str!("../command_bar/quick_interaction.rs");
+    let shortcut = include_str!("../text_input.rs");
+    let prompt = "prompt_for_quick_command_parameters";
+
+    assert!(
+        sidebar.contains(prompt),
+        "侧边栏快捷指令必须解析 {{name}} 参数"
+    );
+    assert!(
+        command_bar.contains(prompt)
+            && command_bar.contains("suggestion.kind == CommandSuggestionKind::QuickCommand"),
+        "命令栏建议中的快捷指令必须在提交前解析参数，普通终端输入不应被拦截"
+    );
+    assert!(
+        quick_command_bar.contains(prompt),
+        "命令栏快捷指令列表必须解析 {{name}} 参数"
+    );
+    assert!(
+        shortcut.contains(prompt),
+        "快捷指令键盘快捷键必须解析 {{name}} 参数"
+    );
+    let shortcut_submission = function_region(
+        shortcut,
+        "if let Some(command) = self",
+        "let backspace_code",
+    );
+    assert!(
+        shortcut_submission.contains("terminal.write_to_pty(command.into_bytes(), cx)")
+            && shortcut_submission.contains("terminal.focus_terminal(window, cx)"),
+        "快捷键参数表单确认后必须把焦点交回终端，否则下一次 Enter 无法发送"
+    );
+}
+
+#[test]
 fn playback_never_registers_or_uses_ssh_broadcast_input() {
     let source = include_str!("../registrations.rs");
     let registration = function_region(
@@ -148,6 +185,163 @@ fn playback_key_handler_retains_copy_before_rejecting_input() {
         "copy must remain available before playback is rejected, while paste and input state \
          changes must remain behind the live capability gate"
     );
+}
+
+#[test]
+fn quick_command_shortcuts_run_after_terminal_handlers_but_before_raw_input() {
+    let source = include_str!("../text_input.rs");
+    let key_event = source
+        .split("pub(super) fn handle_key_event")
+        .nth(1)
+        .expect("key event handler should exist");
+    let history = key_event
+        .find("self.history_prompt.mode()")
+        .expect("history prompt handling should remain available");
+    let built_in = key_event
+        .find("is_terminal_action_shortcut")
+        .expect("built-in terminal shortcuts should be checked");
+    let quick_command = key_event
+        .find("command_for_shortcut")
+        .expect("quick-command shortcuts should be dispatched");
+    let raw_input = key_event
+        .find("crate::keys::to_esc_str")
+        .expect("ordinary terminal input should remain available");
+
+    assert!(
+        history < built_in && built_in < quick_command && quick_command < raw_input,
+        "history and built-in terminal handling must take priority over quick commands, while \
+         quick commands must run before ordinary terminal input"
+    );
+}
+
+#[test]
+fn quick_command_shortcuts_do_not_override_any_terminal_action_shortcut() {
+    let source = include_str!("../keybindings.rs");
+    let guard = function_region(source, "pub(super) fn is_terminal_action_shortcut", "\n}");
+
+    for action_id in [
+        "action_id::TERMINAL_SEND_TAB",
+        "action_id::TERMINAL_SEND_SHIFT_TAB",
+        "action_id::TERMINAL_COPY",
+        "action_id::TERMINAL_PASTE",
+        "action_id::TERMINAL_SELECT_ALL",
+        "action_id::TERMINAL_CLEAR_SCREEN",
+        "action_id::TERMINAL_CLEAR_SELECTION",
+        "action_id::TERMINAL_SEARCH_FORWARD",
+        "action_id::TERMINAL_SEARCH_BACKWARD",
+        "action_id::TERMINAL_TOGGLE_VI_MODE",
+        "action_id::TERMINAL_INCREASE_FONT",
+        "action_id::TERMINAL_DECREASE_FONT",
+        "action_id::TERMINAL_RESET_FONT",
+        "action_id::TERMINAL_SCROLL_LINE_UP",
+        "action_id::TERMINAL_SCROLL_LINE_DOWN",
+        "action_id::TERMINAL_SCROLL_PAGE_UP",
+        "action_id::TERMINAL_SCROLL_PAGE_DOWN",
+    ] {
+        assert!(
+            guard.contains(action_id),
+            "{action_id} must remain protected from quick-command shortcut overrides"
+        );
+    }
+    assert!(
+        guard.contains("shortcuts_for(cx, action_id, &defaults)"),
+        "the protection catalog must honor user-customized terminal shortcuts"
+    );
+}
+
+#[test]
+fn quick_command_management_lives_in_the_bottom_command_bar() {
+    let command_bar = include_str!("../command_bar/interaction.rs");
+    let event = command_bar
+        .find("QuickCommandPanelEvent::QuickCommandsChanged")
+        .expect("the bottom command bar should subscribe to quick-command changes");
+    let load = command_bar[event..]
+        .find("load_quick_commands")
+        .expect("quick-command changes should reload the cache");
+    let refresh = command_bar[event..]
+        .find("refresh_suggestions")
+        .expect("quick-command changes should refresh active suggestions");
+
+    assert!(load < refresh);
+    let management = include_str!("../command_bar/quick_render_sidebar.rs");
+    assert!(
+        management.contains("panel.open_add_command_dialog"),
+        "the bottom command bar must expose quick-command creation"
+    );
+    let rows = include_str!("../command_bar/quick_render_list.rs");
+    for action in [
+        "panel.toggle_command_pin",
+        "panel.open_edit_command_dialog",
+        "panel.copy_command_to_clipboard",
+        "panel.open_delete_command_dialog",
+    ] {
+        assert!(
+            rows.contains(action),
+            "the bottom command bar must expose `{action}`"
+        );
+    }
+    assert!(
+        management.contains("QuickCommandPanel::group_context_menu_for"),
+        "group rename, recolor, and delete should remain available from the bottom popover"
+    );
+
+    let sidebar = include_str!("../../sidebar/mod.rs");
+    assert!(
+        !sidebar.contains("SidebarPanel::QuickCommand"),
+        "quick commands must not remain in the terminal sidebar"
+    );
+}
+
+#[test]
+fn quick_command_click_with_explicit_enter_submits_instead_of_pasting() {
+    let source = include_str!("../sidebar_events.rs");
+    let handler = function_region(
+        source,
+        "pub(super) fn handle_sidebar_event",
+        "pub(super) fn invalidate_terminal_searches",
+    );
+    let event = handler
+        .find("TerminalSidebarEvent::ExecuteCommand")
+        .expect("sidebar should forward quick-command clicks");
+    let marker = handler[event..]
+        .find("quick_command_executes_on_click(command)")
+        .expect("click behavior should be gated by the explicit trailing-enter marker");
+    let submit = handler[marker..]
+        .find("TerminalCommandBarEvent::Submit(command.clone())")
+        .expect("commands with trailing Enter should submit");
+    let paste = handler[marker..]
+        .find("self.paste_text(command, window, cx)")
+        .expect("commands without trailing Enter should retain paste/fill behavior");
+
+    assert!(submit < paste);
+}
+
+#[test]
+fn quick_command_sync_refreshes_open_terminal_views_globally() {
+    let initialization = include_str!("../initialization.rs");
+    assert!(
+        initialization.contains("quick_command_sync_notifier(cx)"),
+        "every terminal view must subscribe to the app-wide quick-command notifier"
+    );
+    assert!(
+        initialization.contains("Self::handle_quick_command_sync_event"),
+        "terminal views must retain the app-wide quick-command subscription"
+    );
+
+    let source = include_str!("../sidebar_events.rs");
+    let sync_handler = function_region(
+        source,
+        "pub(super) fn handle_quick_command_sync_event",
+        "pub(super) fn handle_sidebar_event",
+    );
+    let command_bar = sync_handler
+        .find("command_bar.update")
+        .expect("sync should refresh the command-bar cache");
+    let load = command_bar
+        + sync_handler[command_bar..]
+            .find("load_quick_commands")
+            .expect("sync should reload quick commands");
+    assert!(command_bar < load);
 }
 
 #[test]
@@ -294,6 +488,21 @@ fn playback_has_dedicated_read_only_view_and_workspace_constructors() {
     );
     assert!(workspace_constructor.contains("TerminalView::new_recording_playback"));
     assert!(workspace_constructor.contains("with_workspace_pane()"));
+}
+
+#[test]
+fn workspace_pane_terminal_never_renders_the_internal_sidebar() {
+    // AI 工作台里的终端走 WorkspacePane：它不渲染内建侧栏，因此原始终端侧栏
+    // 恢复出来的 AI 面板不会出现在 AI 工作台的终端里。这里钉住这个前提。
+    let support = include_str!("../workspace_support.rs");
+    let render_layout = include_str!("../render_layout.rs");
+
+    assert!(support.contains("self.render_mode = TerminalRenderMode::WorkspacePane;"));
+    assert!(
+        render_layout.contains(
+            "let render_internal_dock = self.render_mode == TerminalRenderMode::Embedded;"
+        )
+    );
 }
 
 #[test]
@@ -451,6 +660,96 @@ fn terminal_key_and_selection_actions_never_wait_for_the_parser() {
 }
 
 #[test]
+fn terminal_search_uses_an_independent_overlay_without_opening_settings() {
+    let selection = include_str!("../selection_search.rs");
+    for action in [
+        "pub(super) fn search_forward",
+        "pub(super) fn search_backward",
+    ] {
+        let region = function_region(selection, action, "\n    pub ");
+        assert!(
+            region.contains("self.open_search(window, cx)"),
+            "搜索快捷键必须打开独立搜索浮层"
+        );
+        assert!(
+            !region.contains("SidebarPanel::Settings"),
+            "搜索快捷键不得展开设置侧栏"
+        );
+    }
+
+    let close = function_region(selection, "pub(super) fn close_search", "\n    pub ");
+    assert!(
+        close.contains("self.search_open = false")
+            && close.contains("input.set_value(\"\", window, cx)")
+            && close.contains("search.clear()")
+            && close.contains("self.invalidate_terminal_searches()")
+            && close.contains("self.focus_terminal(window, cx)"),
+        "关闭搜索必须清理匹配、取消旧任务并恢复终端焦点"
+    );
+
+    let surface = include_str!("../render_surface.rs");
+    assert!(
+        surface.contains(".when(self.search_open")
+            && surface.contains("render_terminal_search_bar"),
+        "搜索浮层应挂在终端视口内"
+    );
+    let search_bar = include_str!("../search_bar.rs");
+    assert!(
+        search_bar.contains(".absolute()") && search_bar.contains(".occlude()"),
+        "搜索框必须是覆盖层，不能挤动终端画布"
+    );
+
+    let settings = include_str!("../../sidebar/settings_panel.rs");
+    assert!(
+        !settings.contains("render_search_section") && !settings.contains("search_input_state"),
+        "设置面板不得保留另一套不同步的搜索框"
+    );
+}
+
+#[test]
+fn terminal_search_has_mouse_entries_and_accurate_trigger_help() {
+    let context_menu = include_str!("../terminal_render.rs");
+    assert!(
+        context_menu.contains("ContextMenu.search_with_shortcut")
+            && context_menu.contains("this.open_search(window, cx)"),
+        "终端右键菜单必须提供无需键盘的搜索入口"
+    );
+
+    let sidebar = include_str!("../../sidebar/mod.rs");
+    assert!(
+        !sidebar.contains("terminal-toolbar-search")
+            && !sidebar.contains("self.render_search_button(item_size, &snapshot.colors, cx)"),
+        "侧边工具栏不再保留搜索按钮，避免重复入口"
+    );
+
+    let command_bar = include_str!("../command_bar/render.rs");
+    let command_bar_events = include_str!("../command_bar_events.rs");
+    assert!(
+        !command_bar.contains("render_search_button")
+            && !command_bar_events.contains("TerminalCommandBarEvent::OpenSearch"),
+        "搜索入口不应放在底部命令栏"
+    );
+
+    let settings = include_str!("../../sidebar/settings_panel.rs");
+    assert!(
+        settings.contains("Settings.search_open_hint")
+            && settings.contains("Settings.search_shortcuts_hint"),
+        "设置中应说明鼠标入口与前后匹配按键"
+    );
+
+    let keybindings = include_str!("../keybindings.rs");
+    assert!(
+        keybindings.contains("pub(crate) fn terminal_search_shortcut_label")
+            && keybindings.contains("shortcuts_for("),
+        "入口提示必须读取用户当前快捷键，而不是硬编码默认键位"
+    );
+    assert!(
+        keybindings.contains("[TERMINAL_CONTEXT, TERMINAL_SEARCH_CONTEXT]"),
+        "搜索快捷键在输入框聚焦后仍应可用"
+    );
+}
+
+#[test]
 fn terminal_search_never_waits_for_the_parser_on_the_gpui_thread() {
     let source = include_str!("../sidebar_events.rs");
     let forward = function_region(
@@ -490,19 +789,19 @@ fn playback_mouse_reporting_is_rejected_before_report_side_effects() {
 
     assert_function_guard_precedes(
         source,
-        "pub(super) fn try_report_sgr_mouse_button",
-        "pub(super) fn write_sgr_mouse_button_report",
+        "pub(super) fn try_report_mouse_button",
+        "pub(super) fn write_mouse_button_report",
         "if !self.accepts_live_terminal_input(cx)",
         "self.terminal_frame_snapshot.mode",
-        "SGR mouse reporting",
+        "terminal mouse reporting",
     );
     assert_function_guard_precedes(
         source,
-        "pub(super) fn write_sgr_mouse_button_report",
+        "pub(super) fn write_mouse_button_report",
         "\n}",
         "if !self.accepts_live_terminal_input(cx)",
-        "mouse_button_code(button)",
-        "SGR mouse report construction",
+        "mouse_button_report(",
+        "terminal mouse report construction",
     );
 }
 
@@ -515,7 +814,7 @@ fn playback_mouse_paste_handlers_reject_before_reporting_or_ui_side_effects() {
         "pub(super) fn handle_middle_mouse_down",
         "pub(super) fn handle_right_mouse_down",
         "if !self.accepts_live_terminal_input(cx)",
-        "self.try_report_sgr_mouse_button",
+        "self.try_report_mouse_button",
         "middle-click reporting and paste",
     );
     assert_function_guard_precedes(
@@ -525,6 +824,25 @@ fn playback_mouse_paste_handlers_reject_before_reporting_or_ui_side_effects() {
         "if !self.accepts_live_terminal_input(cx)",
         "cx.stop_propagation()",
         "right-click paste",
+    );
+}
+
+#[test]
+fn middle_click_paste_uses_image_aware_paste_path() {
+    let source = include_str!("../mouse_down.rs");
+    let middle_click = function_region(
+        source,
+        "pub(super) fn handle_middle_mouse_down",
+        "pub(super) fn handle_right_mouse_down",
+    );
+
+    assert!(
+        middle_click.contains("self.paste(&Paste, window, cx)"),
+        "middle-click paste must share the normal image-aware paste path"
+    );
+    assert!(
+        !middle_click.contains("cx.read_from_clipboard()"),
+        "middle-click paste must not bypass image handling by reading clipboard text directly"
     );
 }
 
@@ -585,5 +903,232 @@ fn assert_guard_precedes(source: &str, guard: &str, side_effect: &str, capabilit
     assert!(
         guard_position < side_effect_position,
         "{capability} must reject playback before `{side_effect}`"
+    );
+}
+
+#[test]
+fn status_badge_sync_emits_state_changed_only_on_transition() {
+    let source = include_str!("../terminal_events.rs");
+    let sync = function_region(
+        source,
+        "fn sync_connection_status_badge",
+        "fn emit_connection_status_notice",
+    );
+    assert!(sync.contains("self.last_connection_status = current"));
+    assert_guard_precedes(
+        sync,
+        "if current == self.last_connection_status",
+        "cx.emit(TabContentEvent::StateChanged)",
+        "status badge sync must skip unchanged connection states",
+    );
+}
+
+#[test]
+fn credential_capture_consumed_keys_block_text_system_passthrough() {
+    let source = include_str!("../terminal_events.rs");
+    let handler = function_region(
+        source,
+        "pub(super) fn handle_credential_capture_key_event",
+        "pub(super) fn capture_append_text",
+    );
+
+    for (action, capability) in [
+        (
+            "self.capture_append_text(keystroke_capture_text(&event.keystroke), cx)",
+            "printable capture input must use the platform-resolved character \
+             (key_char) instead of the unshifted keycap name",
+        ),
+        (
+            "self.handle_credential_capture_submit(window, cx)",
+            "capture submit",
+        ),
+        ("capture.backspace()", "capture backspace"),
+        (
+            "self.handle_credential_capture_cancel(cx)",
+            "capture cancel",
+        ),
+    ] {
+        assert!(
+            handler.contains(action),
+            "{capability} should remain handled by the capture state machine"
+        );
+    }
+
+    let block = handler
+        .find("if handled")
+        .expect("capture must gate blocking on whether the key was consumed");
+    let prevent = handler
+        .find("window.prevent_default()")
+        .expect("capture must prevent the platform default action");
+    let stop = handler
+        .find("cx.stop_propagation()")
+        .expect("capture must stop propagation");
+    assert!(
+        block < prevent && prevent < stop,
+        "consumed capture keys must block passthrough so the text system never appends a second copy"
+    );
+}
+
+#[test]
+fn credential_capture_prompt_does_not_lead_with_a_blank_line() {
+    let source = include_str!("../terminal_events.rs");
+    let prompt = function_region(
+        source,
+        "fn inject_capture_prompt",
+        "pub(super) fn handle_credential_capture_key_event",
+    );
+
+    assert!(
+        prompt.contains("let mut text = String::new()"),
+        "capture prompt must start without a leading line break"
+    );
+    assert!(
+        !prompt.contains("String::from(\"\\r\\n\")"),
+        "the prompt must not inject a leading blank line"
+    );
+}
+
+#[test]
+fn workspace_connection_status_delegates_to_the_active_pane() {
+    let source = include_str!("../../workspace/tab_content.rs");
+    let region = function_region(source, "fn connection_status", "fn lock_session");
+    assert!(
+        region.contains("terminal_connection_status(cx)"),
+        "workspace badge must delegate to the active pane terminal"
+    );
+}
+
+#[test]
+fn sftp_status_badge_emits_state_changed_on_transition() {
+    let source = include_str!("../../../../sftp_view/src/lib.rs");
+    let helper = function_region(source, "fn set_connection_state", "fn reconnect");
+    assert!(helper.contains("cx.emit(TabContentEvent::StateChanged)"));
+    assert_guard_precedes(
+        helper,
+        "if self.connection_state == state",
+        "cx.emit(TabContentEvent::StateChanged)",
+        "SFTP badge must only notify on a real state transition",
+    );
+}
+
+#[test]
+fn copy_writes_to_clipboard_before_dropping_the_selection() {
+    // issue #199：Ctrl+Shift+C 之后选中的块背景要立刻消失，
+    // 否则用户会怀疑组合键没生效。顺序上必须先把文案落到剪贴板再清选区。
+    let clipboard = include_str!("../clipboard.rs");
+    let copy = function_region(
+        clipboard,
+        "pub(super) fn copy(",
+        "pub(super) fn block_selection_text",
+    );
+    let clipboard_write = copy
+        .find("cx.write_to_clipboard")
+        .expect("copy must still write to the clipboard");
+    let clear = copy
+        .find("self.clear_selection_after_copy(cx)")
+        .expect("copy must drop the selection highlight afterwards");
+    assert!(
+        clipboard_write < clear,
+        "必须先复制再清选区，避免清空后取不到文案"
+    );
+
+    let clear_helper = function_region(
+        clipboard,
+        "fn clear_selection_after_copy",
+        "pub(super) fn block_selection_text",
+    );
+    assert!(
+        clear_helper.contains("self.block_selection.take()"),
+        "块选区也要一并清掉"
+    );
+    assert!(
+        clear_helper.contains("PendingTerminalAction::ClearSelectionAfterCopy"),
+        "清选区必须走非阻塞动作队列，终端忙时不能静默丢动作"
+    );
+
+    let vi_input = include_str!("../vi_input.rs");
+    let terminal_action = function_region(
+        vi_input,
+        "fn try_apply_terminal_action",
+        "fn finish_terminal_action",
+    );
+    let copy_clear = function_region(
+        terminal_action,
+        "PendingTerminalAction::ClearSelectionAfterCopy =>",
+        "PendingTerminalAction::SelectAll =>",
+    );
+    assert!(copy_clear.contains("term.selection.take()"));
+    assert!(
+        !copy_clear.contains("toggle_vi_mode"),
+        "复制只清选区，不能顺带切换 VI 模式（那是 Escape/ClearSelection 的语义）"
+    );
+}
+
+#[test]
+fn sidebar_panel_placements_persist_through_settings() {
+    let settings = include_str!("../../../../core/src/settings.rs");
+    assert!(
+        settings.contains("pub terminal_tool_panel_placements: BTreeMap<String, SidebarPlacement>"),
+        "「移动到」之后的停靠位置必须落在 AppSettings 里才谈得上持久化"
+    );
+
+    let sidebar = include_str!("../../sidebar/mod.rs");
+    assert!(
+        sidebar
+            .contains("pub fn tool_panel_placements(&self) -> BTreeMap<String, SidebarPlacement>"),
+        "侧栏要能把各面板的停靠位置快照成设置里的键值"
+    );
+    assert!(
+        sidebar.contains("sidebar.restore_tool_panel_placements(cx);"),
+        "侧栏构造时要按上次保存的位置复位"
+    );
+    assert!(
+        sidebar.contains("self.restore_tool_panel_placements(cx);"),
+        "补建 SSH 面板后也要再套一次保存过的位置"
+    );
+
+    let events = include_str!("../sidebar_events.rs");
+    let handler = function_region(
+        events,
+        "pub(super) fn handle_sidebar_event",
+        "pub(super) fn invalidate_terminal_searches",
+    );
+    let panel_changed = handler
+        .find("TerminalSidebarEvent::PanelChanged")
+        .expect("侧栏面板变化要通知终端视图");
+    assert!(
+        handler[panel_changed..].contains("self.persist_tool_panel_placements(cx)"),
+        "面板移动 / 展开 / 收起后要把停靠位置写回设置"
+    );
+
+    let settings_changed = function_region(
+        events,
+        "pub(super) fn handle_app_settings_changed",
+        "pub(super) fn handle_app_theme_changed",
+    );
+    assert!(
+        settings_changed.contains("restore_tool_panel_placements(cx)"),
+        "别的终端标签改了停靠位置后，本标签要跟着设置复位"
+    );
+}
+
+#[test]
+fn terminal_printable_keys_are_consumed_before_the_platform_text_system() {
+    let source = include_str!("../text_input.rs");
+    let handler = function_region(source, "pub(super) fn handle_key_event(", "\n    }\n}");
+
+    let direct = handler
+        .find("crate::keys::direct_input_text(&event.keystroke)")
+        .expect("终端必须在 keydown 中识别可打印字符，避免长按进入 macOS 文本输入系统");
+    let commit = handler
+        .find("self.commit_text(text, cx)")
+        .expect("可打印字符应复用 commit_text 写入 PTY");
+    let stop = handler
+        .find("cx.stop_propagation()")
+        .expect("可打印字符被消费后必须停止传播，否则 macOS 仍会弹出重音候选框");
+
+    assert!(
+        direct < commit && commit < stop,
+        "可打印字符必须先用 commit_text 写入 PTY，再调用 stop_propagation"
     );
 }

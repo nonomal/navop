@@ -10,10 +10,20 @@ fn reconnect_delay_uses_bounded_backoff() {
 }
 
 #[test]
+fn only_a_long_lived_session_restarts_the_reconnect_backoff() {
+    assert!(session_is_stable(true, Some(Duration::from_secs(30))));
+    assert!(session_is_stable(true, Some(Duration::from_secs(600))));
+    assert!(!session_is_stable(true, Some(Duration::from_secs(2))));
+    assert!(!session_is_stable(true, None));
+    assert!(!session_is_stable(false, Some(Duration::from_secs(600))));
+}
+
+#[test]
 fn reconnect_event_classifies_fast_path_without_exposing_internal_details() {
     let decision = reconnect_decision(
         "[Fast-Path @ /Users/hufei/.cargo/git/checkouts/ironrdp/src/lib.rs:98] custom error",
         true,
+        None,
         None,
     );
     let ReconnectDecision::Retry(reason) = decision else {
@@ -54,6 +64,7 @@ fn another_user_disconnect_is_a_terminal_session_takeover() {
          forcing the disconnection of the current connection",
         true,
         Some(HelperDisconnectKind::Terminated),
+        None,
     );
 
     assert_eq!(
@@ -68,6 +79,7 @@ fn credssp_failure_is_a_terminal_authentication_failure_without_internal_details
         "[CredSSP @ /Users/runner/.cargo/git/checkouts/ironrdp/src/connector.rs:107] CredSSP",
         false,
         Some(HelperDisconnectKind::ConnectionFailure),
+        None,
     );
 
     assert_eq!(
@@ -89,6 +101,7 @@ fn initial_connection_refused_is_a_terminal_host_failure() {
             "connection refused",
             false,
             Some(HelperDisconnectKind::ConnectionFailure),
+            None,
         )
     );
 }
@@ -97,7 +110,7 @@ fn initial_connection_refused_is_a_terminal_host_failure() {
 fn established_socket_disconnect_remains_retryable() {
     assert_eq!(
         ReconnectDecision::Retry(RemoteDesktopReconnectReason::ConnectionLost),
-        reconnect_decision("socket closed", true, None)
+        reconnect_decision("socket closed", true, None, None)
     );
 }
 
@@ -109,6 +122,29 @@ fn explicit_server_termination_does_not_retry() {
             "remote session terminated",
             true,
             Some(HelperDisconnectKind::Terminated),
+            None,
+        )
+    );
+}
+
+#[test]
+fn typed_helper_failure_overrides_ambiguous_error_text() {
+    assert_eq!(
+        ReconnectDecision::ConnectionFailure(RemoteDesktopFailure::AuthenticationFailed),
+        reconnect_decision(
+            "connection reset by peer",
+            false,
+            Some(HelperDisconnectKind::ConnectionFailure),
+            Some(crate::helper_protocol::RdpFailureKind::Authentication),
+        )
+    );
+    assert_eq!(
+        ReconnectDecision::Terminated(RemoteDesktopFailure::SessionTakenOver),
+        reconnect_decision(
+            "network error",
+            true,
+            Some(HelperDisconnectKind::Terminated),
+            Some(crate::helper_protocol::RdpFailureKind::SessionTakenOver),
         )
     );
 }
@@ -170,6 +206,9 @@ fn connect_request() -> HelperRequest {
         scale_factor: 100,
         audio_playback: false,
         audio_capture: false,
+        egfx: Default::default(),
         shared_folders: Vec::new(),
+        relay: None,
+        rdp: Box::default(),
     }
 }

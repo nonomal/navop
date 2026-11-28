@@ -85,7 +85,7 @@ impl TerminalView {
             self.schedule_terminal_render_retry(cx);
             return;
         };
-        let selection_text = term.selection_to_string();
+        let selection_text = selection_text_from_term(&term);
         drop(term);
 
         self.pending_selection_auto_copy = false;
@@ -162,6 +162,7 @@ impl TerminalView {
             PendingTerminalSelectionAction::Update { point, side },
             cx,
         );
+        self.update_selection_autoscroll(event.position, cx);
         cx.notify();
     }
 
@@ -235,14 +236,14 @@ impl TerminalView {
                     cx,
                 );
                 if sgr_mouse_mode_enabled(self.terminal_frame_snapshot.mode) {
-                    self.write_sgr_mouse_button_report(
+                    self.write_mouse_button_report(
                         MouseButton::Left,
                         pending.position,
                         pending.modifiers,
                         true,
                         cx,
                     );
-                    self.write_sgr_mouse_button_report(
+                    self.write_mouse_button_report(
                         MouseButton::Left,
                         event.position,
                         event.modifiers,
@@ -254,13 +255,7 @@ impl TerminalView {
             }
         }
         // SGR 鼠标模式下：先回报释放，然后跳过 selection 收尾
-        if self.try_report_sgr_mouse_button(
-            event.button,
-            event.position,
-            event.modifiers,
-            false,
-            cx,
-        ) {
+        if self.try_report_mouse_button(event.button, event.position, event.modifiers, false, cx) {
             return;
         }
         if event.button != MouseButton::Left {
@@ -339,6 +334,7 @@ impl TerminalView {
     }
 
     pub(super) fn finish_mouse_selection(&mut self, cx: &mut Context<Self>) {
+        self.clear_selection_autoscroll();
         if !self.mouse_state.selecting {
             return;
         }

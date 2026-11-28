@@ -4,13 +4,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use one_core::storage::{
-    ConnectionType, PortForwardingKind, ProxyType as StorageProxyType, SshAuthMethod, SshParams,
-    StoredConnection,
+    ConnectionType, PortForwardingKind, SshAuthMethod, SshParams, StoredConnection,
 };
+use sftp_transfer::{jump_connect_config, proxy_connect_config, ssh_auth};
 use ssh::{
-    DynamicSocksConfig, DynamicSocksTunnel, HostKeyVerifier, JumpServerConnectConfig,
-    LocalPortForwardActivity, LocalPortForwardConfig, LocalPortForwardTunnel, ProxyConnectConfig,
-    ProxyType, RemotePortForwardConfig, RemotePortForwardTunnel, SshAuth, SshConnectConfig,
+    AgentIdentity, DynamicSocksConfig, DynamicSocksTunnel, HostKeyVerifier,
+    LocalPortForwardActivity, LocalPortForwardConfig, LocalPortForwardTunnel,
+    RemotePortForwardConfig, RemotePortForwardTunnel, SshConnectConfig,
     start_dynamic_socks_forward, start_local_port_forward_with_config,
     start_remote_port_forward_with_config,
 };
@@ -240,56 +240,44 @@ fn build_ssh_connect_config(params: &SshParams) -> SshConnectConfig {
         host: params.host.clone(),
         port: params.port,
         username: params.username.clone(),
-        auth: build_ssh_auth(&params.auth_method),
+        auth: ssh_auth(params.auth_method.clone()),
         timeout: params.connect_timeout.map(Duration::from_secs),
         keepalive_interval: params.keepalive_interval.map(Duration::from_secs),
         keepalive_max: params.keepalive_max,
-        jump_server: params
-            .jump_server
-            .as_ref()
-            .map(|jump| JumpServerConnectConfig {
-                host: jump.host.clone(),
-                port: jump.port,
-                username: jump.username.clone(),
-                auth: build_ssh_auth(&jump.auth_method),
-            }),
-        proxy: params.proxy.as_ref().map(|proxy| ProxyConnectConfig {
-            proxy_type: match proxy.proxy_type {
-                StorageProxyType::Socks5 => ProxyType::Socks5,
-                StorageProxyType::Http => ProxyType::Http,
-            },
-            host: proxy.host.clone(),
-            port: proxy.port,
-            username: proxy.username.clone(),
-            password: proxy.password.clone(),
-        }),
+        jump_server: params.jump_server.as_ref().map(jump_connect_config),
+        proxy: params.proxy.as_ref().map(proxy_connect_config),
         keyboard_interactive_responder: None,
         host_key_verifier: HostKeyVerifier::default(),
         x11_forwarding: false,
         allow_legacy_algorithms: params.allow_legacy_algorithms.unwrap_or(false),
+        forward_agent: params.forward_agent.unwrap_or(false),
+        agent_identities: if params.forward_agent.unwrap_or(false) {
+            agent_identities_from_auth(&params.auth_method)
+        } else {
+            Vec::new()
+        },
+        proxy_command: None,
     }
 }
 
-fn build_ssh_auth(auth_method: &SshAuthMethod) -> SshAuth {
-    match auth_method {
-        SshAuthMethod::Password { password } => SshAuth::Password(password.clone()),
+/// 仅当连接开启了 ForwardAgent 时才会被加载进 agent 并转发给远端。
+fn agent_identities_from_auth(auth: &SshAuthMethod) -> Vec<AgentIdentity> {
+    match auth {
         SshAuthMethod::PrivateKey {
             key_path,
             passphrase,
-        } => SshAuth::PrivateKey {
+        } => vec![AgentIdentity::PrivateKeyPath {
             key_path: key_path.clone(),
             passphrase: passphrase.clone(),
-            certificate_path: None,
-        },
+        }],
         SshAuthMethod::PrivateKeyContent {
             private_key,
             passphrase,
-        } => SshAuth::PrivateKeyContent {
+        } => vec![AgentIdentity::PrivateKeyContent {
             private_key: private_key.clone(),
             passphrase: passphrase.clone(),
-            certificate_path: None,
-        },
-        SshAuthMethod::Agent => SshAuth::Agent,
-        SshAuthMethod::AutoPublicKey => SshAuth::AutoPublicKey,
+        }],
+        _ => Vec::new(),
     }
 }
+

@@ -237,6 +237,7 @@ fn default_version() -> u32 {
 /// 数据类型常量
 pub mod data_type {
     pub const CONNECTION: &str = "connection";
+    pub const CREDENTIAL: &str = "credential";
     pub const WORKSPACE: &str = "workspace";
 }
 
@@ -285,6 +286,17 @@ impl std::fmt::Display for TeamRole {
     }
 }
 
+impl TeamRole {
+    /// 服务端（team_members.role / RPC 参数）使用的角色标识
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TeamRole::Owner => "owner",
+            TeamRole::Admin => "admin",
+            TeamRole::Member => "member",
+        }
+    }
+}
+
 /// 团队成员
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TeamMember {
@@ -294,6 +306,26 @@ pub struct TeamMember {
     pub team_id: String,
     /// 用户 ID
     pub user_id: String,
+    /// 成员角色
+    pub role: TeamRole,
+    /// 加入时间戳（毫秒）
+    pub joined_at: i64,
+}
+
+/// 带邮箱的团队成员
+///
+/// 由 `list_team_members_with_email` 返回：服务端把 `team_members` 与
+/// `auth.users` 关联后直接带上邮箱，管理界面不必再逐条查询用户信息。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TeamMemberWithEmail {
+    /// 成员记录 UUID
+    pub id: String,
+    /// 所属团队 ID
+    pub team_id: String,
+    /// 用户 ID
+    pub user_id: String,
+    /// 用户邮箱
+    pub email: String,
     /// 成员角色
     pub role: TeamRole,
     /// 加入时间戳（毫秒）
@@ -321,11 +353,25 @@ pub struct ConnectionPlainData {
     /// 连接创建者 ID
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_id: Option<String>,
+    /// 打开方式偏好（终端 / 双栏文件视图）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preferred_open_mode: Option<crate::storage::PreferredOpenMode>,
+    /// AI 访问策略（缺省为「允许」，兼容旧载荷）
+    #[serde(default)]
+    pub ai_access_level: tool_runtime::AiAccessLevel,
 }
+
+/// 工作空间同步载荷的当前格式版本
+///
+/// 0（缺省）为旧版载荷：不携带父分组引用，应用时必须保留本地层级。
+pub const WORKSPACE_PAYLOAD_FORMAT_VERSION: u32 = 1;
 
 /// 工作空间明文数据结构（加密前 / 解密后的 JSON blob）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspacePlainData {
+    /// 载荷格式版本，用于后续兼容升级
+    #[serde(default)]
+    pub format_version: u32,
     /// 工作空间名称
     pub name: String,
     /// 颜色
@@ -337,4 +383,96 @@ pub struct WorkspacePlainData {
     /// 工作空间排序值
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sort_order: Option<i32>,
+    /// 父工作空间的云端 ID（空表示根分组）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_cloud_id: Option<String>,
+}
+
+/// 云端工作空间记录携带的父分组关系
+///
+/// 用三态表达「旧载荷 / 根分组 / 指向父分组」，使应用端能区分
+/// 「云端明确为根分组」和「旧载荷未携带层级信息」。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceParentLink {
+    /// 旧版载荷未携带层级信息，不得据此改动本地层级
+    Unknown,
+    /// 明确的根分组
+    Root,
+    /// 指向云端父分组 ID
+    Cloud(String),
+}
+
+impl WorkspaceParentLink {
+    /// 从载荷字段还原父分组关系
+    pub fn from_payload(format_version: u32, parent_cloud_id: Option<String>) -> Self {
+        if format_version < WORKSPACE_PAYLOAD_FORMAT_VERSION {
+            return Self::Unknown;
+        }
+        match parent_cloud_id {
+            Some(cloud_id) if !cloud_id.is_empty() => Self::Cloud(cloud_id),
+            _ => Self::Root,
+        }
+    }
+
+    /// 由本地父分组推断上传用的层级引用
+    ///
+    /// 父分组还没有云端 ID（例如本轮上传失败或尚未上传）时必须返回
+    /// [`Self::Unknown`]：否则会以「明确的根分组」上报，目标设备就会
+    /// 永久把子分组提升到顶层。
+    pub fn for_upload(parent_id: Option<i64>, parent_cloud_id: Option<String>) -> Self {
+        match (parent_id, parent_cloud_id) {
+            (None, _) => Self::Root,
+            (Some(_), Some(cloud_id)) => Self::Cloud(cloud_id),
+            (Some(_), None) => Self::Unknown,
+        }
+    }
+
+    /// 载荷格式版本：只有携带明确层级关系时才使用当前版本
+    pub fn payload_format_version(&self) -> u32 {
+        match self {
+            Self::Unknown => 0,
+            Self::Root | Self::Cloud(_) => WORKSPACE_PAYLOAD_FORMAT_VERSION,
+        }
+    }
+
+    /// 获取云端父分组 ID（根分组或旧载荷返回 None）
+    pub fn cloud_id(&self) -> Option<&str> {
+        match self {
+            Self::Cloud(cloud_id) => Some(cloud_id.as_str()),
+            Self::Unknown | Self::Root => None,
+        }
+    }
+}
+
+/// 钥匙串条目的个人同步明文结构。
+///
+/// 该结构只会在主密钥保护的加密 blob 内序列化。不要为它派生 `Debug`，
+/// 避免密码和私钥内容被调试日志意外输出。本机私钥路径不属于同步数据。
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CredentialPlainData {
+    /// 载荷格式版本，用于后续兼容升级。
+    pub format_version: u32,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub private_key_content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub passphrase: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::storage::SshAccountExpect::is_empty"
+    )]
+    pub ssh_expect: crate::storage::SshAccountExpect,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_id: Option<String>,
+    /// 私钥是否应被加入本地 ssh-agent 并通过 ForwardAgent 转发给远端。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub forward_to_agent: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }

@@ -171,7 +171,9 @@ pub struct ConnectionKey {
     keepalive_max: Option<usize>,
     keyboard_interactive: Option<CredentialRevision>,
     x11_forwarding: bool,
+    x11_resolution_generation: u64,
     allow_legacy_algorithms: bool,
+    forward_agent: bool,
 }
 
 impl ConnectionKey {
@@ -228,7 +230,13 @@ impl ConnectionKey {
             keepalive_max: config.keepalive_max,
             keyboard_interactive,
             x11_forwarding: config.x11_forwarding,
+            x11_resolution_generation: if config.x11_forwarding {
+                x11_forwarding::resolution_generation()
+            } else {
+                0
+            },
             allow_legacy_algorithms: config.allow_legacy_algorithms,
+            forward_agent: config.forward_agent,
         })
     }
 
@@ -281,6 +289,7 @@ impl fmt::Debug for ConnectionKey {
                 &self.keyboard_interactive.is_some(),
             )
             .field("x11_forwarding", &self.x11_forwarding)
+            .field("x11_resolution_generation", &self.x11_resolution_generation)
             .field("allow_legacy_algorithms", &self.allow_legacy_algorithms)
             .finish()
     }
@@ -356,7 +365,11 @@ enum AuthenticationKey {
         credential: CredentialRevision,
     },
     Agent(CredentialRevision),
+    Pageant(CredentialRevision),
     AutoPublicKey(CredentialRevision),
+    None(CredentialRevision),
+    /// 多因素认证链：依次包含各因素的身份键。
+    Chain(Vec<AuthenticationKey>),
 }
 
 impl AuthenticationKey {
@@ -379,7 +392,15 @@ impl AuthenticationKey {
                 credential,
             },
             SshAuth::Agent => Self::Agent(credential),
+            SshAuth::Pageant => Self::Pageant(credential),
             SshAuth::AutoPublicKey => Self::AutoPublicKey(credential),
+            SshAuth::None => Self::None(credential),
+            SshAuth::Chain(steps) => Self::Chain(
+                steps
+                    .iter()
+                    .map(|step| Self::new(step, credential))
+                    .collect(),
+            ),
         }
     }
 
@@ -389,7 +410,10 @@ impl AuthenticationKey {
             Self::PrivateKey { .. } => "private-key",
             Self::PrivateKeyContent { .. } => "private-key-content",
             Self::Agent(_) => "agent",
+            Self::Pageant(_) => "pageant",
             Self::AutoPublicKey(_) => "auto-public-key",
+            Self::None(_) => "none",
+            Self::Chain(_) => "chain",
         }
     }
 }
@@ -458,8 +482,9 @@ mod tests {
         CredentialScope,
     };
     use crate::{
-        HostKeyPolicy, HostKeyVerifier, JumpServerConnectConfig, KeyboardInteractiveRequest,
-        KeyboardInteractiveResponder, ProxyConnectConfig, ProxyType, SshAuth, SshConnectConfig,
+        BastionUserFormat, HostKeyPolicy, HostKeyVerifier, JumpMode, JumpServerConnectConfig,
+        KeyboardInteractiveRequest, KeyboardInteractiveResponder, ProxyConnectConfig, ProxyType,
+        SshAuth, SshConnectConfig,
     };
     use anyhow::Result;
     use async_trait::async_trait;
@@ -490,6 +515,9 @@ mod tests {
             ),
             x11_forwarding: false,
             allow_legacy_algorithms: false,
+            forward_agent: false,
+            agent_identities: Vec::new(),
+            proxy_command: None,
         }
     }
 
@@ -539,12 +567,25 @@ mod tests {
         let mut changed_x11 = base_config();
         changed_x11.x11_forwarding = true;
         assert_ne!(baseline_key, key(&changed_x11, target_credentials()));
+        // X server 端点不变时代数稳定，连接键可复用；端点变化由
+        // `x11_forwarding` 自己的用例覆盖（代数递增让新会话重建 transport）。
+        assert_eq!(
+            key(&changed_x11, target_credentials()),
+            key(&changed_x11, target_credentials())
+        );
 
         let mut changed_legacy_algorithms = base_config();
         changed_legacy_algorithms.allow_legacy_algorithms = true;
         assert_ne!(
             baseline_key,
             key(&changed_legacy_algorithms, target_credentials())
+        );
+
+        let mut changed_forward_agent = base_config();
+        changed_forward_agent.forward_agent = true;
+        assert_ne!(
+            baseline_key,
+            key(&changed_forward_agent, target_credentials())
         );
     }
 
@@ -556,6 +597,10 @@ mod tests {
             port: 22,
             username: "jumper".to_owned(),
             auth: SshAuth::Password("jump-password".to_owned()),
+            mode: JumpMode::default(),
+            bastion_asset: String::new(),
+            bastion_account: String::new(),
+            bastion_user_format: BastionUserFormat::default(),
         });
         baseline.proxy = Some(ProxyConnectConfig {
             proxy_type: ProxyType::Socks5,
@@ -695,6 +740,10 @@ mod tests {
             port: 22,
             username: "jumper".to_owned(),
             auth: SshAuth::Agent,
+            mode: JumpMode::default(),
+            bastion_asset: String::new(),
+            bastion_account: String::new(),
+            bastion_user_format: BastionUserFormat::default(),
         });
         assert_eq!(
             ConnectionKey::from_config(&jump_config, target_credentials()),
@@ -736,6 +785,10 @@ mod tests {
             port: 22,
             username: "jumper".to_owned(),
             auth: SshAuth::Password("JUMP-PASSWORD-SECRET".to_owned()),
+            mode: JumpMode::default(),
+            bastion_asset: String::new(),
+            bastion_account: String::new(),
+            bastion_user_format: BastionUserFormat::default(),
         });
         config.proxy = Some(ProxyConnectConfig {
             proxy_type: ProxyType::Http,

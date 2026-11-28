@@ -24,5 +24,6 @@ pub struct TerminalControlResult {
     pub target: String,
     pub action: TerminalControlAction,
     pub sent: bool,
-    pub readiness_before: TerminalControlReadiness,
+    /// 动作发生前的运行态快照。
+    pub readiness_before: Option<TerminalControlReadiness>,
 }

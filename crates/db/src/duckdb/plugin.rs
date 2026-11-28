@@ -67,6 +67,11 @@ impl DuckDbPlugin {
         value.replace('\'', "''")
     }
 
+    fn normalize_catalog_sql(sql: &str) -> Option<String> {
+        let sql = sql.trim().trim_end_matches(';').trim_end();
+        (!sql.is_empty()).then(|| sql.to_string())
+    }
+
     fn query_filter(
         database: &str,
         schema: Option<&str>,
@@ -157,6 +162,7 @@ impl DuckDbPlugin {
     fn foreign_key_changed(left: &ForeignKeyDefinition, right: &ForeignKeyDefinition) -> bool {
         left.columns != right.columns
             || left.ref_table != right.ref_table
+            || left.ref_schema != right.ref_schema
             || left.ref_columns != right.ref_columns
             || Self::foreign_key_action(&left.on_delete)
                 != Self::foreign_key_action(&right.on_delete)
@@ -455,7 +461,22 @@ impl DuckDbPlugin {
             .await
             .map_err(|error| anyhow!("{}: {}", context, error))?
         {
-            SqlResult::Query(query_result) => Ok(query_result.rows),
+            SqlResult::Query(query_result) => {
+                let mut rows = Vec::with_capacity(query_result.rows.len());
+                for row_index in 0..query_result.rows.len() {
+                    let mut row = Vec::with_capacity(query_result.columns.len());
+                    for column_index in 0..query_result.columns.len() {
+                        row.push(crate::metadata_read::metadata_text(
+                            &query_result,
+                            row_index,
+                            column_index,
+                            "utf8mb4",
+                        )?);
+                    }
+                    rows.push(row);
+                }
+                Ok(rows)
+            }
             _ => Err(anyhow!("Unexpected result type")),
         }
     }
@@ -910,10 +931,11 @@ impl DatabasePlugin for DuckDbPlugin {
                     .first()
                     .and_then(|value| value.clone())
                     .unwrap_or_default(),
+                object_type: crate::TableObjectType::Table,
                 schema: row.get(1).and_then(|value| value.clone()),
                 comment: None,
                 engine: None,
-                row_count: None,
+
                 create_time: None,
                 charset: None,
                 collation: None,
@@ -1010,21 +1032,26 @@ impl DatabasePlugin for DuckDbPlugin {
 
         Ok(rows
             .iter()
-            .map(|row| ColumnInfo {
-                name: row
-                    .first()
-                    .and_then(|value| value.clone())
-                    .unwrap_or_default(),
-                data_type: row
-                    .get(1)
-                    .and_then(|value| value.clone())
-                    .unwrap_or_default(),
-                is_nullable: Self::parse_bool(row.get(2).and_then(|value| value.as_deref())),
-                is_primary_key: Self::parse_bool(row.get(3).and_then(|value| value.as_deref())),
-                default_value: row.get(4).and_then(|value| value.clone()),
-                comment: None,
-                charset: None,
-                collation: None,
+            .map(|row| {
+                let column_default = row.get(4).and_then(|value| value.clone());
+                ColumnInfo {
+                    name: row
+                        .first()
+                        .and_then(|value| value.clone())
+                        .unwrap_or_default(),
+                    data_type: row
+                        .get(1)
+                        .and_then(|value| value.clone())
+                        .unwrap_or_default(),
+                    is_nullable: Self::parse_bool(row.get(2).and_then(|value| value.as_deref())),
+                    is_primary_key: Self::parse_bool(row.get(3).and_then(|value| value.as_deref())),
+                    default_value: column_default.clone(),
+                    comment: None,
+                    charset: None,
+                    collation: None,
+                    // DuckDB 没有 SERIAL/IDENTITY：自增靠 `DEFAULT nextval('seq')` 表达。
+                    is_auto_increment: is_identity_default(column_default.as_deref()),
+                }
             })
             .collect())
     }
@@ -1363,19 +1390,12 @@ impl DatabasePlugin for DuckDbPlugin {
         let mut statements = table_rows
             .into_iter()
             .filter_map(|row| row.first().cloned().flatten())
-            .filter(|sql| !sql.is_empty())
+            .filter_map(|sql| Self::normalize_catalog_sql(&sql))
             .collect::<Vec<_>>();
 
         let index_sql_query = format!(
             "SELECT sql FROM duckdb_indexes() WHERE {} ORDER BY index_name",
-            match schema.filter(|schema_name| Self::should_filter_schema(schema_name)) {
-                Some(schema_name) => format!(
-                    "schema_name = '{}' AND table_name = '{}'",
-                    Self::escape_sql_literal(schema_name),
-                    Self::escape_sql_literal(table)
-                ),
-                None => format!("table_name = '{}'", Self::escape_sql_literal(table)),
-            }
+            Self::query_filter(database, schema, "table_name", table)
         );
         let index_rows = self
             .query_rows(connection, &index_sql_query, "Failed to export index DDL")
@@ -1384,10 +1404,10 @@ impl DatabasePlugin for DuckDbPlugin {
             index_rows
                 .into_iter()
                 .filter_map(|row| row.first().cloned().flatten())
-                .filter(|sql| !sql.is_empty()),
+                .filter_map(|sql| Self::normalize_catalog_sql(&sql)),
         );
 
-        Ok(statements.join("\n"))
+        Ok(statements.join(";\n"))
     }
 
     fn get_data_types(&self) -> &[(&'static str, &'static str)] {
@@ -1464,9 +1484,15 @@ impl DatabasePlugin for DuckDbPlugin {
     }
 }
 
+/// DuckDB 没有 SERIAL/IDENTITY 关键字，自增列写成 `DEFAULT nextval('seq')`，
+/// 所以只能从列默认值里认出它。
+fn is_identity_default(column_default: Option<&str>) -> bool {
+    column_default.is_some_and(|default| default.to_lowercase().contains("nextval("))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::DuckDbPlugin;
+    use super::{DuckDbPlugin, is_identity_default};
     use crate::connection::DbConnection;
     use crate::duckdb::DuckDbConnection;
     use crate::plugin::DatabasePlugin;
@@ -1484,6 +1510,7 @@ mod tests {
             host: path,
             port: 0,
             workspace_id: None,
+            credential_reference: None,
             username: String::new(),
             password: String::new(),
             database: None,
@@ -1506,6 +1533,47 @@ mod tests {
 
     fn create_plugin() -> DuckDbPlugin {
         DuckDbPlugin::new()
+    }
+
+    #[test]
+    fn identity_default_detection_is_case_insensitive() {
+        assert!(is_identity_default(Some("nextval('counter_seq')")));
+        assert!(is_identity_default(Some("NEXTVAL('counter_seq')")));
+        assert!(!is_identity_default(Some("0")));
+        assert!(!is_identity_default(None));
+    }
+
+    #[tokio::test]
+    async fn list_columns_marks_nextval_default_as_auto_increment() {
+        let (_temp_dir, connection) = create_connection().await;
+        connection
+            .query("CREATE SEQUENCE counter_seq;")
+            .await
+            .expect("sequence creation should succeed");
+        connection
+            .query(
+                "CREATE TABLE counted (\n\
+                    id BIGINT DEFAULT nextval('counter_seq') NOT NULL,\n\
+                    label TEXT\n\
+                );",
+            )
+            .await
+            .expect("table creation should succeed");
+
+        let columns = create_plugin()
+            .list_columns(&connection, "main", Some("main".to_string()), "counted")
+            .await
+            .expect("list_columns should succeed");
+
+        let flags: Vec<(&str, bool)> = columns
+            .iter()
+            .map(|column| (column.name.as_str(), column.is_auto_increment))
+            .collect();
+        assert_eq!(
+            flags,
+            vec![("id", true), ("label", false)],
+            "DuckDB 的自增只能从 DEFAULT nextval(…) 认出来"
+        );
     }
 
     #[test]
@@ -1549,6 +1617,14 @@ mod tests {
         let plugin = create_plugin();
 
         assert_eq!(None, plugin.build_list_users_sql(None));
+    }
+
+    #[test]
+    fn test_query_filter_scopes_attached_database_objects() {
+        assert_eq!(
+            DuckDbPlugin::query_filter("analytics", Some("reporting"), "table_name", "orders"),
+            "table_name = 'orders' AND database_name = 'analytics' AND schema_name = 'reporting'"
+        );
     }
 
     #[tokio::test]
@@ -1638,6 +1714,13 @@ mod tests {
         assert!(ddl.contains("CREATE TABLE"));
         assert!(ddl.contains("test"));
         assert!(ddl.contains("CREATE INDEX idx_test_score"));
+        let index_offset = ddl
+            .find("CREATE INDEX idx_test_score")
+            .expect("export should include the secondary index");
+        assert!(
+            ddl[..index_offset].trim_end().ends_with(';'),
+            "table and index DDL must be separated by a semicolon: {ddl}"
+        );
 
         connection
             .disconnect()
@@ -1692,6 +1775,7 @@ mod tests {
                 name: "fk_order_items_order".to_string(),
                 columns: vec!["order_id".to_string()],
                 ref_table: "orders".to_string(),
+                ref_schema: None,
                 ref_columns: vec!["id".to_string()],
                 on_delete: "CASCADE".to_string(),
                 on_update: "NO ACTION".to_string(),
@@ -1825,6 +1909,7 @@ mod tests {
                 name: "fk_order_items_order".to_string(),
                 columns: vec!["order_id".to_string()],
                 ref_table: "orders".to_string(),
+                ref_schema: None,
                 ref_columns: vec!["id".to_string()],
                 on_delete: "CASCADE".to_string(),
                 on_update: "NO ACTION".to_string(),

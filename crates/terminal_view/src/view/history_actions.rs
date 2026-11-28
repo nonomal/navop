@@ -31,6 +31,11 @@ impl TerminalView {
                 .timer(Duration::from_millis(30))
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if this.history_prompt.mode() != HistoryPromptMode::InlineSuggest
+                    || this.history_prompt.query_input().is_empty()
+                {
+                    return;
+                }
                 this.refresh_history_prompt_matches(cx);
                 cx.notify();
             });
@@ -226,6 +231,7 @@ impl TerminalView {
         if command.is_none() {
             return false;
         }
+        self.scroll_history_prompt_selection_into_view();
         cx.notify();
         true
     }
@@ -234,6 +240,7 @@ impl TerminalView {
         let Some(_) = self.history_prompt.select_match(index) else {
             return;
         };
+        self.scroll_history_prompt_selection_into_view();
         cx.notify();
     }
 }

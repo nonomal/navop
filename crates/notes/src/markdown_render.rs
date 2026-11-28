@@ -5,8 +5,14 @@ use gpui::{
     prelude::FluentBuilder,
 };
 use gpui_component::{
-    Disableable, Icon, IconName, Sizable, button::Button, h_flex, switch::Switch, v_flex,
+    Disableable, Icon, Sizable,
+    button::{Button, ButtonVariants},
+    h_flex,
+    switch::Switch,
+    v_flex,
 };
+use one_assets::IconName;
+use one_core::settings::AppSettings;
 use rust_i18n::t;
 
 impl NotesView {
@@ -18,20 +24,25 @@ impl NotesView {
             return div().into_any_element();
         };
         let mode = session.state.mode;
-        let content = div()
+        let editor_pane = div()
             .id("markdown-editor")
             .debug_selector(|| "markdown-editor".to_owned())
-            .size_full()
+            .flex_1()
+            .h_full()
             .min_h_0()
             .min_w_0()
             .overflow_hidden()
-            .child(session.editor.clone())
-            .into_any_element();
+            .child(session.editor.clone());
         v_flex()
             .key_context(crate::markdown_source::MARKDOWN_CONTEXT)
             .on_action(cx.listener(
                 |view, _: &crate::markdown_source::SaveMarkdown, window, cx| {
                     view.save_active_markdown(window, cx);
+                },
+            ))
+            .on_action(cx.listener(
+                |view, _: &crate::markdown_source::ToggleMarkdownOutline, _window, cx| {
+                    view.toggle_markdown_outline(cx);
                 },
             ))
             .size_full()
@@ -43,7 +54,16 @@ impl NotesView {
                 matches!(session.state.sync_state, MarkdownSyncState::Conflict),
                 |this| this.child(self.render_conflict_banner(document_id, cx)),
             )
-            .child(div().flex_1().min_h_0().min_w_0().child(content))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .child(editor_pane)
+                    .when(self.outline.is_visible(), |this| {
+                        this.child(self.render_markdown_outline(cx))
+                    }),
+            )
             .into_any_element()
     }
 
@@ -101,6 +121,17 @@ impl NotesView {
         let theme = self.resolved_editor_theme(cx);
         let session = self.markdown_sessions.get(document_id);
         let status = markdown_status(session, self.tree.markdown_save_mode);
+        // 纯文本文档（#429）没有所见即所得视图，模式切换与「跟随默认视图」都不适用。
+        let plain_text = self.is_plain_text_document(document_id);
+        let follow_default_target = (!plain_text)
+            .then(|| {
+                crate::markdown_mode::markdown_default_mode_target(
+                    mode,
+                    AppSettings::current(cx).notes_markdown_default_view_mode,
+                )
+            })
+            .flatten();
+        let follow_default_id = document_id.to_owned();
         let save_disabled = session.is_none_or(|session| {
             !matches!(
                 session.state.sync_state,
@@ -112,7 +143,7 @@ impl NotesView {
             .debug_selector(|| "markdown-mode-toolbar".to_owned())
             .w_full()
             .min_w_0()
-            .h_9()
+            .h(crate::notes_render::NOTES_PANEL_HEADER_HEIGHT)
             .flex_shrink_0()
             .overflow_hidden()
             .px_2()
@@ -120,7 +151,23 @@ impl NotesView {
             .border_b_1()
             .border_color(theme.border)
             .bg(theme.background)
-            .child(self.render_source_toggle(document_id, mode, cx))
+            .when(!plain_text, |toolbar| {
+                toolbar.child(self.render_source_toggle(document_id, mode, cx))
+            })
+            .when_some(follow_default_target, |toolbar, target| {
+                toolbar.child(
+                    Button::new("markdown-follow-default")
+                        .debug_selector(|| "markdown-follow-default".to_owned())
+                        .ghost()
+                        .small()
+                        .flex_shrink_0()
+                        .label(t!("Notes.markdown_follow_default").to_string())
+                        .tooltip(t!("Notes.markdown_follow_default_tooltip").to_string())
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.set_markdown_mode(&follow_default_id, target, window, cx);
+                        })),
+                )
+            })
             .child(div().flex_1().min_w_0().overflow_hidden().when_some(
                 status,
                 |status_view, status| {
@@ -165,6 +212,21 @@ impl NotesView {
                         view.save_active_markdown(window, cx);
                     })),
             )
+            .child(
+                Button::new("markdown-outline-toggle")
+                    .debug_selector(|| "markdown-outline-toggle".to_owned())
+                    .flex_shrink_0()
+                    .icon(if self.outline.is_visible() {
+                        IconName::PanelRightClose
+                    } else {
+                        IconName::PanelRightOpen
+                    })
+                    .tooltip(t!("Notes.markdown_outline_tooltip").to_string())
+                    .small()
+                    .on_click(cx.listener(|view, _, _window, cx| {
+                        view.toggle_markdown_outline(cx);
+                    })),
+            )
     }
 
     fn render_source_toggle(
@@ -172,28 +234,30 @@ impl NotesView {
         document_id: &str,
         mode: MarkdownViewMode,
         cx: &mut Context<Self>,
-    ) -> Button {
+    ) -> impl IntoElement {
+        let (target, label_key, tooltip_key, icon) = match mode {
+            MarkdownViewMode::Wysiwyg => (
+                MarkdownViewMode::Source,
+                "Notes.markdown_source",
+                "Notes.markdown_source_tooltip",
+                IconName::File,
+            ),
+            MarkdownViewMode::Source => (
+                MarkdownViewMode::Wysiwyg,
+                "Notes.markdown_preview",
+                "Notes.markdown_preview_tooltip",
+                IconName::Edit,
+            ),
+        };
         let id = document_id.to_owned();
-        Button::new("markdown-source-mode")
-            .debug_selector(|| "markdown-source-mode".to_owned())
-            .icon(if mode == MarkdownViewMode::Source {
-                IconName::Eye
-            } else {
-                IconName::Edit
-            })
-            .label(if mode == MarkdownViewMode::Source {
-                t!("Notes.markdown_preview").to_string()
-            } else {
-                t!("Notes.markdown_source").to_string()
-            })
-            .tooltip(if mode == MarkdownViewMode::Source {
-                t!("Notes.markdown_preview_tooltip").to_string()
-            } else {
-                t!("Notes.markdown_source_tooltip").to_string()
-            })
+        Button::new("markdown-mode-toggle")
+            .debug_selector(|| "markdown-mode-toggle".to_owned())
+            .icon(icon)
+            .label(t!(label_key).to_string())
+            .tooltip(t!(tooltip_key).to_string())
             .small()
             .on_click(cx.listener(move |view, _, window, cx| {
-                view.toggle_markdown_mode(id.clone(), window, cx)
+                view.set_markdown_mode(&id, target, window, cx);
             }))
     }
 }

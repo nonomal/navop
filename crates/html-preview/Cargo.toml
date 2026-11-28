@@ -1,12 +1,13 @@
 [package]
 name = "html-preview"
-version = "0.1.0"
+version = "0.15.2"
 publish.workspace = true
 edition.workspace = true
 
 [dependencies]
 dirs.workspace = true
 futures.workspace = true
+process-util.workspace = true
 serde.workspace = true
 
 [dev-dependencies]

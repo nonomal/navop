@@ -10,14 +10,16 @@ use one_core::tab_container::TabContent as _;
 
 use super::{TerminalPaneId, TerminalSplitNode, TerminalWorkspace};
 use crate::sidebar::SidebarPanel;
-use crate::sidebar::tool_dock::render_internal_tool_panel_frame;
+use crate::sidebar::tool_dock::{
+    render_extension_tool_panel_frame, render_internal_tool_panel_frame,
+};
 use crate::view::TerminalWorkspaceSidebarSnapshot;
 
 const TERMINAL_PANE_MIN_WIDTH: Pixels = px(240.0);
 const TERMINAL_PANE_MIN_HEIGHT: Pixels = px(160.0);
 impl TerminalWorkspace {
     pub(super) fn render_node(
-        &self,
+        &mut self,
         node: &TerminalSplitNode,
         path: &str,
         cx: &mut Context<Self>,
@@ -31,11 +33,19 @@ impl TerminalWorkspace {
             } => {
                 let id =
                     SharedString::from(format!("terminal-split-group-{}-{path}", split_id.value()));
-                let mut group = if *axis == Axis::Horizontal {
+                // 尺寸由工作区自己持有,不依赖窗口的元素缓存:否则切标签页后
+                // 元素被卸载,再切回来窗格尺寸会退回默认均分。
+                let state = self.split_sizing.state(
+                    *split_id,
+                    children.iter().map(TerminalSplitNode::child_id).collect(),
+                    cx,
+                );
+                let mut group = (if *axis == Axis::Horizontal {
                     h_resizable(id)
                 } else {
                     v_resizable(id)
-                };
+                })
+                .with_state(&state);
                 for (index, child) in children.iter().enumerate() {
                     let child_path = format!("{path}-{index}");
                     let min_size = if *axis == Axis::Horizontal {
@@ -61,14 +71,23 @@ impl TerminalWorkspace {
         let active = self.active_pane_id == pane_id;
         let split = self.panes.len() > 1;
         let title = pane.read(cx).title(cx);
+        let hover_group =
+            SharedString::from(format!("terminal-workspace-pane-hover-{}", pane_id.value()));
         let border = if active {
             cx.theme().drag_border
         } else {
             cx.theme().border
         };
+        // 录制按钮在 pane 悬浮工具条里，弹层贴着工具条下方渲染，属于 pane 内部
+        // 覆盖层，不占终端布局。
+        let recording_popover = pane
+            .read(cx)
+            .recording_controls_open()
+            .then(|| pane.update(cx, |view, cx| view.render_recording_popover(cx)));
 
         let content = v_flex()
             .id(("terminal-workspace-pane", pane_id.value()))
+            .group(hover_group.clone())
             .relative()
             .size_full()
             .min_w_0()
@@ -83,7 +102,10 @@ impl TerminalWorkspace {
                     .overflow_hidden()
                     .child(pane),
             )
-            .child(self.render_pane_floating_tool(pane_id, title, cx))
+            .child(self.render_pane_floating_tool(pane_id, title, hover_group, cx))
+            .when_some(recording_popover, |this, popover| {
+                this.child(div().absolute().top(px(40.0)).right_2().child(popover))
+            })
             .into_any_element();
         self.render_tab_drop_target(pane_id, content, cx)
     }
@@ -109,7 +131,36 @@ impl TerminalWorkspace {
                     placement,
                     content,
                     snapshot.colors.clone(),
-                    cx.theme().geometry.layout.panel_header,
+                    one_ui::theme_geometry().layout.panel_header,
+                    cx,
+                ),
+            ))
+            .into_any_element()
+    }
+
+    /// 工作区模式下的扩展面板：复用与内嵌模式同一个外框（标题/移动菜单/关闭）。
+    pub(super) fn render_extension_tool_panel(
+        &self,
+        snapshot: &TerminalWorkspaceSidebarSnapshot,
+        id: SharedString,
+        placement: SidebarPlacement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(view) = snapshot.sidebar.read(cx).extension_panel_view(&id) else {
+            return div().into_any_element();
+        };
+        v_flex()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .child(div().flex_1().min_h_0().overflow_hidden().child(
+                render_extension_tool_panel_frame(
+                    snapshot.sidebar.clone(),
+                    id,
+                    placement,
+                    view,
+                    snapshot.colors.clone(),
+                    cx,
                 ),
             ))
             .into_any_element()

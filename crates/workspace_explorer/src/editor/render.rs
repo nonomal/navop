@@ -1,18 +1,19 @@
-use super::{DiffEditors, DocumentPolicy, WorkspaceEditor, format_size};
+use super::{DocumentPolicy, WORKSPACE_EDITOR_KEY_CONTEXT, WorkspaceEditor, format_size};
 use gpui::{
-    AnyElement, Context, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
-    Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    SharedString, Styled as _, Window, div,
 };
 use gpui_component::{
-    Disableable as _, IconName, IconSize, Selectable as _, Sizable as _, Size,
-    button::{Button, ButtonVariants as _, IconButton},
-    content_state::ContentState,
+    Disableable as _, Selectable as _, Sizable as _, Size,
+    button::{Button, ButtonVariants as _},
+    diff::Diff,
     h_flex,
-    input::{Input, LocalInputStyle},
-    status_bar::{StatusBar, StatusPresentation},
+    input::Editor,
     tab::{Tab, TabBar},
     v_flex,
 };
+use one_assets::IconName;
+use one_ui::{ContentState, IconButton, IconSize, StatusBar, StatusPresentation};
 use rust_i18n::t;
 
 #[derive(Clone, Copy)]
@@ -28,7 +29,6 @@ impl WorkspaceEditor {
         let mut tabs = TabBar::new("workspace-editor-tabs")
             .menu(true)
             .with_size(Size::Small)
-            .local_style(self.theme.tab_style())
             .selected_index(self.active_tab)
             .on_click({
                 let entity = cx.entity().downgrade();
@@ -71,33 +71,34 @@ impl WorkspaceEditor {
             return div().into_any_element();
         }
         let read_only = tab.is_none_or(|tab| tab.read_only);
+        // 编辑器相关动作(保存/查找/替换)要求有 `EditorState`——diff 视图没有，
+        // 由 Diff 组件负责渲染。
         let unavailable = tab.is_none_or(|tab| tab.loading || tab.saving || tab.editor.is_none());
+        // 重新加载只重发一次 load_request,diff 视图同样适用。
+        let reload_unavailable = tab.is_none_or(|tab| tab.loading || tab.saving);
         let soft_wrap = tab.is_some_and(|tab| tab.soft_wrap);
-        let diff_available = tab.is_some_and(|tab| tab.diff.is_some());
-        let side_by_side = diff_available && tab.is_some_and(|tab| tab.diff_side_by_side);
-        let diff_change_count = tab
-            .and_then(|tab| tab.diff.as_ref())
-            .map_or(0, |diff| crate::diff::change_starts(diff).len());
-        let has_diff_changes = diff_change_count > 0;
-        h_flex()
+        // Diff 组件原生支持多文件 Split,单文件与整轮快照 diff 都能并排。
+        let side_by_side_available = tab.is_some_and(|tab| tab.diff_state.is_some());
+        let side_by_side = side_by_side_available && tab.is_some_and(|tab| tab.diff_side_by_side);
+        // 侧栏收窄时按钮换行而不是被 overflow_hidden 裁掉：审阅页放在
+        // 400px 级的右边栏里，单行放不下 6 个动作（上一轮实测内容宽 500+px）。
+        let buttons = h_flex()
+            .flex_1()
+            .min_w_0()
             .items_center()
+            .flex_wrap()
             .gap_2()
-            .px_3()
-            .py_2()
-            .border_b_1()
-            .border_color(self.theme.border)
-            .bg(self.theme.muted)
             .child(self.toolbar_button(EditorAction::Save, unavailable || read_only, cx))
             .child(self.toolbar_button(EditorAction::Search, unavailable, cx))
             .child(self.toolbar_button(EditorAction::Replace, unavailable || read_only, cx))
-            .child(self.toolbar_button(EditorAction::Reload, unavailable, cx))
+            .child(self.toolbar_button(EditorAction::Reload, reload_unavailable, cx))
             .child(
                 Button::new("workspace-diff-view")
                     .label(t!("WorkspaceExplorer.action.side_by_side"))
                     .selected(side_by_side)
                     .with_size(Size::Small)
                     .custom(self.theme.button_style(cx))
-                    .disabled(!diff_available)
+                    .disabled(!side_by_side_available)
                     .on_click(cx.listener(|this, _, _window, cx| {
                         this.toggle_diff_view(cx);
                     })),
@@ -105,7 +106,7 @@ impl WorkspaceEditor {
             .child(
                 IconButton::new("workspace-diff-previous", IconName::ArrowUp)
                     .tooltip(t!("WorkspaceExplorer.action.previous_change"))
-                    .disabled(unavailable || !side_by_side || !has_diff_changes)
+                    .disabled(!side_by_side)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.previous_diff_change(cx);
                     })),
@@ -113,25 +114,11 @@ impl WorkspaceEditor {
             .child(
                 IconButton::new("workspace-diff-next", IconName::ArrowDown)
                     .tooltip(t!("WorkspaceExplorer.action.next_change"))
-                    .disabled(unavailable || !side_by_side || !has_diff_changes)
+                    .disabled(!side_by_side)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.next_diff_change(cx);
                     })),
             )
-            .when(side_by_side, |this| {
-                this.child(
-                    div()
-                        .text_xs()
-                        .text_color(self.theme.muted_foreground)
-                        .child(
-                            t!(
-                                "WorkspaceExplorer.diff.change_count",
-                                count = diff_change_count
-                            )
-                            .to_string(),
-                        ),
-                )
-            })
             .child(
                 Button::new("workspace-wrap")
                     .label(t!("WorkspaceExplorer.action.soft_wrap"))
@@ -142,10 +129,19 @@ impl WorkspaceEditor {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_soft_wrap(window, cx);
                     })),
-            )
-            .child(div().flex_1())
+            );
+        h_flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(self.theme.border)
+            .bg(self.theme.muted)
+            .child(buttons)
             .child(
                 div()
+                    .flex_shrink_0()
                     .text_sm()
                     .text_color(self.theme.muted_foreground)
                     .child(tab.map(|tab| policy_label(tab.policy)).unwrap_or_default()),
@@ -210,106 +206,34 @@ impl WorkspaceEditor {
             return ContentState::empty(t!("WorkspaceExplorer.diff.empty").to_string())
                 .into_any_element();
         }
-        if tab.diff_side_by_side {
-            if let Some(editors) = tab.diff_editors.as_ref() {
-                return self.render_diff_view(editors);
-            }
+        if let Some(diff_state) = tab.diff_state.as_ref() {
+            // Diff 组件自己滚动、自己虚拟化,给它一个有界的 flex 区域即可。
+            // 文件头(路径 + 增删统计)由组件绘制。`soft_wrap` 必须显式透传:
+            // 组件的横向滚动条默认是「滚动时才浮现」的浮动条,窄侧栏里不换行
+            // 就等于看不全长行。
+            return v_flex()
+                .size_full()
+                .min_h_0()
+                .min_w_0()
+                .child(Diff::new(diff_state).soft_wrap(tab.soft_wrap).size_full())
+                .into_any_element();
         }
         match tab.editor.as_ref() {
             Some(editor) => v_flex()
                 .size_full()
                 .min_h_0()
                 .child(
-                    Input::new(editor)
+                    Editor::new(editor)
                         .size_full()
-                        .read_only(tab.read_only)
-                        .highlight_theme(self.theme.highlight_theme())
-                        .local_style(LocalInputStyle {
-                            background: self.theme.background,
-                            foreground: self.theme.foreground,
-                            muted_foreground: self.theme.muted_foreground,
-                            border: self.theme.border,
-                        }),
+                        .readonly(tab.read_only)
+                        .editor_style(self.theme.editor_style())
+                        .bg(self.theme.background)
+                        .text_color(self.theme.foreground)
+                        .border_color(self.theme.border),
                 )
                 .into_any_element(),
             None => v_flex().size_full().into_any_element(),
         }
-    }
-
-    fn render_diff_view(&self, editors: &DiffEditors) -> AnyElement {
-        let theme = self.theme;
-        let input_style = LocalInputStyle {
-            background: theme.background,
-            foreground: theme.foreground,
-            muted_foreground: theme.muted_foreground,
-            border: theme.border,
-        };
-
-        v_flex()
-            .size_full()
-            .min_h_0()
-            .child(
-                h_flex()
-                    .w_full()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .bg(theme.muted)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .px_2()
-                            .py_1()
-                            .truncate()
-                            .child(t!("WorkspaceExplorer.diff.before")),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .px_2()
-                            .py_1()
-                            .truncate()
-                            .border_l_1()
-                            .border_color(theme.border)
-                            .child(t!("WorkspaceExplorer.diff.after")),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(
-                        div().flex_1().min_w_0().h_full().overflow_hidden().child(
-                            Input::new(&editors.left)
-                                .size_full()
-                                .read_only(true)
-                                .bordered(false)
-                                .focus_bordered(false)
-                                .highlight_theme(theme.highlight_theme())
-                                .indent_guide_color(theme.border.opacity(0.28))
-                                .local_style(input_style),
-                        ),
-                    )
-                    .child(div().w(px(1.0)).h_full().flex_none().bg(theme.border))
-                    .child(
-                        div().flex_1().min_w_0().h_full().overflow_hidden().child(
-                            Input::new(&editors.right)
-                                .size_full()
-                                .read_only(true)
-                                .bordered(false)
-                                .focus_bordered(false)
-                                .highlight_theme(theme.highlight_theme())
-                                .indent_guide_color(theme.border.opacity(0.28))
-                                .local_style(input_style),
-                        ),
-                    ),
-            )
-            .into_any_element()
     }
 
     fn render_load_error(&self, error: &str) -> gpui::AnyElement {
@@ -350,6 +274,7 @@ impl WorkspaceEditor {
 
         StatusBar::new("workspace-editor-status")
             .presentation(presentation)
+            .colors(self.theme.status_bar_colors())
             .leading(
                 div()
                     .min_w_0()
@@ -377,6 +302,8 @@ impl Render for WorkspaceEditor {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
+            .key_context(WORKSPACE_EDITOR_KEY_CONTEXT)
+            .on_action(cx.listener(Self::save_from_keyboard))
             .bg(self.theme.background)
             .text_color(self.theme.foreground)
             .child(self.render_tabs(cx))

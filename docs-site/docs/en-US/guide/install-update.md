@@ -1,170 +1,249 @@
-# Install, update, and file associations
+# Install and update
 
-Navop provides desktop builds for macOS, Windows, and Linux. Match the package to the operating system and CPU architecture. Before upgrading, save SQL and Notes, finish manual transactions, and allow file transfers to complete.
+Navop is a desktop workspace built natively with Rust and GPUI. Installers cover macOS, Windows, and Linux. This page covers package selection, download verification, first launch, portable use, in-app updates, and how to keep or remove data when uninstalling.
 
-## Download and install
+The same source also builds two narrower editions: **Navop Shell** (SSH, terminals, and remote desktop) and **Navop Data** (databases and data browsing). They use the `navop-shell-` / `navop-data-` prefixes and fewer platform targets. Unless you specifically need only that subset, install Navop. The steps below apply to the editions too; replace the app and executable names.
 
-Choose the latest stable release from [GitHub Releases](https://github.com/feigeCode/navop/releases). On macOS, select Apple Silicon or Intel and move the app into Applications. On Windows, run the matching installer. On Linux, use the package format documented on the release page and ensure that the desktop environment permits graphical applications.
+## Packages
 
-If Gatekeeper blocks the first macOS launch, verify the official release source and allow the app in Privacy & Security. Treat Windows or Linux security warnings the same way: confirm provenance rather than disabling system-wide protections. Managed devices may require administrator approval.
-
-## Choose an installation package
-
-| Platform | Device/architecture | Recommended file | Typical use |
-| --- | --- | --- | --- |
-| macOS | Apple Silicon | Apple Silicon `.dmg` or `.tar.gz` | M-series Macs |
-| macOS | Intel | Intel `.dmg` or `.tar.gz` | Intel Macs |
-| Windows | x86_64 | `.msi` | MSI installer with Start menu, desktop shortcuts, and stable file associations |
-| Windows | x86_64 | `.exe` | EXE installer wrapping the same standard per-user MSI installation |
-| Windows | x86_64 | `.zip` | No-install use with data kept in the normal Windows user directories |
-| Windows | x86_64 | `-portable.zip` | Keep the application and data together in a movable folder |
-| Linux | x86_64 | `.deb`, `.rpm`, `.AppImage`, or `.tar.gz` | Select for the distribution and desktop environment |
-
-Use `sha256sums.txt` from the same release to verify download integrity.
-
-## Windows installers
-
-Choose either `navop-x86_64-pc-windows-msvc.msi` or `navop-x86_64-pc-windows-msvc.exe` for a normal Windows installation. The EXE installer embeds and launches the same MSI installation, so both install for the current user by default, create Start menu and desktop shortcuts, register supported file associations, use the normal Windows user data directories, and support remembered master-key unlock. The default per-user location does not require administrator privileges.
-
-## Windows no-install ZIP
-
-The standard `navop-x86_64-pc-windows-msvc.zip` contains only the ordinary `navop.exe`. Extract it before running. It does not install shortcuts or file associations, but it still uses the normal Windows user data directories and supports remembered master-key unlock. Do not place `navop.portable` beside the executable unless you intentionally want the portable behavior described below.
-
-### Upgrading from the Windows ZIP in v0.10.1 or earlier
-
-> [!IMPORTANT]
-> The standard Windows ZIP in v0.10.1 and earlier already contained `navop.portable`, so users of those archives are currently running in portable mode. Upgrade by downloading the new `navop-x86_64-pc-windows-msvc-portable.zip`, backing up and preserving the complete existing `data` directory, and keeping `navop.portable` beside `navop.exe`.
-
-Do not simply delete `navop.portable` from the old directory when changing editions. Removing the marker only makes Navop use the normal Windows user data directories; it does not copy or migrate the existing portable data.
-
-If you extract the new standard `navop-x86_64-pc-windows-msvc.zip` to a new directory, or switch to the MSI/EXE installer, Navop uses the normal Windows user data directories. Existing connections, settings, and extensions may then appear missing, but the original portable data has not been deleted. The installer does not migrate that directory automatically. Keep the complete old portable directory and the master key until the migrated setup has been verified.
-
-## Windows portable edition
-
-### Extract and start
-
-The official Windows `-portable.zip` is the separate portable edition and contains:
+Package naming:
 
 ```text
-navop.exe
-navop.portable
+navop-<version>-<label>.<ext>
 ```
 
-`navop.portable` is the marker that enables portable mode. Keep it in the same directory as `navop.exe`; do not run Navop directly inside the ZIP, and do not normally delete or rename the marker. Fully extract the archive to a regular directory that the current user can write to, for example:
+`<label>` combines platform and architecture:
 
-```text
-D:\Apps\NavopPortable\
-├── navop.exe
-└── navop.portable
+| Label | Meaning |
+| --- | --- |
+| `macos-arm64` | macOS on Apple Silicon |
+| `macos-x64` | macOS on Intel |
+| `windows-x64` | 64-bit Windows |
+| `win32` | 32-bit Windows |
+| `linux-x64` | 64-bit Linux |
+| `linux-arm64` | Linux on ARM64 |
+
+| Platform | Packages |
+| --- | --- |
+| macOS Apple Silicon | `navop-<version>-macos-arm64.dmg`, `navop-<version>-macos-arm64.tar.gz` |
+| macOS Intel | `navop-<version>-macos-x64.dmg`, `navop-<version>-macos-x64.tar.gz` |
+| Windows x64 | `navop-<version>-windows-x64.msi`, `navop-<version>-windows-x64.exe`, `navop-<version>-windows-x64.zip`, `navop-<version>-windows-x64-portable.zip` |
+| Windows 32-bit | `navop-<version>-win32.*` |
+| Linux x64 | `navop-<version>-linux-x64.tar.gz`, `navop-<version>-linux-x64-portable.tar.gz`, `navop_<version>_amd64.deb`, `navop-<version>-1.x86_64.rpm`, `navop_<version>_amd64.AppImage`, `navop-<version>-linux-x64-gpu-stack.tar.gz` |
+| Linux ARM64 | `navop-<version>-linux-arm64.tar.gz`, `navop-<version>-linux-arm64-portable.tar.gz`, `navop_<version>_arm64.deb`, `navop-<version>-1.aarch64.rpm`, `navop_<version>_arm64.AppImage`, `navop-<version>-linux-arm64-gpu-stack.tar.gz` |
+
+Scoop and Flatpak are also available, described below. The current version number is shown on the [Download Center](https://navop.dev/en-US/extensions) or the Releases page; it is not hard-coded here.
+
+## Download and verify
+
+Preferred sources:
+
+- Download Center: [https://navop.dev/en-US/extensions](https://navop.dev/en-US/extensions)
+- GitHub Releases: [https://github.com/feigeCode/navop/releases](https://github.com/feigeCode/navop/releases)
+- CNB: [https://cnb.cool/navop-dev/navop/-/releases](https://cnb.cool/navop-dev/navop/-/releases)
+- Cloudflare R2 mirror: `https://navop.pdyyds.cn/releases/<tag>/<file>`
+
+Every release includes `sha256sums.txt`. Verify before installing:
+
+```bash
+# Linux
+sha256sum -c sha256sums.txt
+
+# macOS
+shasum -a 256 -c sha256sums.txt
 ```
 
-Double-click `navop.exe`, or start it from PowerShell:
+On Windows, compute `certutil -hashfile <file> SHA256` and compare it with the matching line in `sha256sums.txt`. Only verify the files you actually downloaded; do not mix checksum files from different versions.
+
+## First launch
+
+Choose the interface language, theme, and default start page. SSH, SFTP, network databases, and remote desktop need LAN or internet access; grant local-network, firewall, and keychain permissions according to the actual connection scope. The Notes directory, external editors, and custom fonts need the corresponding filesystem permissions.
+
+Start with a test connection that contains no production credentials, and confirm DNS, proxy, firewall, and certificate chain behavior. Install connection importers, remote desktop providers, database extensions, or ACP agents from the extension marketplace when needed.
+
+## macOS
+
+1. Download the `.dmg` (recommended) or `.tar.gz`.
+2. Open the `.dmg` and drag `Navop.app` into `/Applications`.
+3. If macOS says the app is damaged or cannot be opened after a network download, remove the quarantine attribute:
+
+```bash
+sudo xattr -rd com.apple.quarantine /Applications/Navop.app
+```
+
+For a `.tar.gz`, extract it, move the `.app` to `/Applications`, and run the quarantine command if needed.
+
+The first time you connect to a LAN device, macOS asks for Local Network permission. If you denied it earlier, allow Navop again under **System Settings > Privacy & Security > Local Network**.
+
+## Windows
+
+- **Installer:** run the `.msi` or `navop-<version>-windows-x64.exe`. The executable embeds and launches the same MSI flow. Both install per-user by default, create Start Menu and desktop shortcuts, use the normal Windows user data directory, and can remember the master key for automatic unlock; the default location does not require administrator rights.
+- **Portable ZIP:** extract `navop-<version>-windows-x64.zip` and run `navop.exe`. It creates no shortcuts or file associations but still uses the normal Windows user data directory.
+- **Portable-mode ZIP:** extract `...-portable.zip`; data goes into `data` next to the executable. Use this on a USB drive or in a controlled directory. Do not place the marker file next to a regular ZIP unless you intend to switch to portable mode.
+
+If SmartScreen reports an unknown publisher, confirm the file came from an official source above and passed `sha256sums.txt` before continuing. 32-bit Windows uses the `win32` target.
+
+## Linux
+
+### Portable tar.gz
+
+```bash
+tar -xzf navop-<version>-linux-x64.tar.gz
+cd navop-<version>-linux-x64
+./navop
+```
+
+`-portable.tar.gz` uses `<install dir>/data` as its data directory and writes nothing to your home directory.
+
+### deb / rpm / AppImage
+
+```bash
+# Linux x64
+sudo apt install ./navop_<version>_amd64.deb
+sudo dnf install ./navop-<version>-1.x86_64.rpm
+chmod +x navop_<version>_amd64.AppImage
+./navop_<version>_amd64.AppImage
+
+# Linux ARM64
+sudo apt install ./navop_<version>_arm64.deb
+sudo dnf install ./navop-<version>-1.aarch64.rpm
+chmod +x navop_<version>_arm64.AppImage
+./navop_<version>_arm64.AppImage
+```
+
+These three package formats ship for both the Linux x64 and ARM64 targets; the architecture suffix differs: x64 uses `amd64` (deb / AppImage) and `x86_64` (rpm), ARM64 uses `arm64` (deb / AppImage) and `aarch64` (rpm).
+
+### GPU stack package
+
+If startup fails with `Failed to create surface: Failed to create surface for any enabled backend`, the system is missing usable graphics backend libraries. GPU dependency packages exist for Linux x64 and arm64: `navop-<version>-linux-x64-gpu-stack.tar.gz` and `navop-<version>-linux-arm64-gpu-stack.tar.gz`. Extract the package and run its `install.sh`:
+
+```bash
+mkdir navop-gpu-stack
+tar -xzf navop-<version>-linux-x64-gpu-stack.tar.gz -C navop-gpu-stack
+sudo navop-gpu-stack/install.sh --dry-run   # inspect the dependencies first
+sudo navop-gpu-stack/install.sh
+```
+
+The script is incremental: SONAMEs the system can already resolve are skipped and host versions win; when usable EGL and DRI drivers exist, the whole Mesa renderer is skipped. `install.sh` supports `--dry-run`, `--force`, and `--uninstall`; it records installed files in `/usr/lib/navop-gpu-stack/installed.tsv` and uninstalls only what it wrote. The package targets glibc 2.28 as its baseline.
+
+## Scoop
+
+Scoop distributes the portable form, with `data` managed by Scoop:
 
 ```powershell
-.\navop.exe
+scoop bucket add extras
+scoop install navop
 ```
 
-On first launch, Navop creates a `data` directory next to the executable:
+Upgrade with `scoop update navop`. Scoop and MSI/EXE installs use different data directories; migrate `data` when switching. See the portable section for details.
+
+## Flatpak
+
+```bash
+flatpak --user remote-add --if-not-exists flatpark https://dl.flatpark.org/flatpark.flatpakrepo
+flatpak --user install flatpark dev.navop.Navop
+flatpak run dev.navop.Navop
+```
+
+The package is `dev.navop.Navop`; see [https://flatpark.org/apps/dev.navop.Navop/](https://flatpark.org/apps/dev.navop.Navop/). Flatpak runs in a sandbox, so SSH, database, SFTP, or remote desktop integration may need extra permissions.
+
+## Portable mode
+
+Place a marker file named `navop.portable` next to the executable (contents may be empty), and the app writes configuration, state, and cache to `<install dir>/data`. You can also use environment variables or command-line flags:
+
+```bash
+NAVOP_PORTABLE=1 ./navop
+NAVOP_DATA_DIR=/path/to/data ./navop
+./navop --portable
+./navop --data-dir /path/to/data
+```
+
+`NAVOP_PORTABLE` accepts `1`, `true`, `yes`, and `on`. Data directory precedence: `--data-dir` > `--portable` > `NAVOP_DATA_DIR` > `NAVOP_PORTABLE` or marker file > normal user directory.
+
+After first launch the portable layout looks like this:
 
 ```text
-D:\Apps\NavopPortable\
-├── navop.exe
+<install dir>/
+├── navop
 ├── navop.portable
-└── data\
-    ├── config\
-    ├── state\
-    └── cache\
+└── data/
+    ├── config/
+    ├── state/
+    └── cache/
 ```
 
-The portable directory must be writable. Do not put it under `Program Files`, in a read-only directory, or on read-only media. A USB drive or external disk must allow writes and remain connected reliably. Navop refuses to start when the portable directory is not writable.
+The directory must be writable; a read-only location causes startup to fail. Portable mode does not persist the master key by default, so it is requested on every launch. You can explicitly save an encrypted copy under `data/state/key_storage`, at the cost of weaker protection.
 
-### Data directory and master key
+Portable builds register no file associations and support neither in-app updates nor automatic update checks. To upgrade, quit the app completely, extract the new version into a new directory, copy the old `data` directory over, confirm connections, extensions, and Notes, then remove the old directory. Back up `data` first and make sure two instances never write to the same data directory.
 
-The portable edition stores configuration, application state, and cache under `data/config`, `data/state`, and `data/cache`. This makes the application and its data easy to move or back up together. **By default, portable mode does not persist the master key, so you must enter it on every launch.** In Settings, you may explicitly choose to store an encrypted, automatically recoverable copy at `data/state/key_storage`.
+## Data directory and keychain
 
-This option has a significant security risk: the file is encrypted with a key embedded in the application, not with device-bound protection. Anyone who obtains both the application and the complete `data` directory may be able to recover the master key. Enable it only if you understand and accept this risk. A forgotten master key still cannot be recovered merely by downloading or reinstalling Navop; automatic recovery is possible only when the option was enabled and a matching complete application and `data` copy was preserved.
+| Content | macOS | Linux | Windows |
+| --- | --- | --- | --- |
+| Config | `~/.config/navop` | `~/.config/navop` | `%APPDATA%\navop` |
+| Data | `~/Library/Application Support/navop` | `~/.local/share/navop` | `%APPDATA%\navop` |
+| Cache | `~/Library/Caches/navop` | `~/.cache/navop` | `%APPDATA%\navop` |
 
-Keep the master key separately; do not store it as plain text in the portable directory or on the same USB drive. The `data` directory may contain connection configuration, state, extensions, and caches. Do not publish it, commit it to Git, or place it in an untrusted cloud-synchronized folder.
+Credentials live in the system keychain or credential store under the service name `com.navop.desktop`; the bundle id is `com.onetcli.app`. Uninstalling usually leaves keychain entries and data directories behind; clean them up separately using the steps below.
 
-### Update a portable installation
+If Navop Shell or Navop Data is also installed, each uses its own `navop-shell` / `navop-data` directory and keychain entry and never shares connection ciphertext with Navop. Do not merge or copy these directories into one another.
 
-Portable mode does not support installing updates in the app, and automatic update checks are skipped. You can still check manually to learn that a release is available, but confirming the update opens GitHub Releases so that you can download a new Windows `-portable.zip`.
+## File associations and command line
 
-Do not overwrite an old directory that is still in use. Use this upgrade procedure:
+Navop registers `.db`, `.duckdb`, `.md`, and `.cast` file associations. Double-clicking these files opens them in Navop. Portable mode registers no system associations; use an installed build when you need stable associations.
 
-1. Save SQL, Notes, and remote files; commit or roll back manual transactions; and wait for SFTP and remote-editing tasks to finish.
-2. Quit Navop completely.
-3. Back up the old portable directory, or at least its complete `data` directory.
-4. Download the new Windows `-portable.zip` for the matching architecture and extract it into a new, empty directory.
-5. Copy the entire old `data` directory into the new directory, next to the new `navop.exe`.
-6. Confirm that the new directory still contains `navop.portable` next to `navop.exe`.
-7. Start the new version, enter the original master key, and verify the version, connections, extensions, Notes, theme, and keyboard shortcuts.
-8. Delete the old directory only after verification. Keep it temporarily if you may need to roll back.
+You can pass files directly on the command line:
 
-For example:
+```bash
+navop ./data.db
+navop ./notes.md
+```
+
+On Windows use `navop.exe`. If the system still points associations at an older version, reinstall from the package or reselect Navop under **Default apps**.
+
+## In-app updates and rollback
+
+Installed builds, regular ZIPs, and other conventional installs can check for updates automatically or manually in Settings. Navop reads `https://navop.pdyyds.cn/updates/latest.json`. If a narrower edition is installed alongside it, that edition reads its own manifest and is unaffected.
+
+Portable builds (including the Windows `-portable.zip`, Linux `-portable.tar.gz`, and Scoop install) have no in-app updates and never check automatically; upgrade them manually as described in the portable section.
+
+To roll back, download the older installer and install it over the current version. Connections and settings usually stay in the data directory, but if the newer version migrated local data structures, the older build may not read them; back up the data directory before rolling back.
+
+## Uninstall and keep data
+
+Uninstalling does not delete connections, settings, or history. To remove everything, quit the app first, then delete the directories.
+
+### macOS
+
+Move `Navop.app` to the Trash, then remove as needed:
 
 ```text
-D:\Apps\
-├── NavopPortable-old\
-│   ├── navop.exe
-│   ├── navop.portable
-│   └── data\
-└── NavopPortable-new\
-    ├── navop.exe
-    ├── navop.portable
-    └── data\   ← copied from the old version
+~/Library/Application Support/navop
+~/Library/Caches/navop
+~/.config/navop
 ```
 
-### Move, associate files, and protect the folder
+### Windows
 
-Quit Navop and finish transactions, transfers, and remote-editing tasks before moving the portable folder. You can normally move the entire folder, but do not let two Navop instances or two computers write to the same `data` directory at the same time.
+Uninstall Navop under **Settings > Apps**. The installer removes program files but keeps `%APPDATA%\navop`; for a portable build, delete the extracted directory. Remove `%APPDATA%\navop` separately for a full cleanup.
 
-Portable mode does not automatically register Windows associations for `.db`, `.duckdb`, or `.md`. You can still open files from inside Navop or manually select `navop.exe` with Windows Open With. A manually configured Open With path may stop working after you move the portable directory. Choose the `.msi` or EXE installer when you need stable file associations, Start menu or desktop shortcuts, in-app updates, or a master key persisted by the operating system.
+### Linux
 
-Losing removable media can expose encrypted data and related metadata. A moved copy still requires the correct master key. Do not delete the original folder or backup until the new copy has been verified.
+For a portable build, delete the extracted directory. For deb/rpm installs, use the package manager:
 
-### Advanced startup options
-
-The official Windows `-portable.zip` already includes `navop.portable`, so normal use requires no additional options. For testing or custom deployment, portable mode and the data location can also be selected explicitly:
-
-```powershell
-# Enable portable mode temporarily; use data next to navop.exe
-.\navop.exe --portable
-
-# Select a data directory; this option also enables portable paths
-.\navop.exe --data-dir "E:\NavopData"
-
-# Enable portable mode with an environment variable
-$env:NAVOP_PORTABLE = "1"
-.\navop.exe
-
-# Select a data directory with an environment variable
-$env:NAVOP_DATA_DIR = "E:\NavopData"
-.\navop.exe
+```bash
+sudo apt remove navop
+sudo dnf remove navop
 ```
 
-`NAVOP_PORTABLE` accepts `1`, `true`, `yes`, or `on`. Data-location precedence is `--data-dir`, `--portable`, `NAVOP_DATA_DIR`, `NAVOP_PORTABLE`/`navop.portable`, and finally standard installed mode. The selected directory must be writable. Prefer an absolute path because a relative path is resolved from the process's current working directory.
+Delete the AppImage file directly. Then remove `~/.local/share/navop`, `~/.config/navop`, and `~/.cache/navop` as needed.
 
-## Complete first-launch setup
+## Post-install checklist
 
-Choose a language, theme, and start page. Database, SSH, SFTP, and remote desktop features need network access; grant local-network, firewall, keychain, or file permissions only when they match the resources you intend to use. Notes folders, external editors, and custom fonts require their own filesystem access.
-
-Create a non-production test connection before importing real credentials. Install an extension only when you need its database driver, remote desktop provider, connection importer, or ACP Agent.
-
-## Update and roll back
-
-For the MSI, EXE installer, and standard ZIP edition, enable automatic update checks in Settings or check manually. Close active connections, commit or roll back manual transactions, and finish SFTP transfers before applying an update. After restart, verify important connections, extensions, and keyboard shortcuts. Follow the separate portable update procedure above for the Windows `-portable.zip` edition.
-
-If a new release is incompatible with a critical extension, back up the Navop data directory and reinstall a known stable package from Releases. Downgrading is not a substitute for backup: local configuration formats may evolve, so confirm compatibility before opening older versions.
-
-## Open associated files
-
-Navop can open `.db`, `.duckdb`, and `.md` through operating-system file associations. Database files create or open local SQLite/DuckDB connections; Markdown files open in Notes. If the association is missing, choose Navop with the system Open With action and optionally make it the default.
-
-Do not open a production database file that another process is actively writing. Copy it to a safe location first. External Markdown keeps paths relative to its original folder, so moving it may break images and linked resources.
-
-## Uninstall without losing data
-
-Removing the application may leave local settings, encrypted connections, Notes, and extension caches in the user data directory. Preserve that directory for a reinstall. For a complete removal, export required material, stop sync, hand over team responsibilities, and then remove both the app and user data.
-
-Reinstallation alone cannot recover a forgotten master key. If portable master-key persistence was enabled, automatic recovery also requires the matching application and complete `data` directory, including `data/state/key_storage`. Confirm master-key and team-key recovery arrangements before deleting local data.
+- [ ] The app name and icon are Navop.
+- [ ] The version in **About** matches the download page.
+- [ ] The data directory is `navop`, with no other directory mixed in.
+- [ ] File associations include `.db`, `.duckdb`, `.md`, and `.cast`.
+- [ ] The Public MCP discovery name is `navop`.
+- [ ] Update checks read Navop's manifest.
+- [ ] You can create a test connection and **Test connection** succeeds.

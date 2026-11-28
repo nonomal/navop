@@ -17,6 +17,65 @@ fn sgr_mouse_wheel_report_maps_negative_lines_to_wheel_down() {
 }
 
 #[test]
+fn mouse_reporting_enabled_accepts_legacy_click_tracking() {
+    assert!(mouse_reporting_enabled(TermMode::MOUSE_REPORT_CLICK));
+    assert!(mouse_reporting_enabled(TermMode::MOUSE_DRAG));
+    assert!(mouse_reporting_enabled(TermMode::MOUSE_MOTION));
+    assert!(!mouse_reporting_enabled(TermMode::SGR_MOUSE));
+    assert!(!mouse_reporting_enabled(TermMode::empty()));
+}
+
+#[test]
+fn mouse_button_report_encodes_legacy_x10_press() {
+    assert_eq!(
+        mouse_button_report(0, 4, 2, true, TermMode::MOUSE_REPORT_CLICK),
+        Some(b"\x1b[M %#".to_vec())
+    );
+}
+
+#[test]
+fn mouse_button_report_encodes_legacy_x10_release() {
+    assert_eq!(
+        mouse_button_report(0, 5, 3, false, TermMode::MOUSE_REPORT_CLICK),
+        Some(b"\x1b[M#&$".to_vec())
+    );
+}
+
+#[test]
+fn mouse_button_report_prefers_sgr_when_both_protocols_are_enabled() {
+    let mode = TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE;
+    assert_eq!(
+        mouse_button_report(0, 4, 2, true, mode),
+        Some(b"\x1b[<0;5;3M".to_vec())
+    );
+}
+
+#[test]
+fn mouse_wheel_report_encodes_legacy_x10_wheel() {
+    assert_eq!(
+        mouse_wheel_report(1, 4, 2, TermMode::MOUSE_REPORT_CLICK),
+        Some(b"\x1b[M`%#".to_vec())
+    );
+    assert_eq!(
+        mouse_wheel_report(-1, 4, 2, TermMode::MOUSE_REPORT_CLICK),
+        Some(b"\x1b[Ma%#".to_vec())
+    );
+}
+
+#[test]
+fn legacy_mouse_report_supports_utf8_coordinates() {
+    let mode = TermMode::MOUSE_REPORT_CLICK | TermMode::UTF8_MOUSE;
+    assert_eq!(
+        mouse_button_report(0, 223, 2, true, mode),
+        Some(b"\x1b[M \xc4\x80#".to_vec())
+    );
+    assert_eq!(
+        mouse_button_report(0, 223, 2, true, TermMode::MOUSE_REPORT_CLICK),
+        None
+    );
+}
+
+#[test]
 fn sgr_mouse_button_report_uses_capital_m_on_press() {
     // 左键按下，列 0、行 0 -> 转 1-based
     let s = sgr_mouse_button_report(0, 0, 0, true);
@@ -151,6 +210,17 @@ fn alt_left_mouse_starts_block_selection() {
 }
 
 #[test]
+fn block_selection_shifts_with_scrollback_without_changing_selected_content() {
+    let mut selection = BlockSelection::new(AlacPoint::new(Line(3), Column(2)));
+    selection.update(AlacPoint::new(Line(7), Column(5)));
+
+    selection.shift_lines(-4);
+
+    assert_eq!(selection.anchor, AlacPoint::new(Line(-1), Column(2)));
+    assert_eq!(selection.active, AlacPoint::new(Line(3), Column(5)));
+}
+
+#[test]
 fn block_selection_text_extracts_same_columns_from_each_line() {
     let rows = vec!["alpha beta".to_string(), "bravo charlie".to_string()];
     let start = AlacPoint::new(Line(0), Column(2));
@@ -203,6 +273,34 @@ fn shift_left_click_extends_existing_terminal_selection_only() {
         shift,
         true
     ));
+}
+
+#[test]
+fn selection_autoscroll_uses_terminal_scroll_direction_and_caps_speed() {
+    let top = px(100.0);
+    let bottom = px(300.0);
+    let line_height = px(20.0);
+
+    assert_eq!(
+        1,
+        terminal_selection_autoscroll_delta_rows(px(99.0), top, bottom, line_height)
+    );
+    assert_eq!(
+        4,
+        terminal_selection_autoscroll_delta_rows(px(0.0), top, bottom, line_height)
+    );
+    assert_eq!(
+        -1,
+        terminal_selection_autoscroll_delta_rows(px(301.0), top, bottom, line_height)
+    );
+    assert_eq!(
+        -4,
+        terminal_selection_autoscroll_delta_rows(px(500.0), top, bottom, line_height)
+    );
+    assert_eq!(
+        0,
+        terminal_selection_autoscroll_delta_rows(px(200.0), top, bottom, line_height)
+    );
 }
 
 #[test]

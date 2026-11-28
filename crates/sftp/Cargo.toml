@@ -1,14 +1,15 @@
 [package]
 name = "sftp"
-version = "0.1.0"
+version = "0.15.2"
 publish.workspace = true
 edition.workspace = true
 
 [dependencies]
-tokio = { workspace = true, features = ["fs", "io-util", "net"] }
+tokio = { workspace = true, features = ["fs", "io-util", "net", "sync", "time"] }
 async-trait = { workspace = true }
 anyhow = { workspace = true }
 base64 = { workspace = true }
+futures = { workspace = true }
 tracing = { workspace = true }
 rust-i18n = { workspace = true }
 russh = { workspace = true }
@@ -23,4 +24,6 @@ zeroize = { workspace = true }
 workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"
+rand = "0.10"

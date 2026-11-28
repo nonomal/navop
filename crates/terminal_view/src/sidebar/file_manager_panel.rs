@@ -4,18 +4,19 @@
 //! UI 参考 `sftp_view` 的 `FileListPanel`，但为侧边栏场景做了精简和适配。
 //! 支持文件传输（上传/下载/拖拽），使用独立的传输连接避免阻塞浏览。
 
+use super::remote_path::{join_remote_path, normalize_remote_path, resolve_remote_path};
 use crate::theme::TerminalColors;
+use crate::transfer_notice::{TransferAction, transfer_finish_notification};
 use chrono::{DateTime, Local};
+use ftp::{FtpClient, FtpConnectConfig};
 use gpui::{
-    Anchor, App, ClipboardItem, Context, Entity, EventEmitter, ExternalPaths, FocusHandle,
-    Focusable, Hsla, IntoElement, KeyBinding, ListSizingBehavior, MouseButton, MouseDownEvent,
-    ParentElement, PathPromptOptions, Render, SharedString, Styled, UniformListScrollHandle,
-    Window, actions, div, prelude::*, px, uniform_list,
+    Anchor, AnyWindowHandle, App, ClipboardItem, Context, Entity, EventEmitter, ExternalPaths,
+    FocusHandle, Focusable, Hsla, IntoElement, KeyBinding, ListSizingBehavior, MouseButton,
+    MouseDownEvent, ParentElement, PathPromptOptions, Render, SharedString, Styled,
+    UniformListScrollHandle, Window, actions, div, prelude::*, px, uniform_list,
 };
-use gpui_component::menu::LocalMenuStyle;
 use gpui_component::{
-    ActiveTheme, Disableable, Icon, IconName, IconSize, InteractiveElementExt, ObjectIcon, Sizable,
-    Size, WindowExt,
+    ActiveTheme, Disableable, Icon, InteractiveElementExt, Sizable, Size, WindowExt,
     breadcrumb::{Breadcrumb, BreadcrumbItem},
     button::{Button, ButtonVariants},
     dialog::DialogButtonProps,
@@ -30,36 +31,56 @@ use gpui_component::{
     tooltip::Tooltip,
     v_flex,
 };
+use one_assets::IconName;
+use one_core::background_tasks::{BackgroundTaskHandle, BackgroundTaskSpec};
 use one_core::gpui_tokio::Tokio;
+use one_core::notification_throttle::NotificationThrottle;
+use one_core::settings::AppSettings;
 use one_core::sidebar_contribution::SidebarPlacement;
-use one_core::storage::models::StoredConnection;
+use one_core::storage::models::{ConnectionType, StoredConnection};
 use one_core::storage::{
     GlobalStorageState, SftpFavoritePathRepository, normalize_sftp_favorite_path,
     sftp_favorite_connection_key,
 };
+use one_ui::IconSize;
+use one_ui::file_conflict_prompt::{
+    FileConflictChoice, FileConflictPrompt, FileConflictPromptLabels, FileConflictPromptSpec,
+    preferred_conflict_choice,
+};
+use one_ui::marquee_text::marquee_text;
 use remote_file_editor::{
-    ExternalEditorOpenRequest, RemoteMutationCallback, external_editor_menu_label,
-    external_editors_for_file, open_remote_file_editor, open_remote_file_external_editor,
+    ExternalEditorOpenRequest, OpenRemoteFileRequest, RemoteMutationCallback,
+    external_editor_menu_label, external_editors_for_file, open_remote_file_editor,
+    open_remote_file_external_editor, open_remote_file_with_default,
 };
 use remote_image_preview::{
     clipboard_upload_paths, image_format_for_path, open_remote_image_preview,
 };
 use rust_i18n::t;
 use sftp::{
-    DirectoryConflictPolicy, RemoteFileOperation, RusshSftpClient, ServerCopyItem, SftpClient,
-    TransferCancelled, TransferProgress, build_remote_file_command, calculate_directory_size,
-    remote_path_is_same_or_descendant,
+    DirectoryConflictPolicy, RemoteFileClient, RemoteFileOperation, RusshSftpClient,
+    ServerCopyItem, SharedRemoteFileClient, TransferCancelled, TransferProgress,
+    build_remote_file_command, calculate_directory_size, remote_path_is_same_or_descendant,
+};
+use sftp_transfer::{
+    self, SftpConnectionIdentity, SftpDeleteRemoteRequest, SftpRemoteDeleteEntry,
+    SftpTransferEvent, SftpTransferExecutor, SftpTransferId, SftpTransferOperation,
+    SftpTransferSnapshot, SftpTransferState, SftpUploadConnection, SftpUploadRequest,
+    UploadConflictResolver, delete_remote_task_key, download_task_key, upload_task_key,
 };
 use ssh::{ChannelEvent, SshChannel, SshSessionManager};
-use std::collections::{HashSet, VecDeque};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
+use terminal::ReportedWorkingDir;
 use tokio::sync::Mutex;
 
-actions!(terminal_file_manager, [PasteUpload]);
+actions!(terminal_file_manager, [PasteUpload, NavigateParent]);
 
 pub const FILE_MANAGER_CONTEXT: &str = "TerminalFileManager";
 
@@ -68,11 +89,14 @@ const SIZE_COLUMN_WIDTH: gpui::Pixels = px(72.);
 const MODIFIED_COLUMN_WIDTH: gpui::Pixels = px(70.);
 
 pub fn init_keybindings() -> Vec<KeyBinding> {
-    vec![KeyBinding::new(
-        file_manager_paste_shortcut(),
-        PasteUpload,
-        Some(FILE_MANAGER_CONTEXT),
-    )]
+    vec![
+        KeyBinding::new(
+            file_manager_paste_shortcut(),
+            PasteUpload,
+            Some(FILE_MANAGER_CONTEXT),
+        ),
+        KeyBinding::new("backspace", NavigateParent, Some(FILE_MANAGER_CONTEXT)),
+    ]
 }
 
 fn file_manager_paste_shortcut() -> &'static str {
@@ -83,28 +107,80 @@ fn file_manager_paste_shortcut() -> &'static str {
     }
 }
 
-// ── 传输相关类型 ──────────────────────────────────────────────
+fn upload_progress_state(state: &SftpTransferState) -> TransferProgressState {
+    match state {
+        SftpTransferState::Queued => TransferProgressState::Pending,
+        SftpTransferState::Running => TransferProgressState::Running,
+        SftpTransferState::Cancelling
+        | SftpTransferState::Succeeded
+        | SftpTransferState::Failed
+        | SftpTransferState::Cancelled => TransferProgressState::Cancelling,
+    }
+}
 
-/// 传输操作类型
+/// 能否作为远端文件浏览目标：SSH/SFTP 与 FTP 可以，数据库、Redis 之类不行。
+fn is_file_browsable_connection(connection: &StoredConnection) -> bool {
+    matches!(
+        connection.connection_type,
+        ConnectionType::SshSftp | ConnectionType::Ftp
+    )
+}
+
+/// 后台任务分组标题：只保留「连接名称 - IP」，同一连接的面板合并到同一分组。
+fn background_task_group_label(connection: &StoredConnection) -> SharedString {
+    let host = connection
+        .to_ssh_params()
+        .map(|params| params.host)
+        .ok()
+        .filter(|host| !host.trim().is_empty())
+        .or_else(|| {
+            // 独立 FTP 连接没有 SSH 参数，回退到 FTP 主机。
+            connection
+                .to_ftp_params()
+                .ok()
+                .map(|params| params.host)
+                .filter(|host| !host.trim().is_empty())
+        })
+        .unwrap_or_default();
+    if host.is_empty() {
+        connection.name.clone().into()
+    } else {
+        format!("{} - {}", connection.name, host).into()
+    }
+}
+
+fn local_progress_state(state: &TransferTaskState) -> TransferProgressState {
+    match state {
+        TransferTaskState::Pending => TransferProgressState::Pending,
+        TransferTaskState::Running => TransferProgressState::Running,
+        TransferTaskState::Completed | TransferTaskState::Failed | TransferTaskState::Cancelled => {
+            TransferProgressState::Cancelling
+        }
+    }
+}
+
 #[derive(Clone)]
+#[allow(dead_code)]
 enum TransferOperation {
-    Upload {
-        local_path: PathBuf,
-        remote_path: String,
-        is_dir: bool,
-    },
     Download {
         remote_path: String,
         local_path: PathBuf,
         is_dir: bool,
     },
-    Delete {
-        targets: Vec<DeleteTarget>,
-        remote_dir: String,
-    },
 }
 
-/// 传输任务状态
+/// 全局传输操作对应的提示方向（issue #199）。
+///
+/// 上传和下载都要在终态给即时反馈；远程删除是用户当场的主动操作，
+/// 面板内已有反馈，不再额外弹通知。
+fn global_transfer_action(operation: &SftpTransferOperation) -> Option<TransferAction> {
+    match operation {
+        SftpTransferOperation::Upload => Some(TransferAction::Upload),
+        SftpTransferOperation::Download => Some(TransferAction::Download),
+        SftpTransferOperation::DeleteRemote => None,
+    }
+}
+
 #[derive(Clone, PartialEq)]
 enum TransferTaskState {
     Pending,
@@ -114,17 +190,16 @@ enum TransferTaskState {
     Cancelled,
 }
 
-/// 跨线程共享的进度数据（原子操作，无需加锁）
 struct SharedProgress {
     transferred: AtomicU64,
     total: AtomicU64,
-    /// 存储 f64::to_bits() 的速度值
     speed: AtomicU64,
     cancelled: Arc<AtomicBool>,
     current_file: std::sync::RwLock<Option<String>>,
 }
 
 impl SharedProgress {
+    #[allow(dead_code)]
     fn new() -> Arc<Self> {
         Arc::new(Self {
             transferred: AtomicU64::new(0),
@@ -136,7 +211,6 @@ impl SharedProgress {
     }
 }
 
-/// 传输任务
 #[derive(Clone)]
 struct TransferTask {
     id: usize,
@@ -146,6 +220,44 @@ struct TransferTask {
     error: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+enum TransferCancelTarget {
+    Global(SftpTransferId),
+    Local(usize),
+}
+
+#[derive(Clone)]
+struct GlobalDeleteView {
+    remote_dir: String,
+}
+
+/// 传输终态提示的稳定通知类型（配合 `Notification::id1`）。
+///
+/// 同一连接可以同时开多路终端分屏，每路分屏的侧栏文件管理器面板都会收到
+/// 同一笔传输的终态事件；若各自用随机 id 弹提示，一次上传就会叠出多条
+/// 「上传完成」（issue #499）。用传输 id 作通知 id 后，重复 push 只会替换
+/// 上一条，最终每个窗口只留一条。
+struct TransferFinishNotification;
+
+#[derive(Clone, Copy)]
+enum TransferProgressState {
+    Pending,
+    Running,
+    Cancelling,
+}
+
+struct TransferProgressView {
+    icon: IconName,
+    label: String,
+    transferred: u64,
+    total: u64,
+    speed: f64,
+    current_file: Option<String>,
+    state: TransferProgressState,
+    pending_count: usize,
+    cancel_target: TransferCancelTarget,
+}
+
 #[derive(Clone)]
 struct PendingUpload {
     name: String,
@@ -153,6 +265,61 @@ struct PendingUpload {
     remote_path: String,
     is_dir: bool,
     has_conflict: bool,
+    directory_conflict_policy: DirectoryConflictPolicy,
+}
+
+#[derive(Clone)]
+struct UploadConflictSession {
+    connection_generation: u64,
+    resolver: Rc<RefCell<UploadConflictResolver<PendingUpload>>>,
+    existing_names: Rc<RefCell<HashSet<String>>>,
+}
+
+struct UploadPreparation {
+    paths: Vec<PathBuf>,
+    remote_dir: String,
+    connection_generation: u64,
+}
+
+struct CompletedUploadPreparation {
+    request: UploadPreparation,
+    remote_names: Result<HashSet<String>, String>,
+}
+
+struct UploadPreparationTask {
+    request: UploadPreparation,
+    client: SharedRemoteFileClient,
+    view: Entity<FileManagerPanel>,
+}
+
+struct UploadConflictDialog {
+    connection_generation: u64,
+    pending_uploads: Vec<PendingUpload>,
+    existing_names: HashSet<String>,
+}
+
+fn build_pending_uploads(
+    paths: Vec<PathBuf>,
+    remote_dir: &str,
+    existing_names: Option<&HashSet<String>>,
+) -> Vec<PendingUpload> {
+    paths
+        .into_iter()
+        .map(|path| {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default();
+            PendingUpload {
+                remote_path: join_remote_path(remote_dir, &name),
+                is_dir: path.is_dir(),
+                local_path: path,
+                has_conflict: existing_names.is_some_and(|names| names.contains(&name)),
+                name,
+                directory_conflict_policy: DirectoryConflictPolicy::Merge,
+            }
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,10 +336,9 @@ struct DownloadTarget {
     is_dir: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 struct ActiveExtract {
-    name: String,
-    path: String,
+    background_task: BackgroundTaskHandle,
 }
 
 struct RemoteCommandOutput {
@@ -181,7 +347,6 @@ struct RemoteCommandOutput {
     exit_status: u32,
 }
 
-/// 传输队列（单任务串行执行）
 struct TransferQueue {
     tasks: Vec<TransferTask>,
     pending: VecDeque<usize>,
@@ -208,34 +373,49 @@ impl TransferQueue {
             .count()
     }
 
+    #[allow(dead_code)]
     fn enqueue(&mut self, task: TransferTask) {
         self.pending.push_back(task.id);
         self.tasks.push(task);
     }
 
-    /// 取出下一个可执行的任务（串行：仅当没有 Running 时才启动）
+    fn take_cancelled_pending(&mut self) -> Vec<TransferTask> {
+        let mut retained = VecDeque::with_capacity(self.pending.len());
+        let mut cancelled = Vec::new();
+        while let Some(task_id) = self.pending.pop_front() {
+            let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) else {
+                continue;
+            };
+            if task.state == TransferTaskState::Pending
+                && task.shared_progress.cancelled.load(Ordering::Relaxed)
+            {
+                task.state = TransferTaskState::Cancelled;
+                task.error = None;
+                cancelled.push(task.clone());
+            } else if task.state == TransferTaskState::Pending {
+                retained.push_back(task_id);
+            }
+        }
+        self.pending = retained;
+        cancelled
+    }
+
     fn next_startable(&mut self) -> Option<TransferTask> {
         if self.running_count() > 0 {
             return None;
         }
-
         while let Some(task_id) = self.pending.pop_front() {
-            let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) else {
+            let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) else {
                 continue;
             };
-
-            if task.state != TransferTaskState::Pending {
-                continue;
+            if task.state == TransferTaskState::Pending {
+                task.state = TransferTaskState::Running;
+                return Some(task.clone());
             }
-
-            task.state = TransferTaskState::Running;
-            return Some(task.clone());
         }
-
         None
     }
 
-    /// 获取当前活跃任务（用于进度显示）
     fn active_task(&self) -> Option<&TransferTask> {
         self.tasks
             .iter()
@@ -247,11 +427,10 @@ impl TransferQueue {
             })
     }
 
-    /// 排队中的任务数（不含正在执行的）
     fn pending_count(&self) -> usize {
         self.tasks
             .iter()
-            .filter(|t| t.state == TransferTaskState::Pending)
+            .filter(|task| task.state == TransferTaskState::Pending)
             .count()
     }
 }
@@ -283,6 +462,60 @@ struct NavigationRecoveryPlan {
     fallback_path: String,
 }
 
+/// 读目录失败后允许自动回退的次数上限。
+///
+/// 会话断开时每次 `list_dir` 都会立刻失败；若失败后无条件「回退 + 刷新」，就会
+/// 形成「失败 → 回退 → 刷新 → 失败」的无限循环（issue #534：3 分钟 2000 万条
+/// 错误日志、一晚 214 GB）。额度用完后必须停下等用户点重试。
+const NAVIGATION_RECOVERY_MAX_ATTEMPTS: u32 = 2;
+
+/// 同一条「读目录失败」通知的最短间隔。
+const NAVIGATION_FAILURE_NOTICE_WINDOW: Duration = Duration::from_secs(8);
+
+/// 自动回退的额度与已尝试路径。
+///
+/// 两个维度都要记：只数次数挡不住 A → B → A 的历史回退环路，只记路径又挡不住
+/// 无限次数的来回刷新。任何一次成功列出目录或用户主动导航都会 `reset`。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct NavigationRecovery {
+    attempts: u32,
+    tried_paths: Vec<String>,
+}
+
+impl NavigationRecovery {
+    fn reset(&mut self) {
+        self.attempts = 0;
+        self.tried_paths.clear();
+    }
+
+    /// 规划一次自动回退；`None` 表示必须停下等用户（额度用尽或没有新路径）。
+    fn next_fallback(
+        &mut self,
+        failed_path: &str,
+        working_dir: Option<&str>,
+        history: &[String],
+        history_index: usize,
+    ) -> Option<String> {
+        if self.attempts >= NAVIGATION_RECOVERY_MAX_ATTEMPTS {
+            return None;
+        }
+
+        let plan = build_navigation_recovery_plan(failed_path, working_dir, history, history_index);
+        if plan.fallback_path == failed_path
+            || self
+                .tried_paths
+                .iter()
+                .any(|path| path == &plan.fallback_path)
+        {
+            return None;
+        }
+
+        self.attempts += 1;
+        self.tried_paths.push(plan.fallback_path.clone());
+        Some(plan.fallback_path)
+    }
+}
+
 fn build_retry_reset_plan(current_path: &str, working_dir: Option<String>) -> RetryResetPlan {
     RetryResetPlan {
         next_state: ConnectionState::Idle,
@@ -309,6 +542,75 @@ fn build_navigation_recovery_plan(
         .unwrap_or_else(|| "/".to_string());
 
     NavigationRecoveryPlan { fallback_path }
+}
+
+/// 一条 OSC 7 上报相对于当前远程文件会话的归属判定。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ReportedHostDecision {
+    /// 首次拿到主机名：把它当作本会话所在机器，路径可用。
+    LearnSessionHost(String),
+    /// 与本会话机器同名（或上报方没给主机名），路径可用。
+    SameSessionHost,
+    /// 上报来自另一台机器：多跳会话（堡垒机里再 `ssh`）已切走，路径不可用。
+    ForeignHost(String),
+}
+
+/// 判断一条 OSC 7 上报是否属于当前远程文件会话。
+///
+/// 只与**本会话历次上报之间**比较，而不是与连接配置里的 host 比较：
+/// 用 IP 连接的机器对自身的称呼可能是 hostname，拿配置值硬比会把正常的
+/// 同机跟随全部误判成跨主机。会话内同一个 shell 对自身的称呼是稳定的，
+/// 所以出现不同主机名就意味着 shell 换了机器。
+fn classify_reported_host(
+    session_host: Option<&str>,
+    reported: &ReportedWorkingDir,
+) -> ReportedHostDecision {
+    let Some(host) = reported.host.as_deref() else {
+        return ReportedHostDecision::SameSessionHost;
+    };
+    match session_host {
+        None => ReportedHostDecision::LearnSessionHost(host.to_string()),
+        Some(known) if known.eq_ignore_ascii_case(host) => ReportedHostDecision::SameSessionHost,
+        Some(_) => ReportedHostDecision::ForeignHost(host.to_string()),
+    }
+}
+
+/// 跨主机跟踪状态：本会话主机基线 + 最近一次被拒收的外来主机。
+///
+/// 独立成纯状态对象，使"学习基线 / 同机跟随 / 跨主机拒收 / 回到本机复位"
+/// 四条路径都能直接单测，不依赖 GPUI 上下文。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ReportedHostTracker {
+    /// 本会话首次上报的主机名
+    session_host: Option<String>,
+    /// 最近一次被拒收的外来主机名（`None` 表示当前上报属于本会话）
+    foreign_host: Option<String>,
+}
+
+impl ReportedHostTracker {
+    /// 记录一次上报；返回该上报的路径能否用于当前远程文件会话。
+    fn observe(&mut self, reported: &ReportedWorkingDir) -> bool {
+        match classify_reported_host(self.session_host.as_deref(), reported) {
+            ReportedHostDecision::LearnSessionHost(host) => {
+                self.session_host = Some(host);
+                self.foreign_host = None;
+                true
+            }
+            ReportedHostDecision::SameSessionHost => {
+                self.foreign_host = None;
+                true
+            }
+            ReportedHostDecision::ForeignHost(host) => {
+                self.foreign_host = Some(host);
+                false
+            }
+        }
+    }
+
+    /// 是否处于"终端在别的机器上"的状态。
+    fn is_foreign(&self) -> bool {
+        self.foreign_host.is_some()
+    }
 }
 
 fn clear_remote_listing_state<T>(
@@ -416,6 +718,31 @@ struct RemoteClipboardEntry {
     size: u64,
 }
 
+/// 面板内拖拽的条目（issue #320：把文件/目录拖到目录行上即移动）。
+#[derive(Clone, Debug)]
+struct FileManagerDrag {
+    name: String,
+    source_path: String,
+    is_dir: bool,
+    size: u64,
+}
+
+impl Render for FileManagerDrag {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("file-manager-drag-ghost")
+            .cursor_grab()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(cx.theme().background)
+            .border_1()
+            .border_color(cx.theme().border)
+            .text_sm()
+            .child(self.name.clone())
+    }
+}
+
 #[derive(Clone, Debug)]
 struct RemoteFileClipboard {
     kind: RemoteClipboardKind,
@@ -429,6 +756,19 @@ fn can_paste_remote_file_clipboard(
     is_connected && clipboard.is_some_and(|clipboard| !clipboard.entries.is_empty())
 }
 
+/// 开关类工具栏图标的颜色。
+///
+/// 开关状态此前只用 `bg(hover)` 标出来，而 `hover` 本身就是「鼠标悬停」的颜色，
+/// 图标又始终是次要前景色：开着和关着几乎长得一样（issue #359）。开启时改用
+/// 强调色，关闭时退回次要前景色，用户扫一眼就能分辨。
+fn toggle_icon_color(enabled: bool, colors: &TerminalColors) -> Hsla {
+    if enabled {
+        colors.accent
+    } else {
+        colors.muted_foreground
+    }
+}
+
 /// 文件管理器面板事件
 #[derive(Clone, Debug)]
 pub enum FileManagerPanelEvent {
@@ -436,10 +776,14 @@ pub enum FileManagerPanelEvent {
     Close,
     /// 请求宿主把面板移动到指定位置
     MoveTo(SidebarPlacement),
+    /// 在独立页签中打开当前连接的 SFTP 文件管理器
+    OpenSftp(StoredConnection),
     /// 在终端中 cd 到指定路径
     CdToTerminal(String),
     /// 请求将终端当前工作目录同步到文件管理器
     SyncWorkingDir,
+    /// 切换“自动跟随终端工作目录”开关（宿主负责持久化并回写视觉态）
+    ToggleFollowTerminalCwd,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -600,14 +944,7 @@ fn format_speed(bytes_per_sec: f64) -> String {
     }
 }
 
-/// 拼接远程路径
-fn join_remote_path(base: &str, name: &str) -> String {
-    if base == "/" {
-        format!("/{}", name)
-    } else {
-        format!("{}/{}", base, name)
-    }
-}
+// 远程路径拼接与归一化见 `super::remote_path`（`join_remote_path` 已在文件头部引入）。
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ArchiveKind {
@@ -738,12 +1075,82 @@ fn should_apply_directory_result(current_path: &str, listed_path: &str) -> bool 
     current_path == listed_path
 }
 
+/// 一次读目录失败是否该归因于「跟随终端目录」。
+///
+/// 条件是这个目录本来就是终端上报、面板才去切过去的：只有这种失败才值得
+/// 停用跟随；用户自己点进去的目录失败仍走原来的回退逻辑。
+fn should_suspend_follow(current_path: &str, follow_target: Option<&str>) -> bool {
+    follow_target.is_some_and(|target| target == current_path)
+}
+
+fn is_current_generation(current: u64, expected: u64) -> bool {
+    current == expected
+}
+
 fn should_refresh_after_upload(current_path: &str, remote_path: &str) -> bool {
     current_path == remote_path_parent(remote_path)
 }
 
+fn transfer_progress_display_label(label: String, current_file: Option<String>) -> String {
+    current_file
+        .map(|current_file| format!("{label} - {current_file}"))
+        .unwrap_or(label)
+}
+
+async fn load_upload_remote_names(
+    client: SharedRemoteFileClient,
+    remote_dir: String,
+) -> Result<HashSet<String>, String> {
+    let mut client = client.lock().await;
+    let entries = client.list_dir(&remote_dir).await.map_err(|error| {
+        tracing::error!("读取远程目录失败: {}", error);
+        t!("FileManager.read_dir_failed", error = error).to_string()
+    })?;
+    Ok(entries
+        .into_iter()
+        .filter(|entry| entry.name != "." && entry.name != "..")
+        .map(|entry| entry.name)
+        .collect())
+}
+
+fn spawn_upload_preparation(
+    task: UploadPreparationTask,
+    window: &mut Window,
+    cx: &mut Context<FileManagerPanel>,
+) {
+    let list_task = Tokio::spawn(
+        cx,
+        load_upload_remote_names(task.client, task.request.remote_dir.clone()),
+    );
+    window
+        .spawn(cx, async move |cx| {
+            let remote_names = match list_task.await {
+                Ok(remote_names) => remote_names,
+                Err(error) => {
+                    tracing::error!("远程目录检查任务失败: {}", error);
+                    Err(t!("FileManager.read_dir_failed", error = error).to_string())
+                }
+            };
+            let completed = CompletedUploadPreparation {
+                request: task.request,
+                remote_names,
+            };
+            let _ = task.view.update_in(cx, |this, window, cx| {
+                this.handle_upload_preparation(completed, window, cx);
+            });
+        })
+        .detach();
+}
+
 fn should_refresh_after_delete(current_path: &str, remote_dir: &str) -> bool {
     current_path == remote_dir
+}
+
+fn remote_delete_display_name(targets: &[DeleteTarget]) -> String {
+    match targets {
+        [target] => target.name.clone(),
+        _ => t!("FileManager.delete_n_items", count = targets.len()).to_string(),
+    }
 }
 
 fn is_valid_entry_name(name: &str) -> bool {
@@ -759,11 +1166,10 @@ fn breadcrumb_item(label: impl Into<SharedString>) -> BreadcrumbItem {
     const BREADCRUMB_ITEM_MAX_WIDTH: f32 = 180.;
 
     BreadcrumbItem::new(label)
-        .flex_shrink()
+        .flex_shrink_1()
         .min_w(px(0.))
         .max_w(px(BREADCRUMB_ITEM_MAX_WIDTH))
-        .overflow_hidden()
-        .text_ellipsis()
+        .truncate()
 }
 
 /// 判断传输错误是否为取消
@@ -806,33 +1212,75 @@ fn generate_unique_name(original_name: &str, existing_names: &HashSet<String>) -
     }
 }
 
-fn rename_conflicting_uploads(
-    mut uploads: Vec<PendingUpload>,
-    existing_names: HashSet<String>,
+fn upload_conflict_prompt_labels(position: (usize, usize)) -> FileConflictPromptLabels {
+    FileConflictPromptLabels {
+        exists: t!("Conflict.item_exists").to_string().into(),
+        progress: t!(
+            "Conflict.progress",
+            current = position.0,
+            total = position.1
+        )
+        .to_string()
+        .into(),
+        choose_action: t!("Conflict.choose_action").to_string().into(),
+        apply_all: t!("Conflict.apply_all").to_string().into(),
+        skip: t!("Conflict.skip").to_string().into(),
+        keep_both: t!("Conflict.keep_both").to_string().into(),
+        merge: t!("Conflict.merge").to_string().into(),
+        overwrite: t!("Conflict.overwrite").to_string().into(),
+        difference_hint: t!("Conflict.difference_hint").to_string().into(),
+        overwrite_warning_title: t!("Conflict.overwrite_warning_title").to_string().into(),
+        overwrite_warning: t!("Conflict.overwrite_warning").to_string().into(),
+        overwrite_warning_apply_all: t!("Conflict.overwrite_warning_apply_all")
+            .to_string()
+            .into(),
+        overwrite_confirm: t!("Conflict.overwrite_confirm").to_string().into(),
+        cancel: t!("Common.cancel").to_string().into(),
+    }
+}
+
+fn resolve_upload_conflicts(
+    session: &UploadConflictSession,
+    decision: (FileConflictChoice, bool),
 ) -> Vec<PendingUpload> {
-    let mut used_names = existing_names;
+    let (choice, apply_all) = decision;
+    let mut existing_names = session.existing_names.borrow_mut();
+    let mut resolver = session.resolver.borrow_mut();
+    resolver.resolve_current(
+        apply_all,
+        |current, candidate| current.is_dir == candidate.is_dir,
+        |upload| resolve_upload_conflict(upload, choice, &mut existing_names),
+    );
+    resolver.take_ready().unwrap_or_default()
+}
 
-    for upload in &mut uploads {
-        if upload.has_conflict {
-            let new_name = generate_unique_name(&upload.name, &used_names);
-            used_names.insert(new_name.clone());
-
-            let dir_part = if let Some(slash_pos) = upload.remote_path.rfind('/') {
-                Some(upload.remote_path[..=slash_pos].to_string())
-            } else {
-                None
-            };
-
-            upload.remote_path = if let Some(dir) = dir_part {
-                format!("{}{}", dir, new_name)
-            } else {
-                new_name.clone()
-            };
+fn resolve_upload_conflict(
+    mut upload: PendingUpload,
+    choice: FileConflictChoice,
+    existing_names: &mut HashSet<String>,
+) -> Option<PendingUpload> {
+    match choice {
+        FileConflictChoice::Skip => None,
+        FileConflictChoice::KeepBoth => {
+            let new_name = generate_unique_name(&upload.name, existing_names);
+            existing_names.insert(new_name.clone());
+            upload.remote_path =
+                join_remote_path(&remote_path_parent(&upload.remote_path), &new_name);
             upload.name = new_name;
+            upload.has_conflict = false;
+            Some(upload)
+        }
+        FileConflictChoice::Merge => {
+            upload.directory_conflict_policy = DirectoryConflictPolicy::Merge;
+            Some(upload)
+        }
+        FileConflictChoice::Overwrite => {
+            if upload.is_dir {
+                upload.directory_conflict_policy = DirectoryConflictPolicy::Replace;
+            }
+            Some(upload)
         }
     }
-
-    uploads
 }
 
 fn delete_targets_for_selection(
@@ -872,6 +1320,10 @@ fn download_targets_for_selection(
         .filter_map(|filtered_ix| {
             let real_ix = *filtered_indices.get(filtered_ix)?;
             let item = items.get(real_ix)?;
+            // 下载目标要拼成本地路径：用本机校验拦掉 Windows 盘符形态。
+            if !sftp::is_valid_local_file_name(&item.name) {
+                return None;
+            }
             Some(DownloadTarget {
                 name: item.name.clone(),
                 path: join_remote_path(current_path, &item.name),
@@ -905,6 +1357,11 @@ fn clipboard_entries_for_selection(
         .collect()
 }
 
+/// 拖到自身所在目录时无需移动（issue #320）。
+fn drag_move_has_no_effect(source_path: &str, target_dir: &str, name: &str) -> bool {
+    join_remote_path(target_dir, name) == source_path
+}
+
 fn should_use_context_selection(selected_indices: &HashSet<usize>, filtered_ix: usize) -> bool {
     selected_indices.contains(&filtered_ix) && selected_indices.len() > 1
 }
@@ -924,77 +1381,6 @@ fn delete_target_preview(targets: &[DeleteTarget]) -> String {
     }
 
     lines.join("\n")
-}
-
-fn update_delete_progress(progress: &SharedProgress, name: &str, transferred: u64, total: u64) {
-    if let Ok(mut guard) = progress.current_file.write() {
-        *guard = Some(name.to_string());
-    }
-    progress.total.store(total, Ordering::Relaxed);
-    progress.transferred.store(transferred, Ordering::Relaxed);
-}
-
-async fn delete_remote_target(
-    client: &mut RusshSftpClient,
-    target: &DeleteTarget,
-    cancelled: Arc<AtomicBool>,
-    progress: Arc<SharedProgress>,
-) -> anyhow::Result<()> {
-    if target.is_dir {
-        let callback_progress = progress;
-        client
-            .delete_recursive(
-                &target.path,
-                cancelled,
-                Box::new(move |progress: TransferProgress| {
-                    callback_progress
-                        .transferred
-                        .store(progress.transferred, Ordering::Relaxed);
-                    callback_progress
-                        .total
-                        .store(progress.total, Ordering::Relaxed);
-                    if let Some(file) = progress.current_file {
-                        if let Ok(mut guard) = callback_progress.current_file.write() {
-                            *guard = Some(file);
-                        }
-                    }
-                }),
-            )
-            .await
-    } else {
-        client.delete(&target.path, false).await
-    }
-}
-
-async fn delete_targets_with_progress(
-    client: Arc<Mutex<RusshSftpClient>>,
-    targets: Vec<DeleteTarget>,
-    progress: Arc<SharedProgress>,
-) -> anyhow::Result<()> {
-    let cancelled = progress.cancelled.clone();
-    let total = targets.len() as u64;
-    let mut client = client.lock().await;
-    let mut errors = Vec::new();
-
-    for (index, target) in targets.iter().enumerate() {
-        if cancelled.load(Ordering::Relaxed) {
-            return Err(anyhow::Error::new(TransferCancelled));
-        }
-
-        update_delete_progress(&progress, &target.name, index as u64, total);
-        match delete_remote_target(&mut client, target, cancelled.clone(), progress.clone()).await {
-            Ok(()) => {}
-            Err(error) if is_transfer_cancelled(&error) => return Err(error),
-            Err(error) => errors.push(format!("{}: {}", target.name, error)),
-        }
-        update_delete_progress(&progress, &target.name, (index + 1) as u64, total);
-    }
-
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!("{}", errors.join("; ")))
-    }
 }
 
 async fn exec_remote_command(
@@ -1036,7 +1422,10 @@ async fn exec_remote_command_output(
                 let _ = channel.close().await;
                 anyhow::bail!("remote command failed with signal {signal_name}: {error_message}");
             }
-            ChannelEvent::Eof | ChannelEvent::Close => break,
+            // RFC 4254: EOF only ends the data stream; the exit status
+            // arrives after it, so keep reading until the channel closes.
+            ChannelEvent::Eof => continue,
+            ChannelEvent::Close => break,
         }
     }
 
@@ -1071,10 +1460,18 @@ async fn remote_extract_has_conflict(
 
 /// 终端侧边栏文件管理器面板
 pub struct FileManagerPanel {
+    /// 当前 SSH 连接，用于在独立页签中打开同一连接的 SFTP 视图
+    stored_connection: StoredConnection,
     /// 共享 SSH 会话管理器
     session_manager: Arc<SshSessionManager>,
+    /// 远程文件协议为 FTP 时的独立 FTP 连接配置；`None` 表示走 SFTP（借 SSH 会话）。
+    ///
+    /// FTP 与 SSH 会话完全解耦：独立建连、独立报错，SSH 连接失败不影响 FTP 面板。
+    ftp_config: Option<FtpConnectConfig>,
     /// SFTP 客户端（浏览用）
-    sftp_client: Option<Arc<Mutex<RusshSftpClient>>>,
+    sftp_client: Option<SharedRemoteFileClient>,
+    /// 浏览连接代次；新连接或重试会使旧连接 future 的结果失效。
+    connection_generation: u64,
     /// 连接状态
     connection_state: ConnectionState,
     /// 当前远程路径
@@ -1093,6 +1490,8 @@ pub struct FileManagerPanel {
     sort_order: SortOrder,
     /// 是否显示隐藏文件
     show_hidden: bool,
+    /// 是否自动跟随终端工作目录（视觉态由宿主同步，持久化在应用设置）
+    follow_terminal_cwd: bool,
     /// 搜索输入框
     search_input: Entity<InputState>,
     /// 路径输入框
@@ -1111,6 +1510,17 @@ pub struct FileManagerPanel {
     focus_handle: FocusHandle,
     /// 是否正在加载目录
     loading: bool,
+    /// 读目录失败后的自动回退额度
+    navigation_recovery: NavigationRecovery,
+
+    /// 最近一次由「跟随终端目录」发起的导航目标。
+    ///
+    /// 终端里的路径属于远端真实文件系统，而受限会话（堡垒机文件管理根目录）
+    /// 只暴露一小块，两者经常对不上。记住是谁发起的导航，失败时才能判断
+    /// 该不该自动停用跟随，而不是每 cd 一次弹一次错误。
+    follow_navigation_target: Option<String>,
+    /// 读目录失败通知的节流（同一条错误短时间内只弹一次）
+    navigation_failure_notice: NotificationThrottle,
     /// 文件复制/剪切缓冲区
     file_clipboard: Option<RemoteFileClipboard>,
     favorite_paths: Vec<String>,
@@ -1124,21 +1534,47 @@ pub struct FileManagerPanel {
     _subscriptions: Vec<gpui::Subscription>,
 
     // ── 传输相关字段 ──
-    /// 独立的传输 SFTP 连接（懒创建）
-    transfer_client: Option<Arc<Mutex<RusshSftpClient>>>,
-    /// 传输队列
+    /// 全局 SFTP 传输执行器，任务生命周期不依赖面板。
+    global_executor: Entity<SftpTransferExecutor>,
+    /// 当前连接在全局传输执行器中的稳定身份。
+    upload_connection_identity: SftpConnectionIdentity,
+    background_task_group: SharedString,
+    /// 面板提交的、尚未终结的全局远程删除。
+    pending_global_deletes: HashMap<SftpTransferId, GlobalDeleteView>,
+    transfer_client: Option<SharedRemoteFileClient>,
+    transfer_connecting: bool,
+    transfer_generation: u64,
     transfer_queue: TransferQueue,
-    /// 下一个任务 ID
+    #[allow(dead_code)]
     next_task_id: usize,
-    /// 进度刷新定时器
     progress_refresh_task: Option<gpui::Task<()>>,
     active_extract: Option<ActiveExtract>,
+    /// 仅测试注入；记录远程目录刷新次数。
+    #[cfg(test)]
+    test_refresh_count: Arc<AtomicU64>,
     /// 终端当前工作目录缓存，用于首次连接和导航失败恢复
     working_dir_hint: Option<String>,
+    /// 终端上报主机跟踪：判定 OSC 7 上报是否属于当前远程文件会话
+    reported_host_tracker: ReportedHostTracker,
+    /// 面板初始绑定的终端连接 id。
+    ///
+    /// 与 `stored_connection.id` 不一致时，说明用户已把浏览目标切到了另一台
+    /// 主机：此时终端上报的 OSC 7 属于终端那台机器，与本面板无关。
+    terminal_connection_id: Option<i64>,
+    /// 终端那条共享会话。
+    ///
+    /// 面板切到其他目标时会新建独立会话；靠指针身份区分"切走时该断开的自有
+    /// 会话"与"绝不能动的终端共享会话"（终端、SFTP、监控面板共用同一条）。
+    terminal_session_manager: Arc<SshSessionManager>,
     /// 终端主题配色，用于嵌入侧边栏时保持和终端一致
     colors: TerminalColors,
     /// 宿主工具面板当前所在位置
     frame_placement: SidebarPlacement,
+    /// 构造时记下的宿主窗口，用于在传输回调里补发终态通知（issue #199）。
+    ///
+    /// 传输完成发生在 `cx.spawn` / 订阅回调里，那里只有 `cx`、拿不到 `&mut Window`，
+    /// 而 `push_notification` 需要窗口，所以退回到记下的句柄。
+    window_handle: AnyWindowHandle,
 }
 
 impl FileManagerPanel {
@@ -1162,8 +1598,17 @@ impl FileManagerPanel {
             InputState::new(window, cx).placeholder(t!("FileManager.favorite_edit_placeholder"))
         });
         let favorite_connection_id = stored_connection.id;
+        let terminal_connection_id = stored_connection.id;
+        let terminal_session_manager = session_manager.clone();
         let favorite_connection_key = sftp_favorite_connection_key(&stored_connection);
         let favorite_paths = Self::load_favorite_paths(&favorite_connection_key, cx);
+        let global_executor = sftp_transfer::global(cx);
+        let upload_connection_identity = SftpConnectionIdentity::from_stored(&stored_connection)
+            .unwrap_or_else(|| {
+                global_executor.update(cx, |executor, _| executor.allocate_runtime_connection())
+            });
+        let background_task_group = background_task_group_label(&stored_connection);
+        let ftp_config = sftp_transfer::ftp_connect_config_from_stored(&stored_connection);
 
         let mut subscriptions = Vec::new();
         subscriptions.push(
@@ -1207,10 +1652,19 @@ impl FileManagerPanel {
                 }
             },
         ));
+        subscriptions.push(cx.subscribe(
+            &global_executor,
+            |this, executor, event: &SftpTransferEvent, cx| {
+                this.handle_global_transfer_event(&executor, event, cx);
+            },
+        ));
 
         Self {
+            stored_connection,
             session_manager,
+            ftp_config,
             sftp_client: None,
+            connection_generation: 0,
             connection_state: ConnectionState::Idle,
             current_path: "/".to_string(),
             items: Vec::new(),
@@ -1220,6 +1674,7 @@ impl FileManagerPanel {
             sort_column: SortColumn::Name,
             sort_order: SortOrder::Ascending,
             show_hidden: false,
+            follow_terminal_cwd: true,
             search_input,
             path_input,
             search_query: String::new(),
@@ -1229,6 +1684,9 @@ impl FileManagerPanel {
             scroll_handle: UniformListScrollHandle::new(),
             focus_handle,
             loading: false,
+            navigation_recovery: NavigationRecovery::default(),
+            follow_navigation_target: None,
+            navigation_failure_notice: NotificationThrottle::new(NAVIGATION_FAILURE_NOTICE_WINDOW),
             file_clipboard: None,
             favorite_paths,
             favorite_connection_id,
@@ -1238,31 +1696,38 @@ impl FileManagerPanel {
             favorite_edit_input,
             favorite_editing_path: None,
             _subscriptions: subscriptions,
+            global_executor,
+            upload_connection_identity,
+            background_task_group,
+            pending_global_deletes: HashMap::new(),
             transfer_client: None,
+            transfer_connecting: false,
+            transfer_generation: 0,
             transfer_queue: TransferQueue::new(),
             next_task_id: 0,
             progress_refresh_task: None,
             active_extract: None,
+            #[cfg(test)]
+            test_refresh_count: Arc::new(AtomicU64::new(0)),
             working_dir_hint: None,
+            reported_host_tracker: ReportedHostTracker::default(),
+            terminal_connection_id,
+            terminal_session_manager,
             colors,
             frame_placement: SidebarPlacement::Right,
+            window_handle: window.window_handle(),
         }
     }
 
-    pub fn menu_style(&self) -> LocalMenuStyle {
-        LocalMenuStyle {
-            background: self.colors.background,
-            foreground: self.colors.foreground,
-            muted_foreground: self.colors.muted_foreground,
-            border: self.colors.border,
-            accent: self.colors.muted,
-            accent_foreground: self.colors.foreground,
-            radius: px(8.0),
-        }
-    }
     pub fn set_colors(&mut self, colors: TerminalColors, cx: &mut Context<Self>) {
         self.colors = colors;
         cx.notify();
+    }
+
+    /// 设置测试用刷新计数句柄。仅供同文件实体测试注入，不参与生产行为。
+    #[cfg(test)]
+    pub(crate) fn set_test_refresh_count(&mut self, count: Arc<AtomicU64>) {
+        self.test_refresh_count = count;
     }
 
     pub fn set_frame_placement(&mut self, placement: SidebarPlacement, cx: &mut Context<Self>) {
@@ -1275,28 +1740,56 @@ impl FileManagerPanel {
 
     // ── 连接管理 ──────────────────────────────────────────────
 
-    /// 建立 SFTP 连接
+    /// 传输请求的连接来源：FTP 协议走独立 FTP 连接，否则借共享 SSH 会话。
+    fn upload_connection_source(&self) -> SftpUploadConnection {
+        SftpUploadConnection::for_endpoint(self.ftp_config.as_ref(), self.session_manager.clone())
+    }
+
+    /// 建立远程文件连接
+    ///
+    /// FTP 协议：独立建连（不依赖 SSH 会话，SSH 失败不影响本面板）。
+    /// SFTP 协议：借共享 SSH 会话建立 SFTP 通道。
     pub fn connect(&mut self, cx: &mut Context<Self>) {
         if self.connection_state == ConnectionState::Connecting {
             return;
         }
 
+        self.connection_generation = self.connection_generation.wrapping_add(1);
+        let connection_generation = self.connection_generation;
         self.connection_state = ConnectionState::Connecting;
         cx.notify();
 
         let initial_dir = self.working_dir_hint.clone();
         let session_manager = self.session_manager.clone();
+        let ftp_config = self.ftp_config.clone();
         let task = Tokio::spawn(cx, async move {
-            let shared_client = session_manager.client().await?;
-            let mut client = RusshSftpClient::connect_with_client(shared_client).await?;
-            // 优先使用终端当前工作目录，否则回退到 realpath(".")
-            let real_path = if let Some(dir) = initial_dir {
-                dir
-            } else {
-                client
-                    .realpath(".")
-                    .await
-                    .unwrap_or_else(|_| "/".to_string())
+            // FTP 独立建连：终端工作目录（working_dir_hint 来自 SSH 会话）对 FTP 无意义，
+            // 初始路径使用服务器登录目录。
+            let (client, real_path) = match ftp_config {
+                Some(config) => {
+                    let mut client: Box<dyn RemoteFileClient> =
+                        Box::new(FtpClient::connect(config).await?);
+                    let real_path = client
+                        .realpath(".")
+                        .await
+                        .unwrap_or_else(|_| "/".to_string());
+                    (client, real_path)
+                }
+                None => {
+                    let shared_client = session_manager.client().await?;
+                    let mut client: Box<dyn RemoteFileClient> =
+                        Box::new(RusshSftpClient::connect_with_client(shared_client).await?);
+                    // 优先使用终端当前工作目录，否则回退到 realpath(".")
+                    let real_path = if let Some(dir) = initial_dir {
+                        dir
+                    } else {
+                        client
+                            .realpath(".")
+                            .await
+                            .unwrap_or_else(|_| "/".to_string())
+                    };
+                    (client, real_path)
+                }
             };
             Ok::<_, anyhow::Error>((client, real_path))
         });
@@ -1304,8 +1797,13 @@ impl FileManagerPanel {
         cx.spawn(async move |this, cx| match task.await {
             Ok(Ok((client, real_path))) => {
                 let _ = this.update(cx, |this, cx| {
-                    this.sftp_client = Some(Arc::new(Mutex::new(client)));
+                    if this.connection_generation != connection_generation {
+                        return;
+                    }
+                    this.sftp_client = Some(Arc::new(Mutex::new(Box::new(client))));
                     this.connection_state = ConnectionState::Connected;
+                    this.navigation_recovery.reset();
+                    let real_path = normalize_remote_path(&real_path);
                     this.current_path = real_path.clone();
                     this.working_dir_hint = Some(real_path.clone());
                     this.history = vec![real_path];
@@ -1315,6 +1813,9 @@ impl FileManagerPanel {
             }
             Ok(Err(e)) => {
                 let _ = this.update(cx, |this, cx| {
+                    if this.connection_generation != connection_generation {
+                        return;
+                    }
                     this.connection_state = ConnectionState::Error(format!(
                         "{}: {}",
                         t!("FileManager.connect_failed"),
@@ -1325,6 +1826,9 @@ impl FileManagerPanel {
             }
             Err(e) => {
                 let _ = this.update(cx, |this, cx| {
+                    if this.connection_generation != connection_generation {
+                        return;
+                    }
                     this.connection_state = ConnectionState::Error(format!(
                         "{}: {}",
                         t!("FileManager.connect_failed"),
@@ -1345,10 +1849,14 @@ impl FileManagerPanel {
     }
 
     fn apply_retry_reset_plan(&mut self, plan: RetryResetPlan) {
+        self.navigation_recovery.reset();
         self.connection_state = plan.next_state;
         self.working_dir_hint = plan.initial_working_dir;
         self.sftp_client = None;
+        self.connection_generation = self.connection_generation.wrapping_add(1);
         self.transfer_client = None;
+        self.transfer_connecting = false;
+        self.transfer_generation = self.transfer_generation.wrapping_add(1);
         self.loading = false;
 
         if plan.clear_listing {
@@ -1387,28 +1895,98 @@ impl FileManagerPanel {
     }
 
     fn recover_from_navigation_error(&mut self, message: String, cx: &mut Context<Self>) {
-        if let Some(window) = cx.active_window() {
-            let notification =
-                Notification::error(t!("FileManager.read_dir_failed_recovered", error = message))
-                    .autohide(true);
-            let _ = window.update(cx, |_, window, cx| {
-                window.push_notification(notification, cx);
-            });
+        self.loading = false;
+        let follow_target = self.follow_navigation_target.take();
+        if should_suspend_follow(&self.current_path, follow_target.as_deref()) {
+            self.suspend_follow_after_restricted_root(cx);
+            return;
         }
 
-        let plan = build_navigation_recovery_plan(
+        let fallback_path = self.navigation_recovery.next_fallback(
             &self.current_path,
             self.working_dir_hint.as_deref(),
             &self.history,
             self.history_index,
         );
+
+        let Some(fallback_path) = fallback_path else {
+            // 已经自动回退过：再刷新只会重新撞同一面墙。停下来把错误交给用户，
+            // 由面板上的重试按钮显式重连（issue #534 的无限弹窗正是缺了这一步）。
+            tracing::error!(
+                path = %self.current_path,
+                attempts = self.navigation_recovery.attempts,
+                error = %message,
+                "读目录失败，已停止自动回退"
+            );
+            self.connection_state = ConnectionState::Error(
+                t!("FileManager.read_dir_failed", error = message).to_string(),
+            );
+            clear_remote_listing_state(
+                &mut self.items,
+                &mut self.filtered_indices,
+                &mut self.selected_indices,
+            );
+            cx.notify();
+            return;
+        };
+
+        self.push_navigation_failure_notice(message, cx);
         let failed_path = self.current_path.clone();
+        self.connection_state = ConnectionState::Connected;
+        self.current_path = fallback_path.clone();
+        self.repair_history_after_navigation_failure(&failed_path, &fallback_path);
+        self.refresh_dir(cx);
+    }
+
+    /// 跟随终端目录失败后停用跟随，退到根目录，并只提示一次。
+    ///
+    /// 受限会话（堡垒机直连常见）只开放一个文件根目录，终端里的 cwd 在远端
+    /// 不存在。此时继续跟随只会每 `cd` 一次报一次错，所以直接停掉跟随、回到
+    /// 根目录让用户手动浏览；开关状态通过事件交回宿主持久化。
+    fn suspend_follow_after_restricted_root(&mut self, cx: &mut Context<Self>) {
+        tracing::info!(
+            path = %self.current_path,
+            "跟随终端目录失败，已停用跟随并回到根目录"
+        );
+        if self.follow_terminal_cwd {
+            self.follow_terminal_cwd = false;
+            cx.emit(FileManagerPanelEvent::ToggleFollowTerminalCwd);
+        }
+
+        let notice = t!("FileManager.follow_suspended_restricted_root").to_string();
+        if self.navigation_failure_notice.should_show(&notice) {
+            if let Some(window) = cx.active_window() {
+                let notification = Notification::error(notice).autohide(true);
+                let _ = window.update(cx, |_, window, cx| {
+                    window.push_notification(notification, cx);
+                });
+            }
+        }
 
         self.connection_state = ConnectionState::Connected;
-        self.loading = false;
-        self.current_path = plan.fallback_path.clone();
-        self.repair_history_after_navigation_failure(&failed_path, &plan.fallback_path);
+        let root = "/".to_string();
+        if self.current_path != root {
+            let failed_path = self.current_path.clone();
+            self.current_path = root.clone();
+            self.repair_history_after_navigation_failure(&failed_path, &root);
+        }
+        self.navigation_recovery.reset();
         self.refresh_dir(cx);
+    }
+
+    /// 推送「已返回上一级」提示，同一文案在时间窗内只弹一次。
+    fn push_navigation_failure_notice(&mut self, message: String, cx: &mut Context<Self>) {
+        let notice = t!("FileManager.read_dir_failed_recovered", error = message).to_string();
+        if !self.navigation_failure_notice.should_show(&notice) {
+            tracing::debug!("抑制重复的读目录失败通知");
+            return;
+        }
+        if let Some(window) = cx.active_window() {
+            let notification = Notification::error(notice).autohide(true);
+            let _ = window.update(cx, |_, window, cx| {
+                window.push_notification(notification, cx);
+            });
+        }
     }
 
     pub fn reconnect_with_working_dir(
@@ -1423,24 +2001,79 @@ impl FileManagerPanel {
             return;
         }
 
+        // 跨主机（终端已在别的机器上）时不能用终端上报的目录做初始路径，
+        // 否则重连后会去当前会话里打开一台无关机器的目录并立刻读目录失败。
+        let working_dir = if self.reported_host_tracker.is_foreign() {
+            None
+        } else {
+            working_dir
+        };
+
         self.reset_connection_for_retry(working_dir);
         self.connect(cx);
+    }
+
+    /// 记录一条 OSC 7 上报的主机归属。
+    ///
+    /// 返回 `(是否接受这条上报, 提示态是否变化)`。跨主机时必须返回
+    /// `false`：内层 shell 的路径属于另一台机器，套到当前远程会话上只会
+    /// 读到无关目录（旧版本 navop 会把集成写进远端 rc，这些机器仍会发
+    /// OSC 7，因此这条守卫是必需的）。
+    fn observe_reported_host(&mut self, reported: &ReportedWorkingDir) -> (bool, bool) {
+        let previous_foreign = self.reported_host_tracker.foreign_host.clone();
+        let accepted = self.reported_host_tracker.observe(reported);
+        (
+            accepted,
+            previous_foreign != self.reported_host_tracker.foreign_host,
+        )
     }
 
     /// 设置初始工作目录（连接前由终端 OSC 7 提供）
     ///
     /// 仅在尚未连接时有效，连接后应使用 `sync_navigate_to`。
-    pub fn set_initial_working_dir(&mut self, path: String) {
+    pub fn set_initial_working_dir(&mut self, reported: ReportedWorkingDir) {
+        // 同上：切换过目标后，终端上报的初始目录不能作为本面板的起点。
+        if self.is_foreign_target() {
+            return;
+        }
+        let (accepted, _) = self.observe_reported_host(&reported);
+        if !accepted {
+            return;
+        }
+        let path = resolve_remote_path(&self.current_path, &reported.path);
         self.working_dir_hint = Some(path.clone());
         if self.connection_state == ConnectionState::Idle {
             self.current_path = path;
         }
     }
 
+    /// 同步“自动跟随终端工作目录”的视觉态（真值在应用设置中，由宿主回写）
+    pub fn set_follow_terminal_cwd(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.follow_terminal_cwd != enabled {
+            self.follow_terminal_cwd = enabled;
+            cx.notify();
+        }
+    }
+
     /// 从终端 OSC 7 同步导航到指定路径
     ///
     /// 仅在已连接且路径不同时才导航，避免不必要的刷新。
-    pub fn sync_navigate_to(&mut self, path: String, cx: &mut Context<Self>) {
+    ///
+    /// 上报来自另一台机器（多跳会话）时只更新提示态、不导航：
+    /// 把内层主机的目录拿去当前远程会话打开只会读失败并回退。
+    pub fn sync_navigate_to(&mut self, reported: ReportedWorkingDir, cx: &mut Context<Self>) {
+        // 目标已切到别的机器、或跟随被关闭：终端上报的目录不该驱动本面板。
+        if !self.terminal_follow_active() {
+            return;
+        }
+        let (accepted, host_state_changed) = self.observe_reported_host(&reported);
+        if host_state_changed {
+            cx.notify();
+        }
+        if !accepted {
+            return;
+        }
+        let path = resolve_remote_path(&self.current_path, &reported.path);
         self.working_dir_hint = Some(path.clone());
         if self.connection_state != ConnectionState::Connected {
             return;
@@ -1448,7 +2081,126 @@ impl FileManagerPanel {
         if path == self.current_path {
             return;
         }
+        self.follow_navigation_target = Some(path.clone());
         self.navigate_to(path, cx);
+    }
+
+    /// 面板当前浏览的目标是否已离开终端所在主机。
+    ///
+    /// 终端可能停在堡垒机上（默认面板显示的就是堡垒机的文件系统），用户也可以
+    /// 把面板切到另一条已保存连接。后者意味着终端的 OSC 7 上报属于另一台机器。
+    pub fn is_foreign_target(&self) -> bool {
+        self.stored_connection.id != self.terminal_connection_id
+    }
+
+    /// 目录跟随是否真正生效：宿主设置里开着跟随，且面板仍在终端那台机器上。
+    fn terminal_follow_active(&self) -> bool {
+        self.follow_terminal_cwd && !self.is_foreign_target()
+    }
+
+    /// 工具栏「定位到终端目录」是否可用。
+    ///
+    /// 与目录跟随同一条约束：面板必须还在终端那台机器上，否则把本面板的路径
+    /// `cd` 到终端只会切到一台没有该路径的机器。未连接时也没有可用的当前目录。
+    fn can_locate_in_terminal(&self) -> bool {
+        self.connection_state == ConnectionState::Connected && !self.is_foreign_target()
+    }
+
+    /// 「定位到终端目录」要推给终端的路径：面板当前目录（面板 → 终端，方向与
+    /// [`FileManagerPanelEvent::SyncWorkingDir`] 相反）。
+    ///
+    /// `None` 既表示按钮不可用，也表示点击不该发出事件——把「能不能点」和
+    /// 「点了推什么」放在同一处决定，避免两者漂移。
+    fn locate_in_terminal_target(&self) -> Option<String> {
+        self.can_locate_in_terminal()
+            .then(|| self.current_path.clone())
+    }
+
+    /// 面板当前浏览目标的显示名。
+    pub fn target_name(&self) -> &str {
+        self.stored_connection.name.as_str()
+    }
+
+    /// 把面板的浏览目标切到另一条已保存连接。
+    ///
+    /// 终端仍连着它自己那台机器，所以切换只影响本面板：丢弃当前通道，用新目标
+    /// 的配置重建一条独立会话（`SshSessionManager::new` 只是包一层，握手发生在
+    /// 首次 `client()`）。切到非终端连接后目录跟随自动停用——终端上报的 OSC 7
+    /// 属于终端那台机器，套到本面板只会读到无关目录。
+    ///
+    /// 已经提交到全局传输执行器的任务不受影响：它们带着提交时的连接配置。
+    pub fn switch_target(&mut self, connection: StoredConnection, cx: &mut Context<Self>) {
+        if connection.id.is_some() && connection.id == self.stored_connection.id {
+            return;
+        }
+
+        let ftp_config = sftp_transfer::ftp_connect_config_from_stored(&connection);
+        let session_manager = if ftp_config.is_some() {
+            // FTP 目标独立建连，不经过 SSH 会话；沿用现有 manager 仅作占位，
+            // `connect()` 会按 `ftp_config` 走 FTP 分支。
+            self.session_manager.clone()
+        } else {
+            match sftp_transfer::ssh_config_for(&connection) {
+                Ok(config) => Arc::new(SshSessionManager::new(config)),
+                Err(error) => {
+                    self.connection_state = ConnectionState::Error(format!(
+                        "{}: {}",
+                        t!("FileManager.target_switch_invalid"),
+                        error
+                    ));
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+
+        // 当前这条会话是不是"切换出来的自有会话"（而非终端的共享会话）？
+        // 自有会话在切走时必须主动断开：`SessionPool` 没有 Drop 实现，不主动断
+        // 会一直悬挂到进程结束。终端那条共享会话绝不能动。
+        let previous_is_own_session =
+            !Arc::ptr_eq(&self.session_manager, &self.terminal_session_manager);
+        let previous_manager = self.session_manager.clone();
+
+        self.stored_connection = connection;
+        self.session_manager = session_manager;
+        self.ftp_config = ftp_config;
+        self.favorite_connection_id = self.stored_connection.id;
+        self.favorite_connection_key = sftp_favorite_connection_key(&self.stored_connection);
+        self.favorite_paths = Self::load_favorite_paths(&self.favorite_connection_key, cx);
+        self.background_task_group = background_task_group_label(&self.stored_connection);
+        self.upload_connection_identity =
+            SftpConnectionIdentity::from_stored(&self.stored_connection).unwrap_or_else(|| {
+                self.global_executor
+                    .update(cx, |executor, _| executor.allocate_runtime_connection())
+            });
+
+        // 换了机器：旧目标的目录状态、跟随基线与待用初始目录全部作废。
+        self.reported_host_tracker = ReportedHostTracker::default();
+        // 注意不能走 `reset_connection_for_retry(None)`：那个 helper 在 working_dir 为
+        // `None` 时会回退到**当前**路径（`build_retry_reset_plan` 的
+        // `or_else(|| Some(current_path))`），等于把上一台机器的目录当成新目标的
+        // 起点，必然读目录失败。这里改用新目标自己配置的 SFTP 初始目录，没配置
+        // 就交给服务器登录目录（`connect()` 里的 `realpath(".")`）。
+        self.apply_retry_reset_plan(RetryResetPlan {
+            next_state: ConnectionState::Idle,
+            initial_working_dir: sftp_transfer::sftp_initial_directory_of(&self.stored_connection),
+            clear_listing: true,
+        });
+        // 目录历史同样属于上一台机器，全部丢弃；连接成功后由 `connect()` 落到真实路径。
+        self.current_path = "/".to_string();
+        self.history = vec!["/".to_string()];
+        self.history_index = 0;
+        self.connect(cx);
+
+        if previous_is_own_session {
+            // 放到后台执行器上断开，不阻塞 UI。这里不能用 `Context::spawn`：它要求
+            // `AsyncFnOnce(WeakEntity<T>, &mut AsyncApp)`，无参 async 块会被解析成
+            // 无参的 `App::spawn`，类型不匹配。
+            cx.background_spawn(async move {
+                let _ = previous_manager.disconnect().await;
+            })
+            .detach();
+        }
     }
 
     fn start_path_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1705,9 +2457,7 @@ impl FileManagerPanel {
     }
 
     fn render_path_breadcrumb(&self, cx: &mut Context<Self>) -> Breadcrumb {
-        let foreground = self.colors.foreground;
-        let muted_foreground = self.colors.muted_foreground;
-        let mut breadcrumb = Breadcrumb::new().colors(foreground, muted_foreground);
+        let mut breadcrumb = Breadcrumb::new();
         const MAX_VISIBLE: usize = 4;
 
         if self.current_path == "." {
@@ -1783,6 +2533,9 @@ impl FileManagerPanel {
 
     /// 刷新当前目录
     fn refresh_dir(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        self.test_refresh_count.fetch_add(1, Ordering::Relaxed);
+
         let Some(client) = self.sftp_client.clone() else {
             return;
         };
@@ -1793,7 +2546,7 @@ impl FileManagerPanel {
         let path = self.current_path.clone();
         let listed_path = path.clone();
         let task = Tokio::spawn(cx, async move {
-            let mut client: tokio::sync::MutexGuard<'_, RusshSftpClient> = client.lock().await;
+            let mut client = client.lock().await;
             client.list_dir(&path).await
         });
 
@@ -1808,6 +2561,8 @@ impl FileManagerPanel {
 
                 match result {
                     Ok(Ok(entries)) => {
+                        this.navigation_recovery.reset();
+                        this.follow_navigation_target = None;
                         this.items = entries
                             .into_iter()
                             .filter(|e| e.name != "." && e.name != "..")
@@ -1845,6 +2600,9 @@ impl FileManagerPanel {
 
     /// 导航到指定路径
     fn navigate_to(&mut self, path: String, cx: &mut Context<Self>) {
+        // 用户主动导航意味着「重新开始」：清掉上一次失败留下的回退额度。
+        self.navigation_recovery.reset();
+        let path = resolve_remote_path(&self.current_path, &path);
         if path == self.current_path {
             self.refresh_dir(cx);
             return;
@@ -1866,6 +2624,7 @@ impl FileManagerPanel {
     /// 后退
     fn go_back(&mut self, cx: &mut Context<Self>) {
         if self.history_index > 0 {
+            self.navigation_recovery.reset();
             self.history_index -= 1;
             self.current_path = self.history[self.history_index].clone();
             self.scroll_handle = UniformListScrollHandle::new();
@@ -2040,6 +2799,39 @@ impl FileManagerPanel {
             cx,
         );
         cx.notify();
+    }
+
+    /// 把面板内拖拽的条目移动到目标目录（issue #320）。
+    ///
+    /// 复用「剪切 + 粘贴」的远端命令路径：设置一个只含该条目的剪切剪贴板，
+    /// 再调用 [`Self::paste_remote_file_clipboard`] 完成移动与刷新。
+    fn move_dragged_entry_to(
+        &mut self,
+        drag: &FileManagerDrag,
+        target_dir: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if drag.is_dir && remote_path_is_same_or_descendant(&drag.source_path, &target_dir) {
+            window.push_notification(
+                Notification::error(t!("FileManager.invalid_paste_target")),
+                cx,
+            );
+            return;
+        }
+        if drag_move_has_no_effect(&drag.source_path, &target_dir, &drag.name) {
+            return;
+        }
+        self.file_clipboard = Some(RemoteFileClipboard {
+            kind: RemoteClipboardKind::Cut,
+            entries: vec![RemoteClipboardEntry {
+                name: drag.name.clone(),
+                source_path: drag.source_path.clone(),
+                is_dir: drag.is_dir,
+                size: drag.size,
+            }],
+        });
+        self.paste_remote_file_clipboard(target_dir, window, cx);
     }
 
     fn paste_remote_file_clipboard(
@@ -2258,23 +3050,136 @@ impl FileManagerPanel {
     // ── 传输调度 ──────────────────────────────────────────────
 
     /// 分配下一个任务 ID
+    #[allow(dead_code)]
     fn alloc_task_id(&mut self) -> usize {
         let id = self.next_task_id;
         self.next_task_id += 1;
         id
     }
 
+    fn handle_global_transfer_event(
+        &mut self,
+        executor: &Entity<SftpTransferExecutor>,
+        event: &SftpTransferEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let id = match event {
+            SftpTransferEvent::Added(id)
+            | SftpTransferEvent::Updated(id)
+            | SftpTransferEvent::Finished(id) => *id,
+        };
+        let Some(snapshot) = executor.read(cx).snapshot(id) else {
+            return;
+        };
+        if snapshot.connection != self.upload_connection_identity {
+            return;
+        }
+        if matches!(event, SftpTransferEvent::Finished(_)) {
+            self.finish_global_delete(&snapshot, cx);
+            if snapshot.state == SftpTransferState::Succeeded
+                && snapshot.operation == SftpTransferOperation::Upload
+                && should_refresh_after_upload(&self.current_path, &snapshot.remote_path)
+            {
+                self.refresh_dir(cx);
+            }
+            self.notify_global_transfer_finish(&snapshot, cx);
+        }
+        cx.notify();
+    }
+
+    /// 全局执行器任务的终态 toast（issue #199）。
+    ///
+    /// 上传和下载都走全局执行器（`enqueue_upload` / `enqueue_download`），
+    /// 所以两个方向都要提示；面板里的远程删除是用户当场的主动操作，已经有面板内反馈。
+    fn notify_global_transfer_finish(
+        &self,
+        snapshot: &SftpTransferSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(action) = global_transfer_action(&snapshot.operation) else {
+            return;
+        };
+        let file_name = Some(snapshot.display_name.as_str());
+        match snapshot.state {
+            SftpTransferState::Succeeded => {
+                self.notify_transfer_finish(action, snapshot.id, file_name, None, cx);
+            }
+            SftpTransferState::Failed => {
+                let error = snapshot.error.as_deref().unwrap_or_default();
+                self.notify_transfer_finish(action, snapshot.id, file_name, Some(error), cx);
+            }
+            // 进行中与用户主动取消都不打扰。
+            SftpTransferState::Queued
+            | SftpTransferState::Running
+            | SftpTransferState::Cancelling
+            | SftpTransferState::Cancelled => {}
+        }
+    }
+
+    /// 弹出一条传输终态通知。
+    ///
+    /// 传输回调里只有 `cx`、拿不到 `&mut Window`，所以走构造时记下的窗口句柄；
+    /// 窗口已关闭时静默放弃（终态在后台任务面板里依然可见）。
+    ///
+    /// 通知 id 由传输 id 固定（见 [`TransferFinishNotification`]）：同一连接的多个
+    /// 终端分屏都会收到同一条终态事件，后到的 push 替换先到的，最终只留一条提示。
+    fn notify_transfer_finish(
+        &self,
+        action: TransferAction,
+        transfer_id: SftpTransferId,
+        file_name: Option<&str>,
+        error: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let notification =
+            transfer_finish_notification(action, file_name, error)
+                .id1::<TransferFinishNotification>(("sftp-transfer-finish", transfer_id.as_u64()));
+        let _ = self.window_handle.update(cx, |_root, window, cx| {
+            window.push_notification(notification, cx);
+        });
+    }
+
+    fn finish_global_delete(&mut self, snapshot: &SftpTransferSnapshot, cx: &mut Context<Self>) {
+        if snapshot.operation != SftpTransferOperation::DeleteRemote {
+            return;
+        }
+        let Some(delete) = self.pending_global_deletes.remove(&snapshot.id) else {
+            return;
+        };
+        if should_refresh_after_delete(&self.current_path, &delete.remote_dir) {
+            self.clear_selection();
+            self.refresh_dir(cx);
+        }
+    }
+
+    fn finish_cancelled_pending_tasks(&mut self) {
+        self.transfer_queue.take_cancelled_pending();
+    }
+
     /// 创建传输专用连接（首次传输时懒创建），然后执行排队任务
+    #[allow(dead_code)]
     fn ensure_transfer_client_and_schedule(&mut self, cx: &mut Context<Self>) {
         if self.transfer_client.is_some() {
             self.schedule_transfers(cx);
             return;
         }
+        if self.transfer_connecting {
+            return;
+        }
 
+        self.transfer_connecting = true;
+        let transfer_generation = self.transfer_generation;
         let session_manager = self.session_manager.clone();
+        let ftp_config = self.ftp_config.clone();
         let connect_task = Tokio::spawn(cx, async move {
-            let shared_client = session_manager.client().await?;
-            let client = RusshSftpClient::connect_with_client(shared_client).await?;
+            // 传输连接与浏览连接同样按端点分流：FTP 独立建连，SFTP 借 SSH 会话
+            let client: Box<dyn RemoteFileClient> = match ftp_config {
+                Some(config) => Box::new(FtpClient::connect(config).await?),
+                None => {
+                    let shared_client = session_manager.client().await?;
+                    Box::new(RusshSftpClient::connect_with_client(shared_client).await?)
+                }
+            };
             Ok::<_, anyhow::Error>(client)
         });
 
@@ -2285,54 +3190,51 @@ impl FileManagerPanel {
                 Err(e) => Err(anyhow::Error::new(e)),
             };
 
-            match result {
-                Ok(client) => {
-                    let _ = this.update(cx, |this, cx| {
-                        this.transfer_client = Some(Arc::new(Mutex::new(client)));
-                        this.schedule_transfers(cx);
-                    });
+            let _ = this.update(cx, |this, cx| {
+                if this.transfer_generation != transfer_generation {
+                    return;
                 }
-                Err(e) => {
-                    let _ = this.update(cx, |this, cx| {
+
+                this.transfer_connecting = false;
+                match result {
+                    Ok(client) => {
+                        this.transfer_client = Some(Arc::new(Mutex::new(Box::new(client))));
+                        this.schedule_transfers(cx);
+                    }
+                    Err(e) => {
                         let error_msg =
                             format!("{}: {}", t!("FileManager.transfer_connect_failed"), e);
                         tracing::error!("{}", error_msg);
                         for task in &mut this.transfer_queue.tasks {
                             if task.state == TransferTaskState::Pending {
-                                task.state = TransferTaskState::Failed;
-                                task.error = Some(error_msg.clone());
+                                let cancelled =
+                                    task.shared_progress.cancelled.load(Ordering::Relaxed);
+                                if cancelled {
+                                    task.state = TransferTaskState::Cancelled;
+                                    task.error = None;
+                                } else {
+                                    task.state = TransferTaskState::Failed;
+                                    task.error = Some(error_msg.clone());
+                                }
                             }
                         }
                         this.transfer_queue.pending.clear();
                         cx.notify();
-                    });
+                    }
                 }
-            }
+            });
         })
         .detach();
     }
 
     /// 调度下一个待执行的传输任务
     fn schedule_transfers(&mut self, cx: &mut Context<Self>) {
+        self.finish_cancelled_pending_tasks();
         let Some(task) = self.transfer_queue.next_startable() else {
             return;
         };
 
         match task.operation.clone() {
-            TransferOperation::Upload {
-                local_path,
-                remote_path,
-                is_dir,
-            } => {
-                self.start_upload_task(
-                    task.id,
-                    local_path,
-                    remote_path,
-                    is_dir,
-                    task.shared_progress,
-                    cx,
-                );
-            }
             TransferOperation::Download {
                 remote_path,
                 local_path,
@@ -2347,107 +3249,10 @@ impl FileManagerPanel {
                     cx,
                 );
             }
-            TransferOperation::Delete {
-                targets,
-                remote_dir,
-            } => {
-                self.start_delete_task(task.id, targets, remote_dir, task.shared_progress, cx);
-            }
         }
 
         self.start_progress_refresh(cx);
         cx.notify();
-    }
-
-    /// 执行上传任务
-    fn start_upload_task(
-        &mut self,
-        task_id: usize,
-        local_path: PathBuf,
-        remote_path: String,
-        is_dir: bool,
-        shared_progress: Arc<SharedProgress>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(client) = self.transfer_client.clone() else {
-            return;
-        };
-
-        let cancelled = shared_progress.cancelled.clone();
-        let progress_for_callback = shared_progress.clone();
-        let remote_path_for_refresh = remote_path.clone();
-
-        let upload_task = Tokio::spawn(cx, async move {
-            let mut client_guard = client.lock().await;
-            if is_dir {
-                client_guard
-                    .upload_dir_with_progress(
-                        local_path.to_string_lossy().as_ref(),
-                        &remote_path,
-                        DirectoryConflictPolicy::Merge,
-                        cancelled,
-                        Box::new(move |progress: TransferProgress| {
-                            progress_for_callback
-                                .transferred
-                                .store(progress.transferred, Ordering::Relaxed);
-                            progress_for_callback
-                                .total
-                                .store(progress.total, Ordering::Relaxed);
-                            progress_for_callback
-                                .speed
-                                .store(progress.speed.to_bits(), Ordering::Relaxed);
-                            if let Some(file) = progress.current_file {
-                                if let Ok(mut guard) = progress_for_callback.current_file.write() {
-                                    *guard = Some(file);
-                                }
-                            }
-                        }),
-                    )
-                    .await
-            } else {
-                client_guard
-                    .upload_with_progress(
-                        local_path.to_string_lossy().as_ref(),
-                        &remote_path,
-                        cancelled,
-                        Box::new(move |progress: TransferProgress| {
-                            progress_for_callback
-                                .transferred
-                                .store(progress.transferred, Ordering::Relaxed);
-                            progress_for_callback
-                                .total
-                                .store(progress.total, Ordering::Relaxed);
-                            progress_for_callback
-                                .speed
-                                .store(progress.speed.to_bits(), Ordering::Relaxed);
-                        }),
-                    )
-                    .await
-            }
-        });
-
-        cx.spawn(async move |this, cx| {
-            let result = match upload_task.await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(e)) => Err(e),
-                Err(e) => Err(anyhow::Error::new(e)),
-            };
-
-            let should_refresh = result.is_ok();
-
-            let _ = this.update(cx, |this, cx| {
-                this.update_task_state(task_id, result);
-                this.schedule_transfers(cx);
-
-                if should_refresh
-                    && should_refresh_after_upload(&this.current_path, &remote_path_for_refresh)
-                {
-                    this.refresh_dir(cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     /// 执行下载任务
@@ -2531,48 +3336,10 @@ impl FileManagerPanel {
         .detach();
     }
 
-    fn start_delete_task(
-        &mut self,
-        task_id: usize,
-        targets: Vec<DeleteTarget>,
-        remote_dir: String,
-        shared_progress: Arc<SharedProgress>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(client) = self.transfer_client.clone() else {
-            return;
-        };
-
-        let delete_task = Tokio::spawn(
-            cx,
-            delete_targets_with_progress(client, targets, shared_progress),
-        );
-
-        cx.spawn(async move |this, cx| {
-            let result = match delete_task.await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(e)) => Err(e),
-                Err(e) => Err(anyhow::Error::new(e)),
-            };
-            let should_refresh = match &result {
-                Ok(()) => true,
-                Err(error) => !is_transfer_cancelled(error),
-            };
-
-            let _ = this.update(cx, |this, cx| {
-                this.update_task_state(task_id, result);
-                this.schedule_transfers(cx);
-                if should_refresh && should_refresh_after_delete(&this.current_path, &remote_dir) {
-                    this.clear_selection();
-                    this.refresh_dir(cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// 更新任务状态
+    /// 更新任务状态。
+    ///
+    /// 这条本地下载队列目前没有生产调用点（下载已改走全局执行器），终态提示统一放在
+    /// [`Self::notify_global_transfer_finish`]，避免两处实现各说各话。
     fn update_task_state(&mut self, task_id: usize, result: Result<(), anyhow::Error>) {
         if let Some(task) = self
             .transfer_queue
@@ -2590,8 +3357,9 @@ impl FileManagerPanel {
                         task.state = TransferTaskState::Cancelled;
                         task.error = None;
                     } else {
+                        let error = error.to_string();
                         task.state = TransferTaskState::Failed;
-                        task.error = Some(error.to_string());
+                        task.error = Some(error.clone());
                     }
                 }
             }
@@ -2610,6 +3378,9 @@ impl FileManagerPanel {
                 TransferTaskState::Pending => {
                     task.state = TransferTaskState::Cancelled;
                     task.error = None;
+                    self.transfer_queue
+                        .pending
+                        .retain(|pending_id| *pending_id != task_id);
                 }
                 TransferTaskState::Running => {
                     task.shared_progress
@@ -2636,6 +3407,7 @@ impl FileManagerPanel {
             loop {
                 let should_continue = this
                     .update(cx, |this, cx| {
+                        this.finish_cancelled_pending_tasks();
                         let has_active = this.transfer_queue.has_active();
                         if has_active {
                             cx.notify();
@@ -2662,22 +3434,37 @@ impl FileManagerPanel {
 
     /// 将待上传项加入传输队列
     fn enqueue_pending_uploads(&mut self, uploads: Vec<PendingUpload>, cx: &mut Context<Self>) {
+        if uploads.is_empty() {
+            return;
+        }
         for upload in uploads {
-            let task = TransferTask {
-                id: self.alloc_task_id(),
-                operation: TransferOperation::Upload {
-                    local_path: upload.local_path,
-                    remote_path: upload.remote_path,
-                    is_dir: upload.is_dir,
-                },
-                state: TransferTaskState::Pending,
-                shared_progress: SharedProgress::new(),
-                error: None,
+            let title_prefix = if upload.is_dir {
+                t!("FileManager.upload_folder")
+            } else {
+                t!("FileManager.upload_file")
             };
-            self.transfer_queue.enqueue(task);
+            let task_key = upload_task_key(
+                &self.upload_connection_identity,
+                &upload.local_path,
+                &upload.remote_path,
+            );
+            let request = SftpUploadRequest {
+                connection: self.upload_connection_identity.clone(),
+                connection_source: self.upload_connection_source(),
+                local_path: upload.local_path,
+                remote_path: upload.remote_path,
+                is_dir: upload.is_dir,
+                directory_conflict_policy: upload.directory_conflict_policy,
+                display_name: upload.name.clone(),
+                title: format!("{title_prefix} · {}", upload.name).into(),
+                task_group: Some(self.background_task_group()),
+                task_key: Some(task_key),
+            };
+            self.global_executor
+                .update(cx, |executor, cx| executor.submit(request, cx));
         }
 
-        self.ensure_transfer_client_and_schedule(cx);
+        cx.notify();
     }
 
     /// 上传前先检测目标目录中的重名项，必要时弹出冲突提示
@@ -2692,252 +3479,148 @@ impl FileManagerPanel {
             return;
         }
 
+        let request = UploadPreparation {
+            paths,
+            remote_dir: remote_dir.to_string(),
+            connection_generation: self.connection_generation,
+        };
         let Some(client) = self.sftp_client.clone() else {
-            let uploads: Vec<_> = paths
-                .into_iter()
-                .map(|path| {
-                    let name = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    PendingUpload {
-                        remote_path: join_remote_path(remote_dir, &name),
-                        is_dir: path.is_dir(),
-                        local_path: path,
-                        name,
-                        has_conflict: false,
-                    }
-                })
-                .collect();
+            let uploads = build_pending_uploads(request.paths, &request.remote_dir, None);
             self.enqueue_pending_uploads(uploads, cx);
             return;
         };
 
-        let remote_dir = remote_dir.to_string();
-        let view = cx.entity().clone();
-        let list_task = Tokio::spawn(cx, {
-            let remote_dir = remote_dir.clone();
-            async move {
-                let mut client_guard = client.lock().await;
-                client_guard.list_dir(&remote_dir).await
+        spawn_upload_preparation(
+            UploadPreparationTask {
+                request,
+                client,
+                view: cx.entity().clone(),
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn handle_upload_preparation(
+        &mut self,
+        completed: CompletedUploadPreparation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let request = completed.request;
+        if !is_current_generation(self.connection_generation, request.connection_generation) {
+            return;
+        }
+        let remote_names = match completed.remote_names {
+            Ok(remote_names) => remote_names,
+            Err(error) => {
+                window.push_notification(Notification::error(error), cx);
+                return;
             }
-        });
-
-        window
-            .spawn(cx, async move |cx| {
-                let remote_names: HashSet<String> = match list_task.await {
-                    Ok(Ok(entries)) => entries
-                        .into_iter()
-                        .filter(|entry| entry.name != "." && entry.name != "..")
-                        .map(|entry| entry.name)
-                        .collect(),
-                    Ok(Err(e)) => {
-                        tracing::error!("读取远程目录失败: {}", e);
-                        let error_msg = t!("FileManager.read_dir_failed", error = e).to_string();
-                        let _ = view.update_in(cx, |_this, window, cx| {
-                            window.push_notification(Notification::error(error_msg.clone()), cx);
-                        });
-                        return;
-                    }
-                    Err(e) => {
-                        tracing::error!("远程目录检查任务失败: {}", e);
-                        let error_msg = t!("FileManager.read_dir_failed", error = e).to_string();
-                        let _ = view.update_in(cx, |_this, window, cx| {
-                            window.push_notification(Notification::error(error_msg.clone()), cx);
-                        });
-                        return;
-                    }
-                };
-
-                let _ = view.update_in(cx, |this, window, cx| {
-                    let mut pending_uploads = Vec::new();
-                    let mut has_conflict = false;
-
-                    for path in paths {
-                        let name = path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_default();
-                        let has_name_conflict = remote_names.contains(&name);
-                        if has_name_conflict {
-                            has_conflict = true;
-                        }
-                        pending_uploads.push(PendingUpload {
-                            remote_path: join_remote_path(&remote_dir, &name),
-                            is_dir: path.is_dir(),
-                            local_path: path,
-                            name,
-                            has_conflict: has_name_conflict,
-                        });
-                    }
-
-                    if pending_uploads.is_empty() {
-                        return;
-                    }
-
-                    if has_conflict {
-                        let conflict_names = pending_uploads
-                            .iter()
-                            .filter(|upload| upload.has_conflict)
-                            .map(|upload| upload.name.clone())
-                            .collect();
-                        this.show_upload_conflict_dialog(
-                            conflict_names,
-                            pending_uploads,
-                            remote_names,
-                            window,
-                            cx,
-                        );
-                    } else {
-                        this.enqueue_pending_uploads(pending_uploads, cx);
-                    }
-                });
-            })
-            .detach();
+        };
+        let pending_uploads =
+            build_pending_uploads(request.paths, &request.remote_dir, Some(&remote_names));
+        if pending_uploads.iter().all(|upload| !upload.has_conflict) {
+            self.enqueue_pending_uploads(pending_uploads, cx);
+            return;
+        }
+        self.show_upload_conflict_dialog(
+            UploadConflictDialog {
+                connection_generation: request.connection_generation,
+                pending_uploads,
+                existing_names: remote_names,
+            },
+            window,
+            cx,
+        );
     }
 
     fn show_upload_conflict_dialog(
         &mut self,
-        conflict_names: Vec<String>,
-        pending_uploads: Vec<PendingUpload>,
-        existing_names: HashSet<String>,
+        conflict: UploadConflictDialog,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let view = cx.entity().clone();
-        let conflict_count = conflict_names.len();
-        let conflict_list = if conflict_count <= 3 {
-            conflict_names.join(", ")
-        } else {
-            t!(
-                "Conflict.n_files",
-                name = conflict_names[..3].join(", "),
-                count = conflict_count
-            )
-            .to_string()
+        let mut existing_names = conflict.existing_names;
+        existing_names.extend(
+            conflict
+                .pending_uploads
+                .iter()
+                .map(|upload| upload.name.clone()),
+        );
+        let resolver =
+            UploadConflictResolver::new(conflict.pending_uploads, |upload| upload.has_conflict);
+        if resolver.current().is_none() {
+            return;
+        }
+        self.show_next_upload_conflict(
+            UploadConflictSession {
+                connection_generation: conflict.connection_generation,
+                resolver: Rc::new(RefCell::new(resolver)),
+                existing_names: Rc::new(RefCell::new(existing_names)),
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn show_next_upload_conflict(
+        &mut self,
+        session: UploadConflictSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (current, position) = {
+            let resolver = session.resolver.borrow();
+            let Some(current) = resolver.current().cloned() else {
+                return;
+            };
+            let position = resolver.current_position().unwrap_or((1, 1));
+            (current, position)
         };
-        let has_dir_conflict = pending_uploads
-            .iter()
-            .any(|upload| upload.has_conflict && upload.is_dir);
-
-        window.open_dialog(cx, move |dialog, _window, cx| {
-            let view_overwrite = view.clone();
-            let view_keep = view.clone();
-            let view_skip = view.clone();
-            let view_merge = view.clone();
-
-            let uploads_overwrite = pending_uploads.clone();
-            let uploads_keep = pending_uploads.clone();
-            let uploads_skip = pending_uploads.clone();
-            let uploads_merge = pending_uploads.clone();
-            let existing_names_keep = existing_names.clone();
-
+        let view = cx.entity().clone();
+        let apply_all = Arc::new(AtomicBool::new(false));
+        let preferred = {
+            let settings = AppSettings::global(cx);
+            preferred_conflict_choice(
+                current.is_dir,
+                settings.transfer_prefer_merge_for_directories,
+                settings.transfer_prefer_overwrite_for_files,
+            )
+        };
+        let prompt = FileConflictPrompt::entity(
+            cx,
+            FileConflictPromptSpec {
+                name: current.name.clone().into(),
+                is_directory: current.is_dir,
+                preferred,
+                show_apply_all: position.1 > 1,
+                apply_all: apply_all.clone(),
+                labels: upload_conflict_prompt_labels(position),
+            },
+            move |choice, apply_all, window, cx| {
+                window.close_dialog(cx);
+                let uploads = resolve_upload_conflicts(&session, (choice, apply_all));
+                let has_next = session.resolver.borrow().current().is_some();
+                view.update(cx, |this, cx| {
+                    if !is_current_generation(
+                        this.connection_generation,
+                        session.connection_generation,
+                    ) {
+                        return;
+                    }
+                    this.enqueue_pending_uploads(uploads, cx);
+                    if has_next {
+                        this.show_next_upload_conflict(session.clone(), window, cx);
+                    }
+                });
+            },
+        );
+        window.open_dialog(cx, move |dialog, _window, _cx| {
             dialog
                 .title(t!("Dialog.file_conflict").to_string())
-                .w(px(450.))
-                .child(
-                    v_flex()
-                        .gap_2()
-                        .child(t!("Conflict.files_exist").to_string())
-                        .child(
-                            div()
-                                .p_2()
-                                .bg(cx.theme().secondary)
-                                .rounded_md()
-                                .text_sm()
-                                .child(conflict_list.clone()),
-                        )
-                        .child(t!("Conflict.choose_action").to_string()),
-                )
-                .footer(move |_, _, _window, _cx| {
-                    let mut buttons: Vec<gpui::AnyElement> = vec![
-                        Button::new("skip")
-                            .label(t!("Conflict.skip").to_string())
-                            .ghost()
-                            .on_click({
-                                let view = view_skip.clone();
-                                let uploads = uploads_skip.clone();
-                                move |_, window, cx| {
-                                    window.close_dialog(cx);
-                                    let uploads: Vec<_> = uploads
-                                        .iter()
-                                        .filter(|upload| !upload.has_conflict)
-                                        .cloned()
-                                        .collect();
-                                    if !uploads.is_empty() {
-                                        view.update(cx, |this, cx| {
-                                            this.enqueue_pending_uploads(uploads, cx);
-                                        });
-                                    }
-                                }
-                            })
-                            .into_any_element(),
-                        Button::new("keep_both")
-                            .label(t!("Conflict.keep_both").to_string())
-                            .ghost()
-                            .on_click({
-                                let view = view_keep.clone();
-                                let uploads = uploads_keep.clone();
-                                let existing = existing_names_keep.clone();
-                                move |_, window, cx| {
-                                    window.close_dialog(cx);
-                                    let uploads = rename_conflicting_uploads(
-                                        uploads.clone(),
-                                        existing.clone(),
-                                    );
-                                    view.update(cx, |this, cx| {
-                                        this.enqueue_pending_uploads(uploads, cx);
-                                    });
-                                }
-                            })
-                            .into_any_element(),
-                    ];
-
-                    if has_dir_conflict {
-                        buttons.push(
-                            Button::new("merge")
-                                .label(t!("Conflict.merge").to_string())
-                                .ghost()
-                                .on_click({
-                                    let view = view_merge.clone();
-                                    let uploads = uploads_merge.clone();
-                                    move |_, window, cx| {
-                                        window.close_dialog(cx);
-                                        let uploads: Vec<_> = uploads
-                                            .iter()
-                                            .filter(|upload| !upload.has_conflict || upload.is_dir)
-                                            .cloned()
-                                            .collect();
-                                        if !uploads.is_empty() {
-                                            view.update(cx, |this, cx| {
-                                                this.enqueue_pending_uploads(uploads, cx);
-                                            });
-                                        }
-                                    }
-                                })
-                                .into_any_element(),
-                        );
-                    }
-
-                    buttons.push(
-                        Button::new("overwrite")
-                            .label(t!("Conflict.overwrite").to_string())
-                            .primary()
-                            .on_click({
-                                let view = view_overwrite.clone();
-                                let uploads = uploads_overwrite.clone();
-                                move |_, window, cx| {
-                                    window.close_dialog(cx);
-                                    view.update(cx, |this, cx| {
-                                        this.enqueue_pending_uploads(uploads.clone(), cx);
-                                    });
-                                }
-                            })
-                            .into_any_element(),
-                    );
-
-                    buttons
-                })
+                .w(px(480.))
+                .child(prompt.clone())
                 .overlay_closable(false)
                 .close_button(true)
         });
@@ -2951,19 +3634,49 @@ impl FileManagerPanel {
         is_dir: bool,
         cx: &mut Context<Self>,
     ) {
-        let task = TransferTask {
-            id: self.alloc_task_id(),
-            operation: TransferOperation::Download {
-                remote_path,
-                local_path,
-                is_dir,
-            },
-            state: TransferTaskState::Pending,
-            shared_progress: SharedProgress::new(),
-            error: None,
+        let name = local_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&remote_path)
+            .to_string();
+        let request = sftp_transfer::SftpDownloadRequest {
+            connection: self.upload_connection_identity.clone(),
+            connection_source: self.upload_connection_source(),
+            remote_path: remote_path.clone(),
+            local_path: local_path.clone(),
+            is_dir,
+            display_name: name.clone(),
+            title: format!("{} · {name}", t!("FileManager.download")).into(),
+            task_group: Some(self.background_task_group()),
+            task_key: Some(download_task_key(
+                &self.upload_connection_identity,
+                &remote_path,
+                &local_path,
+            )),
         };
-        self.transfer_queue.enqueue(task);
-        self.ensure_transfer_client_and_schedule(cx);
+        self.global_executor
+            .update(cx, |executor, cx| executor.submit_download(request, cx));
+    }
+
+    fn background_task_group(&self) -> SharedString {
+        self.background_task_group.clone()
+    }
+    fn register_non_cancellable_background_task(
+        &self,
+        kind: &'static str,
+        title: String,
+        cx: &mut Context<Self>,
+    ) -> BackgroundTaskHandle {
+        let manager = one_core::background_tasks::global(cx);
+        let spec = BackgroundTaskSpec::new(kind, title)
+            .group(self.background_task_group())
+            .cancellable(false);
+        let id = manager.update(cx, |manager, cx| {
+            let id = manager.register(spec, cx);
+            manager.mark_running(id, cx);
+            id
+        });
+        BackgroundTaskHandle::new(manager.downgrade(), id)
     }
 
     fn enqueue_delete(
@@ -2976,27 +3689,32 @@ impl FileManagerPanel {
             return;
         }
 
-        let first_file = targets.first().map(|target| target.name.clone());
-        let shared_progress = Arc::new(SharedProgress {
-            transferred: AtomicU64::new(0),
-            total: AtomicU64::new(targets.len() as u64),
-            speed: AtomicU64::new(0),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            current_file: std::sync::RwLock::new(first_file),
-        });
-
-        let task = TransferTask {
-            id: self.alloc_task_id(),
-            operation: TransferOperation::Delete {
-                targets,
-                remote_dir,
-            },
-            state: TransferTaskState::Pending,
-            shared_progress,
-            error: None,
+        let entries = targets
+            .iter()
+            .map(|target| SftpRemoteDeleteEntry {
+                remote_path: target.path.clone(),
+                is_dir: target.is_dir,
+            })
+            .collect::<Vec<_>>();
+        let task_key =
+            delete_remote_task_key(&self.upload_connection_identity, &remote_dir, &entries);
+        let display_name = remote_delete_display_name(&targets);
+        let request = SftpDeleteRemoteRequest {
+            connection: self.upload_connection_identity.clone(),
+            connection_source: self.upload_connection_source(),
+            entries,
+            remote_dir: remote_dir.clone(),
+            display_name: display_name.clone(),
+            title: format!("{} · {}", t!("FileManager.delete"), display_name).into(),
+            task_group: Some(self.background_task_group()),
+            task_key: Some(task_key),
         };
-        self.transfer_queue.enqueue(task);
-        self.ensure_transfer_client_and_schedule(cx);
+        let id = self.global_executor.update(cx, |executor, cx| {
+            executor.submit_delete_remote(request, cx)
+        });
+        self.pending_global_deletes
+            .insert(id, GlobalDeleteView { remote_dir });
+        cx.notify();
     }
 
     /// 通过文件选择器上传文件
@@ -3113,6 +3831,7 @@ impl FileManagerPanel {
                 .confirm()
                 .button_props(
                     DialogButtonProps::default()
+                        .show_cancel(true)
                         .ok_text(t!("Common.create").to_string())
                         .cancel_text(t!("Common.cancel").to_string()),
                 )
@@ -3203,6 +3922,7 @@ impl FileManagerPanel {
                 .confirm()
                 .button_props(
                     DialogButtonProps::default()
+                        .show_cancel(true)
                         .ok_text(t!("Common.create").to_string())
                         .cancel_text(t!("Common.cancel").to_string()),
                 )
@@ -3294,6 +4014,7 @@ impl FileManagerPanel {
                 .confirm()
                 .button_props(
                     DialogButtonProps::default()
+                        .show_cancel(true)
                         .ok_text(t!("FileManager.rename").to_string())
                         .cancel_text(t!("Common.cancel").to_string()),
                 )
@@ -3508,7 +4229,7 @@ impl FileManagerPanel {
     fn start_extract_archive(
         &mut self,
         name: String,
-        path: String,
+        _path: String,
         command: String,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -3518,10 +4239,12 @@ impl FileManagerPanel {
             return;
         }
 
-        self.active_extract = Some(ActiveExtract {
-            name: name.clone(),
-            path: path.clone(),
-        });
+        let background_task = self.register_non_cancellable_background_task(
+            "sftp-extract",
+            format!("{} · {name}", t!("FileManager.extract_running")),
+            cx,
+        );
+        self.active_extract = Some(ActiveExtract { background_task });
         cx.notify();
 
         let session_manager = self.session_manager.clone();
@@ -3534,7 +4257,9 @@ impl FileManagerPanel {
             .spawn(cx, async move |cx| match task.await {
                 Ok(Ok(_)) => {
                     let _ = view.update_in(cx, |this, window, cx| {
-                        this.active_extract = None;
+                        if let Some(extract) = this.active_extract.take() {
+                            extract.background_task.succeed(None, cx);
+                        }
                         window.push_notification(
                             Notification::success(t!("FileManager.extract_success")),
                             cx,
@@ -3545,14 +4270,18 @@ impl FileManagerPanel {
                 Ok(Err(error)) => {
                     let message = t!("FileManager.extract_failed", error = error).to_string();
                     let _ = view.update_in(cx, |this, window, cx| {
-                        this.active_extract = None;
+                        if let Some(extract) = this.active_extract.take() {
+                            extract.background_task.fail(message.clone(), cx);
+                        }
                         window.push_notification(Notification::error(message), cx);
                     });
                 }
                 Err(error) => {
                     let message = t!("FileManager.extract_failed", error = error).to_string();
                     let _ = view.update_in(cx, |this, window, cx| {
-                        this.active_extract = None;
+                        if let Some(extract) = this.active_extract.take() {
+                            extract.background_task.fail(message.clone(), cx);
+                        }
                         window.push_notification(Notification::error(message), cx);
                     });
                 }
@@ -3642,6 +4371,7 @@ impl FileManagerPanel {
                 .confirm()
                 .button_props(
                     DialogButtonProps::default()
+                        .show_cancel(true)
                         .ok_text(t!("FileManager.delete").to_string())
                         .cancel_text(t!("Common.cancel").to_string()),
                 )
@@ -3672,6 +4402,12 @@ impl FileManagerPanel {
             .next()
             .unwrap_or(&remote_path)
             .to_string();
+        // 远程名随后会 join 到用户选的本地目录，必须用本机落盘校验。
+        // 远程名随后会 join 到用户选的本地目录，必须用本机落盘校验。
+        if !sftp::is_valid_local_file_name(&remote_name) {
+            window.push_notification(Notification::error(t!("FileManager.invalid_name")), cx);
+            return;
+        }
 
         self.download_targets(
             vec![DownloadTarget {
@@ -3774,6 +4510,44 @@ impl FileManagerPanel {
         open_remote_file_editor(full_path, client, self.remote_mutation_callback(cx), cx);
     }
 
+    fn open_remote_file_default(
+        &self,
+        full_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if image_format_for_path(&full_path).is_some() {
+            self.open_remote_file(full_path, window, cx);
+        } else {
+            self.open_remote_editor_default(full_path, window, cx);
+        }
+    }
+
+    fn open_remote_editor_default(
+        &self,
+        full_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.sftp_client.clone() else {
+            window.push_notification(
+                Notification::error(t!("FileManager.sftp_not_connected").to_string()),
+                cx,
+            );
+            return;
+        };
+
+        open_remote_file_with_default(
+            OpenRemoteFileRequest {
+                remote_path: full_path,
+                client,
+                on_remote_changed: self.remote_mutation_callback(cx),
+            },
+            window,
+            cx,
+        );
+    }
+
     fn open_remote_external_editor(
         &self,
         selection: (String, String),
@@ -3812,7 +4586,6 @@ impl FileManagerPanel {
     /// 渲染工具栏
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let can_go_back = self.history_index > 0;
-        let breadcrumb = self.render_path_breadcrumb(cx);
         let upload_panel = cx.entity();
         let has_selection = !self.selected_indices.is_empty();
         let is_connected = self.connection_state == ConnectionState::Connected;
@@ -3826,8 +4599,7 @@ impl FileManagerPanel {
         let field_bg = self.colors.background;
         let foreground = self.colors.foreground;
         let muted_foreground = self.colors.muted_foreground;
-        let accent = self.colors.accent;
-        let menu_color = self.menu_style();
+        let breadcrumb = self.render_path_breadcrumb(cx);
         v_flex()
             .border_b_1()
             .border_color(border)
@@ -3918,6 +4690,7 @@ impl FileManagerPanel {
                             .small()
                             .compact()
                             .icon(IconName::Ellipsis)
+                            .text_color(muted_foreground)
                             .tooltip(t!("File.actions"))
                             .dropdown_menu_with_anchor(
                                 Anchor::TopRight,
@@ -3930,90 +4703,146 @@ impl FileManagerPanel {
                                     let new_folder_panel = upload_panel.clone();
                                     let download_panel = upload_panel.clone();
                                     let delete_panel = upload_panel.clone();
-                                    menu.local_style(menu_color)
-                                        .item(
-                                            PopupMenuItem::new(t!("FileManager.paste"))
-                                                .icon(IconName::Paste)
-                                                .disabled(!can_paste)
-                                                .on_click(window.listener_for(
-                                                    &paste_panel,
-                                                    move |this, _, window, cx| {
-                                                        this.paste_remote_file_clipboard(
-                                                            paste_target_dir.clone(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                )),
-                                        )
-                                        .separator()
-                                        .item(
-                                            PopupMenuItem::new(t!("FileManager.upload_file"))
-                                                .icon(IconName::Upload)
-                                                .on_click(window.listener_for(
-                                                    &upload_files_panel,
-                                                    move |this, _, window, cx| {
-                                                        this.select_and_upload_files(window, cx);
-                                                    },
-                                                )),
-                                        )
-                                        .item(
-                                            PopupMenuItem::new(t!("FileManager.upload_folder"))
-                                                .icon(IconName::Upload)
-                                                .on_click(window.listener_for(
-                                                    &upload_folder_panel,
-                                                    move |this, _, window, cx| {
-                                                        this.select_and_upload_folder(window, cx);
-                                                    },
-                                                )),
-                                        )
-                                        .separator()
-                                        .item(
-                                            PopupMenuItem::new(t!("FileManager.new_file"))
-                                                .icon(IconName::File)
-                                                .on_click(window.listener_for(
-                                                    &new_file_panel,
-                                                    move |this, _, window, cx| {
-                                                        this.show_new_file_dialog(window, cx);
-                                                    },
-                                                )),
-                                        )
-                                        .item(
-                                            PopupMenuItem::new(t!("FileManager.new_folder"))
-                                                .icon(IconName::NewFolder)
-                                                .on_click(window.listener_for(
-                                                    &new_folder_panel,
-                                                    move |this, _, window, cx| {
-                                                        this.show_new_folder_dialog(window, cx);
-                                                    },
-                                                )),
-                                        )
-                                        .item(
-                                            PopupMenuItem::new(t!("FileManager.download"))
-                                                .icon(IconName::ArrowDown)
-                                                .disabled(!has_selection)
-                                                .on_click(window.listener_for(
-                                                    &download_panel,
-                                                    move |this, _, window, cx| {
-                                                        this.download_selected(window, cx);
-                                                    },
-                                                )),
-                                        )
-                                        .item(
-                                            PopupMenuItem::new(t!("FileManager.delete"))
-                                                .icon(IconName::Remove)
-                                                .disabled(!has_selection)
-                                                .on_click(window.listener_for(
-                                                    &delete_panel,
-                                                    move |this, _, window, cx| {
-                                                        this.delete_selected(window, cx);
-                                                    },
-                                                )),
-                                        )
+                                    menu.item(
+                                        PopupMenuItem::new(t!("FileManager.paste"))
+                                            .icon(IconName::Paste)
+                                            .disabled(!can_paste)
+                                            .on_click(window.listener_for(
+                                                &paste_panel,
+                                                move |this, _, window, cx| {
+                                                    this.paste_remote_file_clipboard(
+                                                        paste_target_dir.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                },
+                                            )),
+                                    )
+                                    .separator()
+                                    .item(
+                                        PopupMenuItem::new(t!("FileManager.upload_file"))
+                                            .icon(IconName::Upload)
+                                            .on_click(window.listener_for(
+                                                &upload_files_panel,
+                                                move |this, _, window, cx| {
+                                                    this.select_and_upload_files(window, cx);
+                                                },
+                                            )),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new(t!("FileManager.upload_folder"))
+                                            .icon(IconName::Upload)
+                                            .on_click(window.listener_for(
+                                                &upload_folder_panel,
+                                                move |this, _, window, cx| {
+                                                    this.select_and_upload_folder(window, cx);
+                                                },
+                                            )),
+                                    )
+                                    .separator()
+                                    .item(
+                                        PopupMenuItem::new(t!("FileManager.new_file"))
+                                            .icon(IconName::File)
+                                            .on_click(window.listener_for(
+                                                &new_file_panel,
+                                                move |this, _, window, cx| {
+                                                    this.show_new_file_dialog(window, cx);
+                                                },
+                                            )),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new(t!("FileManager.new_folder"))
+                                            .icon(IconName::NewFolder)
+                                            .on_click(window.listener_for(
+                                                &new_folder_panel,
+                                                move |this, _, window, cx| {
+                                                    this.show_new_folder_dialog(window, cx);
+                                                },
+                                            )),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new(t!("FileManager.download"))
+                                            .icon(IconName::ArrowDown)
+                                            .disabled(!has_selection)
+                                            .on_click(window.listener_for(
+                                                &download_panel,
+                                                move |this, _, window, cx| {
+                                                    this.download_selected(window, cx);
+                                                },
+                                            )),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new(t!("FileManager.delete"))
+                                            .icon(IconName::Remove)
+                                            .disabled(!has_selection)
+                                            .on_click(window.listener_for(
+                                                &delete_panel,
+                                                move |this, _, window, cx| {
+                                                    this.delete_selected(window, cx);
+                                                },
+                                            )),
+                                    )
                                 },
                             ),
                     )
                     .child(div().flex_1())
+                    // 在独立页签中打开 SFTP
+                    .child(
+                        div()
+                            .id("fm-open-sftp")
+                            .cursor_pointer()
+                            .rounded_md()
+                            .p(px(5.))
+                            .hover(move |s| s.bg(hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _window, cx| {
+                                    cx.emit(FileManagerPanelEvent::OpenSftp(
+                                        this.stored_connection.clone(),
+                                    ));
+                                }),
+                            )
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(t!("FileManager.open_sftp").to_string())
+                                    .build(window, cx)
+                            })
+                            .child(
+                                Icon::new(IconName::FolderOpen)
+                                    .small()
+                                    .text_color(muted_foreground),
+                            ),
+                    )
+                    // 自动跟随终端工作目录开关
+                    .child({
+                        let follow_terminal_cwd = self.follow_terminal_cwd;
+                        let toggle_color = toggle_icon_color(follow_terminal_cwd, &self.colors);
+                        div()
+                            .id("fm-follow-terminal")
+                            .cursor_pointer()
+                            .rounded_md()
+                            .p(px(5.))
+                            .hover(move |s| s.bg(hover))
+                            .when(follow_terminal_cwd, |el| el.bg(hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |_this, _, _window, cx| {
+                                    cx.emit(FileManagerPanelEvent::ToggleFollowTerminalCwd);
+                                }),
+                            )
+                            .tooltip(move |window, cx| {
+                                let key = if follow_terminal_cwd {
+                                    "FileManager.follow_terminal_dir_on"
+                                } else {
+                                    "FileManager.follow_terminal_dir_off"
+                                };
+                                Tooltip::new(t!(key).to_string()).build(window, cx)
+                            })
+                            .child(
+                                Icon::new(IconName::LocateActiveTab)
+                                    .small()
+                                    .text_color(toggle_color),
+                            )
+                    })
                     // 同步终端工作目录按钮
                     .child(
                         div()
@@ -4038,6 +4867,38 @@ impl FileManagerPanel {
                                     .text_color(muted_foreground),
                             ),
                     )
+                    // 定位到终端目录按钮（当前面板目录 → 终端 cd）
+                    //
+                    // 与上面的「同步终端目录」互为反方向：那个把终端的 cwd 拉到面板，
+                    // 这个把面板当前目录推给终端（issue #359）。
+                    .child({
+                        let locate_target = self.locate_in_terminal_target();
+                        let clickable = locate_target.is_some();
+                        div()
+                            .id("fm-locate-terminal")
+                            .cursor_pointer()
+                            .rounded_md()
+                            .p(px(5.))
+                            .when(!clickable, |el| el.opacity(0.4))
+                            .when(clickable, |el| el.hover(move |s| s.bg(hover)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |_this, _, _window, cx| {
+                                    if let Some(path) = locate_target.clone() {
+                                        cx.emit(FileManagerPanelEvent::CdToTerminal(path));
+                                    }
+                                }),
+                            )
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(t!("FileManager.locate_terminal_dir").to_string())
+                                    .build(window, cx)
+                            })
+                            .child(
+                                Icon::new(IconName::SquareTerminal)
+                                    .small()
+                                    .text_color(muted_foreground),
+                            )
+                    })
                     // 刷新按钮
                     .child(
                         div()
@@ -4049,6 +4910,8 @@ impl FileManagerPanel {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _window, cx| {
+                                    // 手动刷新是用户显式重试，重新给予回退额度。
+                                    this.navigation_recovery.reset();
                                     this.refresh_dir(cx);
                                 }),
                             )
@@ -4063,14 +4926,16 @@ impl FileManagerPanel {
                             ),
                     )
                     // 隐藏文件开关
-                    .child(
+                    .child({
+                        let show_hidden = self.show_hidden;
+                        let toggle_color = toggle_icon_color(show_hidden, &self.colors);
                         div()
                             .id("fm-hidden")
                             .cursor_pointer()
                             .rounded_md()
                             .p(px(5.))
                             .hover(move |s| s.bg(hover))
-                            .when(self.show_hidden, |el| el.bg(hover))
+                            .when(show_hidden, |el| el.bg(hover))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _window, cx| {
@@ -4084,12 +4949,8 @@ impl FileManagerPanel {
                                 Tooltip::new(t!("FileManager.toggle_hidden").to_string())
                                     .build(window, cx)
                             })
-                            .child(
-                                Icon::new(IconName::Eye)
-                                    .small()
-                                    .text_color(muted_foreground),
-                            ),
-                    )
+                            .child(Icon::new(IconName::Eye).small().text_color(toggle_color))
+                    })
                     .child(self.render_frame_options_button(cx))
                     // 关闭按钮
                     .child(
@@ -4119,6 +4980,7 @@ impl FileManagerPanel {
                     .pb_2()
                     .gap_1()
                     .items_center()
+                    .child(self.render_target_picker(cx))
                     .child(if self.path_editing {
                         h_flex()
                             .id("fm-path-editor")
@@ -4135,7 +4997,6 @@ impl FileManagerPanel {
                                     .appearance(false)
                                     .cleanable(false)
                                     .text_color(foreground)
-                                    .caret_color(accent)
                                     .w_full(),
                             )
                             .into_any_element()
@@ -4164,13 +5025,14 @@ impl FileManagerPanel {
                     })
                     .child(
                         Button::new("fm-toggle-favorite")
-                            .ghost()
+                            .custom(self.colors.icon_button_variant(muted_foreground, cx))
                             .small()
                             .icon(if is_favorite {
                                 IconName::StarFill
                             } else {
                                 IconName::Star
                             })
+                            .text_color(muted_foreground)
                             .tooltip(if is_favorite {
                                 t!("FileManager.favorite_remove_current").to_string()
                             } else {
@@ -4189,13 +5051,88 @@ impl FileManagerPanel {
         let panel = cx.entity();
         let placement = self.frame_placement;
         Button::new("fm-frame-options")
-            .ghost()
+            .custom(
+                self.colors
+                    .icon_button_variant(self.colors.muted_foreground, cx),
+            )
             .small()
             .icon(IconName::Ellipsis)
+            .text_color(self.colors.muted_foreground)
             .tooltip(t!("FileManager.panel_options").to_string())
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
                 build_frame_options_menu(menu, panel.clone(), placement, window, cx)
             })
+    }
+
+    /// 远端目标选择器：指明面板正在浏览哪台主机，点击后切换。
+    ///
+    /// 终端可能停在堡垒机上，此时面板默认展示的就是堡垒机的文件系统。把当前目标
+    /// 显性化，用户才不会把堡垒机的目录误当成内层主机的；要浏览内层主机，就在这里
+    /// 选一台已保存的连接（例如配好跳板机的那台）。
+    fn render_target_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        // 连接名只显示前两个字符，其余用 `...` 省略：带环境后缀的长名字会把右侧
+        // 路径栏挤没。截断规则与 SFTP 端点切换按钮共用 `one_ui::short_label`，
+        // 宽度上限只作兜底。
+        let full_name = self.stored_connection.name.clone();
+        // 省略号只说明「还有」，截掉的部分只能靠 tooltip 补上。
+        let tooltip = format!("{full_name} · {}", t!("FileManager.target_tooltip"));
+
+        Button::new("fm-target")
+            // 同 `icon_button_variant` 的说明：ghost 变体的前景/悬停背景读全局
+            // 应用主题，必须用 custom variant 显式给终端配色。
+            .custom(self.colors.icon_button_variant(self.colors.foreground, cx))
+            .small()
+            .compact()
+            .icon(IconName::Server)
+            .label(one_ui::short_label(&full_name))
+            .max_w(px(one_ui::SHORT_LABEL_MAX_WIDTH))
+            .tooltip(tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_target_picker(window, cx);
+            }))
+    }
+
+    /// 打开目标选择弹窗：候选与 SFTP 的端点切换共用 `one_ui` 那套列表
+    /// （搜索、键盘选择、滚动都由它负责）。
+    fn open_target_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current_id = self.stored_connection.id;
+        let terminal_id = self.terminal_connection_id;
+        // 读存储放在打开时：终端启动之后用户可能刚新建过连接。
+        let entries: Vec<one_ui::PickerEntry<StoredConnection>> =
+            super::load_terminal_ai_connections(cx)
+                .into_iter()
+                .filter(is_file_browsable_connection)
+                .filter_map(|connection| {
+                    let id = connection.id?;
+                    // 行内容与 SFTP 端点切换对齐：名称 + 行尾 `user@host:port`。
+                    let endpoint = sftp_transfer::connection_endpoint_label(&connection);
+                    Some(one_ui::PickerEntry {
+                        id: SharedString::from(format!("fm-target-{id}")),
+                        title: connection.name.clone().into(),
+                        subtitle: (!endpoint.is_empty()).then(|| endpoint.into()),
+                        badge: (Some(id) == terminal_id)
+                            .then(|| t!("FileManager.target_terminal_badge").to_string().into()),
+                        icon: Icon::new(connection.connection_type.icon()),
+                        active: Some(id) == current_id,
+                        value: connection.clone(),
+                    })
+                })
+                .collect();
+        let panel = cx.entity();
+
+        one_ui::open_picker_dialog(
+            one_ui::PickerDialogLabels {
+                title: t!("FileManager.target_picker_title").to_string().into(),
+                search_placeholder: t!("FileManager.target_search").to_string().into(),
+                empty: t!("FileManager.target_empty").to_string().into(),
+            },
+            entries,
+            window,
+            cx,
+            move |connection, _window, cx| {
+                panel.update(cx, |this, cx| this.switch_target(connection.clone(), cx));
+            },
+        );
     }
 
     fn render_favorites_menu(
@@ -4230,6 +5167,7 @@ impl FileManagerPanel {
                     .ghost()
                     .small()
                     .icon(IconName::FolderOpen)
+                    .text_color(self.colors.muted_foreground)
                     .tooltip(t!("FileManager.favorite_open").to_string())
                     .disabled(!is_connected || !has_favorites),
             )
@@ -4401,7 +5339,6 @@ impl FileManagerPanel {
         let background = self.colors.background;
         let foreground = self.colors.foreground;
         let muted_foreground = self.colors.muted_foreground;
-        let accent = self.colors.accent;
 
         h_flex()
             .h_8()
@@ -4422,7 +5359,6 @@ impl FileManagerPanel {
                         .xsmall()
                         .appearance(false)
                         .text_color(foreground)
-                        .caret_color(accent)
                         .cleanable(has_query),
                 ),
             )
@@ -4434,6 +5370,54 @@ impl FileManagerPanel {
                         .child(format!("{}/{}", filtered_count, total_count)),
                 )
             })
+    }
+
+    /// 渲染「终端已切到另一台机器」的提示条。
+    ///
+    /// 多跳会话（堡垒机里再 `ssh`）无法自动跟随：远程文件会话建在导航用的
+    /// 那条 SSH 传输上，目标始终是配置里那台机器。这里显式说明状态并暂停
+    /// 目录同步，避免用户以为列表属于内层主机而对错误的主机做上传/删除。
+    fn render_foreign_host_notice(&self, host: String) -> impl IntoElement {
+        let muted = self.colors.muted;
+        let border = self.colors.border;
+        let foreground = self.colors.foreground;
+        let muted_foreground = self.colors.muted_foreground;
+        let connection_name = self.stored_connection.name.clone();
+
+        h_flex()
+            .id("fm-foreign-host-notice")
+            .px_2()
+            .py_1p5()
+            .gap_2()
+            .items_start()
+            .border_b_1()
+            .border_color(border)
+            .bg(muted)
+            .text_xs()
+            .child(
+                Icon::new(IconName::Info)
+                    .xsmall()
+                    .text_color(muted_foreground),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .gap_0p5()
+                    .text_color(foreground)
+                    .child(
+                        t!(
+                            "FileManager.foreign_host_notice",
+                            host = host,
+                            connection = connection_name
+                        )
+                        .to_string(),
+                    )
+                    .child(
+                        div()
+                            .text_color(muted_foreground)
+                            .child(t!("FileManager.foreign_host_hint").to_string()),
+                    ),
+            )
     }
 
     /// 渲染排序表头
@@ -4542,7 +5526,7 @@ impl FileManagerPanel {
                     .items_center()
                     .overflow_hidden()
                     .child(
-                        ObjectIcon::new(if is_dir {
+                        Icon::new(if is_dir {
                             IconName::Folder1
                         } else {
                             IconName::File
@@ -4618,7 +5602,7 @@ impl FileManagerPanel {
                     .flex_1()
                     .gap_1()
                     .items_center()
-                    .child(ObjectIcon::new(IconName::Folder1).with_size(IconSize::Small))
+                    .child(Icon::new(IconName::Folder1).with_size(IconSize::Small))
                     .child(div().text_sm().child("..")),
             )
             .child(div().w(SIZE_COLUMN_WIDTH))
@@ -4924,64 +5908,247 @@ impl FileManagerPanel {
         menu
     }
 
+    /// 文件列表空白处的目录级菜单。
+    ///
+    /// 重命名、编辑、下载、删除、属性等动作都依赖具体文件项，空白区域没有
+    /// 可作用的目标，因此这里只保留当前目录可执行的动作。
+    fn build_directory_context_menu(
+        menu: PopupMenu,
+        view: &Entity<Self>,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        let (current_path, is_connected, can_paste, show_hidden) = {
+            let state = view.read(cx);
+            let is_connected = state.connection_state == ConnectionState::Connected;
+            (
+                state.current_path.clone(),
+                is_connected,
+                can_paste_remote_file_clipboard(state.file_clipboard.as_ref(), is_connected),
+                state.show_hidden,
+            )
+        };
+
+        let view_paste = view.clone();
+        let view_new_file = view.clone();
+        let view_new_folder = view.clone();
+        let view_upload_file = view.clone();
+        let view_upload_folder = view.clone();
+        let view_favorite = view.clone();
+        let view_cd = view.clone();
+        let view_copy_path = view.clone();
+        let view_refresh = view.clone();
+        let view_toggle_hidden = view.clone();
+        let paste_target = current_path.clone();
+        let favorite_path = current_path.clone();
+        let terminal_path = current_path.clone();
+        let copied_path = current_path;
+
+        menu.min_w(px(190.0))
+            .item(
+                PopupMenuItem::new(t!("FileManager.paste"))
+                    .icon(IconName::Paste)
+                    .disabled(!can_paste)
+                    .on_click(
+                        window.listener_for(&view_paste, move |this, _, window, cx| {
+                            this.paste_remote_file_clipboard(paste_target.clone(), window, cx);
+                        }),
+                    ),
+            )
+            .separator()
+            .item(
+                PopupMenuItem::new(t!("FileManager.new_file"))
+                    .icon(IconName::File)
+                    .disabled(!is_connected)
+                    .on_click(
+                        window.listener_for(&view_new_file, move |this, _, window, cx| {
+                            this.show_new_file_dialog(window, cx);
+                        }),
+                    ),
+            )
+            .item(
+                PopupMenuItem::new(t!("FileManager.new_folder"))
+                    .icon(IconName::NewFolder)
+                    .disabled(!is_connected)
+                    .on_click(
+                        window.listener_for(&view_new_folder, move |this, _, window, cx| {
+                            this.show_new_folder_dialog(window, cx);
+                        }),
+                    ),
+            )
+            .separator()
+            .item(
+                PopupMenuItem::new(t!("FileManager.upload_file"))
+                    .icon(IconName::Upload)
+                    .disabled(!is_connected)
+                    .on_click(window.listener_for(
+                        &view_upload_file,
+                        move |this, _, window, cx| {
+                            this.select_and_upload_files(window, cx);
+                        },
+                    )),
+            )
+            .item(
+                PopupMenuItem::new(t!("FileManager.upload_folder"))
+                    .icon(IconName::Upload)
+                    .disabled(!is_connected)
+                    .on_click(window.listener_for(
+                        &view_upload_folder,
+                        move |this, _, window, cx| {
+                            this.select_and_upload_folder(window, cx);
+                        },
+                    )),
+            )
+            .separator()
+            .item(
+                PopupMenuItem::new(t!("FileManager.favorite_add_path"))
+                    .icon(IconName::Star)
+                    .disabled(!is_connected)
+                    .on_click(
+                        window.listener_for(&view_favorite, move |this, _, window, cx| {
+                            this.add_favorite_path(&favorite_path, window, cx);
+                        }),
+                    ),
+            )
+            .item(
+                PopupMenuItem::new(t!("FileManager.cd_to_terminal"))
+                    .icon(IconName::SquareTerminal)
+                    .disabled(!is_connected)
+                    .on_click(window.listener_for(&view_cd, move |_this, _, _, cx| {
+                        cx.emit(FileManagerPanelEvent::CdToTerminal(terminal_path.clone()));
+                    })),
+            )
+            .item(
+                PopupMenuItem::new(t!("FileManager.copy_path"))
+                    .icon(IconName::Copy)
+                    .on_click(
+                        window.listener_for(&view_copy_path, move |_this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copied_path.clone()));
+                        }),
+                    ),
+            )
+            .separator()
+            .item(
+                PopupMenuItem::new(t!("FileManager.refresh"))
+                    .icon(IconName::Refresh)
+                    .on_click(window.listener_for(&view_refresh, move |this, _, _, cx| {
+                        this.refresh_dir(cx);
+                    })),
+            )
+            .item(
+                PopupMenuItem::new(t!("FileManager.toggle_hidden"))
+                    .icon(IconName::Eye)
+                    .checked(show_hidden)
+                    .on_click(
+                        window.listener_for(&view_toggle_hidden, move |this, _, _, cx| {
+                            this.show_hidden = !this.show_hidden;
+                            this.apply_filter();
+                            this.clear_selection();
+                            cx.notify();
+                        }),
+                    ),
+            )
+    }
+
     /// 渲染底部传输进度条（紧凑型，适合侧边栏窄宽度）
     fn render_transfer_progress(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(task) = self.transfer_queue.active_task() else {
+        let view = self
+            .upload_progress_view(cx)
+            .or_else(|| self.local_progress_view());
+        let Some(view) = view else {
             return div().into_any_element();
         };
-        let border = self.colors.border;
-        let panel = self.colors.muted;
-        let hover = self.colors.muted.opacity(0.72);
-        let muted_foreground = self.colors.muted_foreground;
+        self.render_transfer_progress_view(view, cx)
+    }
 
+    fn upload_progress_view(&self, cx: &mut Context<Self>) -> Option<TransferProgressView> {
+        self.global_executor.read_with(cx, |executor, _| {
+            let snapshot = executor.active_for_connection(&self.upload_connection_identity)?;
+            let icon = match snapshot.operation {
+                SftpTransferOperation::Upload => IconName::ArrowUp,
+                SftpTransferOperation::Download => IconName::ArrowDown,
+                SftpTransferOperation::DeleteRemote => IconName::Remove,
+            };
+            Some(TransferProgressView {
+                icon,
+                label: snapshot.display_name,
+                transferred: snapshot.transferred,
+                total: snapshot.total.unwrap_or(0),
+                speed: snapshot.speed,
+                current_file: snapshot.current_file,
+                state: upload_progress_state(&snapshot.state),
+                pending_count: executor.pending_count(&self.upload_connection_identity),
+                cancel_target: TransferCancelTarget::Global(snapshot.id),
+            })
+        })
+    }
+
+    fn local_progress_view(&self) -> Option<TransferProgressView> {
+        let task = self.transfer_queue.active_task()?;
         let (icon, label) = match &task.operation {
-            TransferOperation::Upload { local_path, .. } => (
-                IconName::ArrowUp,
-                local_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default(),
-            ),
             TransferOperation::Download { remote_path, .. } => {
                 let name = remote_path.rsplit('/').next().unwrap_or(remote_path);
                 (IconName::ArrowDown, name.to_string())
             }
-            TransferOperation::Delete { targets, .. } => (
-                IconName::Remove,
-                t!("FileManager.delete_n_items", count = targets.len()).to_string(),
-            ),
         };
+        Some(TransferProgressView {
+            icon,
+            label,
+            transferred: task.shared_progress.transferred.load(Ordering::Relaxed),
+            total: task.shared_progress.total.load(Ordering::Relaxed),
+            speed: f64::from_bits(task.shared_progress.speed.load(Ordering::Relaxed)),
+            current_file: task
+                .shared_progress
+                .current_file
+                .read()
+                .ok()
+                .and_then(|current| current.clone()),
+            state: local_progress_state(&task.state),
+            pending_count: self.transfer_queue.pending_count(),
+            cancel_target: TransferCancelTarget::Local(task.id),
+        })
+    }
 
-        let transferred = task.shared_progress.transferred.load(Ordering::Relaxed);
-        let total = task.shared_progress.total.load(Ordering::Relaxed);
-        let speed_bits = task.shared_progress.speed.load(Ordering::Relaxed);
-        let speed = f64::from_bits(speed_bits);
-
+    fn render_transfer_progress_view(
+        &self,
+        view: TransferProgressView,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let border = self.colors.border;
+        let panel = self.colors.muted;
+        let hover = self.colors.muted.opacity(0.72);
+        let muted_foreground = self.colors.muted_foreground;
+        let TransferProgressView {
+            icon,
+            label,
+            transferred,
+            total,
+            speed,
+            current_file,
+            state,
+            pending_count,
+            cancel_target,
+        } = view;
         let progress_pct = if total > 0 {
             (transferred as f64 / total as f64 * 100.0) as u32
         } else {
             0
         };
-
-        let task_id = task.id;
-        let is_running = task.state == TransferTaskState::Running;
-        let pending_count = self.transfer_queue.pending_count();
-
-        let status_text = match task.state {
-            TransferTaskState::Pending => t!("FileManager.transfer_pending").to_string(),
-            TransferTaskState::Running => {
-                if is_running && speed > 0.0 {
+        let status_text = match state {
+            TransferProgressState::Pending => t!("FileManager.transfer_pending").to_string(),
+            TransferProgressState::Running => {
+                if speed > 0.0 {
                     format!("{}% {}", progress_pct, format_speed(speed))
                 } else {
                     format!("{}%", progress_pct)
                 }
             }
-            TransferTaskState::Completed => t!("FileManager.transfer_done").to_string(),
-            TransferTaskState::Failed => t!("FileManager.transfer_failed").to_string(),
-            TransferTaskState::Cancelled => t!("FileManager.transfer_cancelled").to_string(),
+            TransferProgressState::Cancelling => t!("FileManager.transfer_cancelled").to_string(),
         };
-
-        let tooltip_label = label.clone();
+        let has_current_file = current_file.is_some();
+        let display_label = transfer_progress_display_label(label, current_file);
+        let tooltip_label = display_label.clone();
+        let can_cancel = !matches!(state, TransferProgressState::Cancelling);
 
         v_flex()
             .border_t_1()
@@ -5000,11 +6167,14 @@ impl FileManagerPanel {
                         div()
                             .id("fm-transfer-name")
                             .flex_1()
+                            .min_w_0()
                             .text_xs()
                             .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .child(label)
+                            .child(marquee_text(
+                                "fm-transfer-name-marquee",
+                                display_label,
+                                matches!(state, TransferProgressState::Running) && has_current_file,
+                            ))
                             .tooltip(move |window, cx| {
                                 Tooltip::new(tooltip_label.clone()).build(window, cx)
                             }),
@@ -5015,30 +6185,27 @@ impl FileManagerPanel {
                             .text_color(muted_foreground)
                             .child(status_text),
                     )
-                    .when(
-                        is_running || task.state == TransferTaskState::Pending,
-                        |el| {
-                            el.child(
-                                div()
-                                    .id("fm-cancel-transfer")
-                                    .cursor_pointer()
-                                    .rounded_md()
-                                    .p(px(2.))
-                                    .hover(move |s| s.bg(hover))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _window, cx| {
-                                            this.cancel_transfer(task_id, cx);
-                                        }),
-                                    )
-                                    .child(
-                                        Icon::new(IconName::Close)
-                                            .xsmall()
-                                            .text_color(muted_foreground),
-                                    ),
-                            )
-                        },
-                    ),
+                    .when(can_cancel, |el| {
+                        el.child(
+                            div()
+                                .id("fm-cancel-transfer")
+                                .cursor_pointer()
+                                .rounded_md()
+                                .p(px(2.))
+                                .hover(move |s| s.bg(hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _window, cx| {
+                                        this.cancel_transfer_target(cancel_target, cx);
+                                    }),
+                                )
+                                .child(
+                                    Icon::new(IconName::Close)
+                                        .xsmall()
+                                        .text_color(muted_foreground),
+                                ),
+                        )
+                    }),
             )
             // 第二行：进度条 + 排队数
             .child(
@@ -5047,7 +6214,9 @@ impl FileManagerPanel {
                     .items_center()
                     .child(
                         div().flex_1().child(
-                            Progress::new("fm-transfer-progress").value(progress_pct as f32),
+                            Progress::new("fm-transfer-progress")
+                                .with_size(Size::Small)
+                                .value(progress_pct as f32),
                         ),
                     )
                     .when(pending_count > 0, |el| {
@@ -5062,49 +6231,14 @@ impl FileManagerPanel {
             .into_any_element()
     }
 
-    fn render_extract_progress(&self, _cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(extract) = self.active_extract.clone() else {
-            return div().into_any_element();
-        };
-        let tooltip_label = extract.path.clone();
-        let border = self.colors.border;
-        let panel = self.colors.muted;
-        let muted_foreground = self.colors.muted_foreground;
-
-        h_flex()
-            .border_t_1()
-            .border_color(border)
-            .bg(panel)
-            .px_2()
-            .py_1()
-            .gap_2()
-            .items_center()
-            .child(Spinner::new().small())
-            .child(
-                Icon::new(IconName::Unarchive)
-                    .xsmall()
-                    .text_color(muted_foreground),
-            )
-            .child(
-                div()
-                    .id("fm-extract-name")
-                    .flex_1()
-                    .text_xs()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .child(extract.name)
-                    .tooltip(move |window, cx| {
-                        Tooltip::new(tooltip_label.clone()).build(window, cx)
-                    }),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(muted_foreground)
-                    .child(t!("FileManager.extract_running")),
-            )
-            .into_any_element()
+    fn cancel_transfer_target(&mut self, target: TransferCancelTarget, cx: &mut Context<Self>) {
+        match target {
+            TransferCancelTarget::Global(id) => {
+                self.global_executor
+                    .update(cx, |executor, cx| executor.cancel(id, cx));
+            }
+            TransferCancelTarget::Local(id) => self.cancel_transfer(id, cx),
+        }
     }
 
     /// 渲染连接中状态
@@ -5227,11 +6361,16 @@ impl FileManagerPanel {
         };
         let scroll_handle = self.scroll_handle.clone();
         let is_loading = self.loading;
-        let has_active_transfer = self.transfer_queue.has_active();
-        let has_active_extract = self.active_extract.is_some();
+        let has_active_transfer = self.transfer_queue.has_active()
+            || self.global_executor.read_with(cx, |executor, _| {
+                executor
+                    .active_for_connection(&self.upload_connection_identity)
+                    .is_some()
+            });
         let background = self.colors.background;
         let foreground = self.colors.foreground;
         let hover = self.colors.muted.opacity(0.72);
+        let directory_menu_view = cx.entity();
 
         v_flex()
             .size_full()
@@ -5267,6 +6406,10 @@ impl FileManagerPanel {
                                 this.prepare_uploads(file_paths, &remote_dir, window, cx);
                             }
                         }))
+                        .on_drop(cx.listener(|this, drag: &FileManagerDrag, window, cx| {
+                            let target_dir = this.current_path.clone();
+                            this.move_dragged_entry_to(drag, target_dir, window, cx);
+                        }))
                         .child(
                             uniform_list("fm-file-list", total_count, {
                                 cx.processor(
@@ -5274,7 +6417,6 @@ impl FileManagerPanel {
                                         let current_path = state.current_path.clone();
                                         let has_parent = !state.is_at_root();
                                         let view = cx.entity();
-                                        let menu_style = state.menu_style();
                                         range
                                             .map(|list_ix| {
                                                 // 上级目录行
@@ -5311,10 +6453,35 @@ impl FileManagerPanel {
                                                 let ctx_full_path = full_path.clone();
                                                 let ctx_is_dir = is_dir;
                                                 let ctx_view = view.clone();
+                                                let drag_payload = FileManagerDrag {
+                                                    name: item_name.clone(),
+                                                    source_path: full_path.clone(),
+                                                    is_dir,
+                                                    size: item.size,
+                                                };
                                                 div()
                                                     .id(list_ix)
                                                     .cursor_pointer()
                                                     .hover(move |s| s.bg(hover))
+                                                    .on_drag(drag_payload, |drag, _, _, cx| {
+                                                        cx.new(|_| drag.clone())
+                                                    })
+                                                    .on_drop(cx.listener({
+                                                        let drop_target = full_path.clone();
+                                                        move |this,
+                                                              drag: &FileManagerDrag,
+                                                              window,
+                                                              cx| {
+                                                            if is_dir {
+                                                                this.move_dragged_entry_to(
+                                                                    drag,
+                                                                    drop_target.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        }
+                                                    }))
                                                     .on_mouse_down(
                                                         MouseButton::Left,
                                                         cx.listener(
@@ -5324,7 +6491,7 @@ impl FileManagerPanel {
                                                                   cx| {
                                                                 let mode = selection_mode(
                                                                     event.modifiers.shift,
-                                                                    event.modifiers.secondary(),
+                                                                    event.modifiers.secondary(cx),
                                                                 );
                                                                 this.select_row(
                                                                     filtered_ix,
@@ -5343,7 +6510,7 @@ impl FileManagerPanel {
                                                                     cx,
                                                                 );
                                                             } else {
-                                                                this.open_remote_file(
+                                                                this.open_remote_file_default(
                                                                     fp.clone(),
                                                                     window,
                                                                     cx,
@@ -5362,7 +6529,7 @@ impl FileManagerPanel {
                                                                 &ctx_view,
                                                                 window,
                                                                 cx,
-                                                            ).local_style(menu_style)
+                                                            )
                                                         },
                                                     )
                                                     .child(state.render_file_row(
@@ -5388,15 +6555,20 @@ impl FileManagerPanel {
                             foreground,
                             cx.theme().drop_target,
                             cx.theme().drag_border,
-                        )),
+                        ))
+                        .context_menu(move |menu, window, cx| {
+                            Self::build_directory_context_menu(
+                                menu,
+                                &directory_menu_view,
+                                window,
+                                cx,
+                            )
+                        }),
                 )
             })
             // 底部传输进度条
             .when(has_active_transfer, |el| {
                 el.child(self.render_transfer_progress(cx))
-            })
-            .when(!has_active_transfer && has_active_extract, |el| {
-                el.child(self.render_extract_progress(cx))
             })
     }
 }
@@ -5458,34 +6630,1464 @@ impl Render for FileManagerPanel {
         let background = self.colors.background;
         let foreground = self.colors.foreground;
 
-        v_flex()
+        let mut root = v_flex()
             .size_full()
             .track_focus(&self.focus_handle)
             .key_context(FILE_MANAGER_CONTEXT)
             .on_action(cx.listener(|this, _: &PasteUpload, window, cx| {
                 this.paste_upload_from_clipboard(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &NavigateParent, _, cx| {
+                if this.connection_state == ConnectionState::Connected {
+                    this.go_parent(cx);
+                }
+            }))
             .bg(background)
-            .text_color(foreground)
-            .child(match state {
-                ConnectionState::Idle => self.render_idle(cx).into_any_element(),
-                ConnectionState::Connecting => self.render_connecting(cx).into_any_element(),
-                ConnectionState::Connected => self.render_file_list(cx).into_any_element(),
-                ConnectionState::Error(ref msg) => self.render_error(msg, cx).into_any_element(),
-            })
+            .text_color(foreground);
+
+        if let Some(host) = self.reported_host_tracker.foreign_host.clone() {
+            root = root.child(self.render_foreign_host_notice(host));
+        }
+
+        root.child(match state {
+            ConnectionState::Idle => self.render_idle(cx).into_any_element(),
+            ConnectionState::Connecting => self.render_connecting(cx).into_any_element(),
+            ConnectionState::Connected => self.render_file_list(cx).into_any_element(),
+            ConnectionState::Error(ref msg) => self.render_error(msg, cx).into_any_element(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod follow_suspension_tests {
+    use super::should_suspend_follow;
+
+    #[test]
+    fn follow_failure_is_attributed_to_following_only_for_the_same_path() {
+        assert!(should_suspend_follow("/home/u", Some("/home/u")));
+    }
+
+    #[test]
+    fn failure_of_a_path_the_user_opened_is_not_blamed_on_following() {
+        // 用户自己点进去的目录：即使刚刚跟随失败过，也不该因此停用跟随。
+        assert!(!should_suspend_follow("/home/u", None));
+        assert!(!should_suspend_follow("/var/log", Some("/home/u")));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        ConnectionState, NavigationRecoveryPlan, RemoteClipboardEntry, RemoteClipboardKind,
-        RemoteFileClipboard, build_navigation_recovery_plan, build_retry_reset_plan,
-        can_paste_remote_file_clipboard, clear_remote_listing_state, frame_move_options,
-        should_apply_directory_result, should_refresh_after_upload,
+        ConnectionState, FileConflictChoice, NAVIGATION_RECOVERY_MAX_ATTEMPTS, NavigationRecovery,
+        NavigationRecoveryPlan, PendingUpload, RemoteClipboardEntry, RemoteClipboardKind,
+        RemoteFileClipboard, ReportedHostDecision, ReportedHostTracker, ReportedWorkingDir,
+        SharedProgress, TerminalColors, TransferCancelTarget, TransferOperation, TransferQueue,
+        TransferTask, TransferTaskState, build_navigation_recovery_plan, build_retry_reset_plan,
+        can_paste_remote_file_clipboard, classify_reported_host, clear_remote_listing_state,
+        frame_move_options, global_transfer_action, is_file_browsable_connection,
+        resolve_upload_conflict, should_apply_directory_result, should_refresh_after_delete,
+        should_refresh_after_upload, toggle_icon_color, transfer_progress_display_label,
     };
+    use crate::transfer_notice::TransferAction;
+    use anyhow::{Result, anyhow};
+    use async_trait::async_trait;
+    use gpui::{AppContext, Entity, TestAppContext, WindowHandle};
+    use gpui_component::Root;
     use one_core::sidebar_contribution::SidebarPlacement;
-    use std::collections::HashSet;
+    use one_core::storage::connection::SqliteConnection;
+    use one_core::storage::models::SshAuthMethod;
+    use one_core::storage::{
+        GlobalStorageState, SftpFavoritePathRepository, SshParams, StorageManager,
+        migration::run_migrations,
+    };
+    use sftp::DirectoryConflictPolicy;
+    use sftp::ProgressCallback;
+    use sftp_transfer::{
+        MAX_CONCURRENT_TRANSFERS_PER_CONNECTION, SftpConnectionIdentity, SftpDeleteRemoteExecution,
+        SftpDownloadExecution, SftpRemoteDeleteEntry, SftpTransferEvent, SftpTransferExecutor,
+        SftpTransferId, SftpTransferOperation, SftpTransferProvider, SftpTransferState,
+        SftpUploadConnection, SftpUploadExecution, delete_remote_task_key,
+    };
+    use ssh::{HostKeyVerifier, SshAuth, SshConnectConfig, SshSessionManager};
+    use std::collections::{HashMap, HashSet};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use tokio::sync::oneshot;
+
+    fn test_download_task(id: usize, cancelled: bool) -> TransferTask {
+        let shared_progress = SharedProgress::new();
+        shared_progress
+            .cancelled
+            .store(cancelled, Ordering::Relaxed);
+        TransferTask {
+            id,
+            operation: TransferOperation::Download {
+                remote_path: format!("/remote/{id}.txt"),
+                local_path: PathBuf::from(format!("/tmp/{id}.txt")),
+                is_dir: false,
+            },
+            state: TransferTaskState::Pending,
+            shared_progress,
+            error: None,
+        }
+    }
+
+    fn pending_directory(has_conflict: bool) -> PendingUpload {
+        PendingUpload {
+            name: "folder".to_string(),
+            local_path: PathBuf::from("/tmp/folder"),
+            remote_path: "/remote/folder".to_string(),
+            is_dir: true,
+            has_conflict,
+            directory_conflict_policy: DirectoryConflictPolicy::Merge,
+        }
+    }
+
+    fn delete_target(name: &str, is_dir: bool) -> super::DeleteTarget {
+        super::DeleteTarget {
+            name: name.to_string(),
+            path: format!("/remote/{name}"),
+            is_dir,
+        }
+    }
+
+    fn test_stored_connection() -> one_core::storage::models::StoredConnection {
+        let mut connection = one_core::storage::models::StoredConnection::new_ssh(
+            "Terminal file manager test".to_string(),
+            SshParams {
+                otp: None,
+                remote_file: None,
+                sftp_default_directory: None,
+                disabled_jump_server: None,
+                sftp_account: None,
+                host: "terminal-file-manager-test.internal".to_string(),
+                port: 2222,
+                username: "deploy".to_string(),
+                auth_method: SshAuthMethod::Agent,
+                credential_reference: None,
+                prompt_username: None,
+                prompt_password: None,
+                keyboard_interactive: None,
+                terminal_encoding: Default::default(),
+                terminal_type: Default::default(),
+                connect_timeout: Some(1),
+                keepalive_interval: None,
+                keepalive_max: None,
+                default_directory: None,
+                init_script: None,
+                disable_shell_integration: None,
+                x11_forwarding: None,
+                allow_legacy_algorithms: None,
+                forward_agent: None,
+                agent_forward_key: None,
+                jump_server: None,
+                proxy: None,
+                os_id: None,
+                icon: None,
+                icon_file_path: None,
+                account_expect: Default::default(),
+                proxy_command: None,
+            },
+            None,
+        );
+        connection.id = Some(7);
+        connection
+    }
+
+    fn test_ftp_stored_connection() -> one_core::storage::models::StoredConnection {
+        let mut connection = one_core::storage::models::StoredConnection::new_ssh(
+            "Terminal file manager ftp test".to_string(),
+            SshParams {
+                otp: None,
+                remote_file: Some(one_core::storage::models::RemoteFileParams {
+                    protocol: one_core::storage::models::RemoteFileProtocol::Ftp,
+                    ftp: Some(one_core::storage::models::FtpParams {
+                        host: "localhost".to_string(),
+                        port: 2121,
+                        username: "testuser".to_string(),
+                        password: "testpass".to_string(),
+                        credential_reference: None,
+                        prompt_username: None,
+                        prompt_password: None,
+                        passive_mode: true,
+                        use_tls: true,
+                        connect_timeout: Some(3),
+                    }),
+                }),
+                sftp_default_directory: None,
+                disabled_jump_server: None,
+                sftp_account: None,
+                host: "terminal-file-manager-test.internal".to_string(),
+                port: 2222,
+                username: "deploy".to_string(),
+                auth_method: SshAuthMethod::Agent,
+                credential_reference: None,
+                prompt_username: None,
+                prompt_password: None,
+                keyboard_interactive: None,
+                terminal_encoding: Default::default(),
+                terminal_type: Default::default(),
+                connect_timeout: Some(1),
+                keepalive_interval: None,
+                keepalive_max: None,
+                default_directory: None,
+                init_script: None,
+                disable_shell_integration: None,
+                x11_forwarding: None,
+                allow_legacy_algorithms: None,
+                forward_agent: None,
+                agent_forward_key: None,
+                jump_server: None,
+                proxy: None,
+                os_id: None,
+                icon: None,
+                icon_file_path: None,
+                account_expect: Default::default(),
+                proxy_command: None,
+            },
+            None,
+        );
+        connection.id = Some(8);
+        connection
+    }
+
+    fn test_other_host_connection() -> one_core::storage::models::StoredConnection {
+        let mut connection = one_core::storage::models::StoredConnection::new_ssh(
+            "主机 B".to_string(),
+            SshParams {
+                otp: None,
+                remote_file: None,
+                sftp_default_directory: None,
+                disabled_jump_server: None,
+                sftp_account: None,
+                host: "host-b.internal".to_string(),
+                port: 22,
+                username: "deploy".to_string(),
+                auth_method: SshAuthMethod::Agent,
+                credential_reference: None,
+                prompt_username: None,
+                prompt_password: None,
+                keyboard_interactive: None,
+                terminal_encoding: Default::default(),
+                terminal_type: Default::default(),
+                connect_timeout: Some(1),
+                keepalive_interval: None,
+                keepalive_max: None,
+                default_directory: None,
+                init_script: None,
+                disable_shell_integration: None,
+                x11_forwarding: None,
+                allow_legacy_algorithms: None,
+                forward_agent: None,
+                agent_forward_key: None,
+                jump_server: None,
+                proxy: None,
+                os_id: None,
+                icon: None,
+                icon_file_path: None,
+                account_expect: Default::default(),
+                proxy_command: None,
+            },
+            None,
+        );
+        connection.id = Some(9);
+        connection
+    }
+
+    #[test]
+    fn file_browsable_targets_are_ssh_and_ftp_only() {
+        assert!(is_file_browsable_connection(&test_stored_connection()));
+        assert!(is_file_browsable_connection(&test_ftp_stored_connection()));
+
+        // 数据库连接同样带 host 字段，但不能当作文件浏览目标。
+        let mut database = test_stored_connection();
+        database.connection_type = one_core::storage::ConnectionType::Database;
+        assert!(!is_file_browsable_connection(&database));
+    }
+
+    #[test]
+    fn target_endpoint_label_reads_ftp_params_for_ftp_connections() {
+        assert_eq!(
+            sftp_transfer::connection_endpoint_label(&test_stored_connection()),
+            "deploy@terminal-file-manager-test.internal:2222"
+        );
+        assert_eq!(
+            sftp_transfer::connection_endpoint_label(&test_ftp_stored_connection()),
+            "testuser@localhost:2121"
+        );
+    }
+
+    /// 目标选择器只展示短标签（`one_ui::short_label`），完整连接名进 tooltip；
+    /// 另留一个宽度上限兜底，免得异常宽字形把右侧路径栏挤走。
+    #[test]
+    fn target_picker_caps_its_width_and_keeps_the_full_name_in_the_tooltip() {
+        let source = include_str!("file_manager_panel.rs");
+        let picker = source
+            .split("fn render_target_picker")
+            .nth(1)
+            .and_then(|source| source.split("fn open_target_picker").next())
+            .expect("target picker source");
+
+        assert!(picker.contains(".max_w(px(one_ui::SHORT_LABEL_MAX_WIDTH))"));
+        assert!(picker.contains(".label(one_ui::short_label(&full_name))"));
+        assert!(picker.contains(r#"let tooltip = format!("{full_name} · {}""#));
+        assert!(picker.contains(r#"t!("FileManager.target_tooltip")"#));
+    }
+
+    /// 切到另一台主机后必须停用目录跟随，并且不能在切回时留下外来状态。
+    #[gpui::test]
+    async fn switching_target_leaves_the_terminal_host_and_suspends_following(
+        mut cx: &mut TestAppContext,
+    ) {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let (_provider, _executor, panel, _window) = file_manager_fixture(&mut cx, &temp_dir);
+
+        // 初始：面板就绑在终端那条连接上，跟随可用。
+        assert!(!panel.read_with(cx, |panel, _| panel.is_foreign_target()));
+        assert!(panel.read_with(cx, |panel, _| panel.terminal_follow_active()));
+
+        panel.update(cx, |panel, cx| {
+            panel.switch_target(test_other_host_connection(), cx)
+        });
+
+        assert!(panel.read_with(cx, |panel, _| panel.is_foreign_target()));
+        assert!(!panel.read_with(cx, |panel, _| panel.terminal_follow_active()));
+        assert_eq!(
+            panel.read_with(cx, |panel, _| panel.target_name().to_string()),
+            "主机 B"
+        );
+
+        // 切回终端那条连接：跟随恢复。
+        panel.update(cx, |panel, cx| {
+            panel.switch_target(test_stored_connection(), cx)
+        });
+
+        assert!(!panel.read_with(cx, |panel, _| panel.is_foreign_target()));
+        assert!(panel.read_with(cx, |panel, _| panel.terminal_follow_active()));
+    }
+
+    /// 切换目标必须丢掉上一台机器的目录状态。
+    ///
+    /// 这条用例专门挡一个回归：`build_retry_reset_plan` 在 `working_dir` 为 `None`
+    /// 时会回退到**当前**路径，所以直接复用 `reset_connection_for_retry(None)`
+    /// 会把旧主机的目录当成新目标的起点。
+    #[gpui::test]
+    async fn switching_target_drops_the_previous_host_path(mut cx: &mut TestAppContext) {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let (_provider, _executor, panel, _window) = file_manager_fixture(&mut cx, &temp_dir);
+
+        // 先让面板处于"上一台机器"的目录（未连接时 set_initial_working_dir 会落到
+        // current_path / working_dir_hint）。
+        panel.update(cx, |panel, _cx| {
+            panel.set_initial_working_dir(ReportedWorkingDir::new(
+                None,
+                "/srv/previous-host".to_string(),
+            ));
+        });
+        assert_eq!(
+            panel.read_with(cx, |panel, _| panel.working_dir_hint.clone()),
+            Some("/srv/previous-host".to_string())
+        );
+
+        panel.update(cx, |panel, cx| {
+            panel.switch_target(test_other_host_connection(), cx)
+        });
+
+        // 新目标没有配置 sftp_default_directory：起点必须为空（交给服务器登录目录），
+        // 绝不能是上一台机器的路径。
+        assert_eq!(
+            panel.read_with(cx, |panel, _| panel.working_dir_hint.clone()),
+            None
+        );
+        assert_eq!(
+            panel.read_with(cx, |panel, _| panel.current_path.clone()),
+            "/"
+        );
+        assert_eq!(
+            panel.read_with(cx, |panel, _| panel.history.clone()),
+            vec!["/".to_string()]
+        );
+    }
+
+    fn test_session_manager() -> Arc<SshSessionManager> {
+        Arc::new(SshSessionManager::new(SshConnectConfig {
+            host: "terminal-file-manager-test.internal".to_string(),
+            port: 2222,
+            username: "deploy".to_string(),
+            auth: SshAuth::Agent,
+            timeout: None,
+            keepalive_interval: None,
+            keepalive_max: None,
+            jump_server: None,
+            proxy: None,
+            keyboard_interactive_responder: None,
+            host_key_verifier: HostKeyVerifier::default(),
+            x11_forwarding: false,
+            allow_legacy_algorithms: false,
+            forward_agent: false,
+            agent_identities: Vec::new(),
+            proxy_command: None,
+        }))
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum FileManagerTestOperation {
+        Upload,
+        Download,
+        DeleteRemote,
+    }
+
+    #[derive(Clone, Default)]
+    struct FileManagerTestProvider {
+        state: Arc<Mutex<FileManagerTestProviderState>>,
+    }
+
+    #[derive(Default)]
+    struct FileManagerTestProviderState {
+        started: Vec<SftpTransferId>,
+        operations: HashMap<SftpTransferId, FileManagerTestOperation>,
+        remote_paths: HashMap<SftpTransferId, String>,
+        delete_entries: HashMap<SftpTransferId, Vec<SftpRemoteDeleteEntry>>,
+        completions: HashMap<SftpTransferId, oneshot::Sender<Result<()>>>,
+        cancellations: HashMap<SftpTransferId, Arc<AtomicBool>>,
+    }
+
+    impl FileManagerTestProvider {
+        fn started(&self) -> Vec<SftpTransferId> {
+            self.state.lock().unwrap().started.clone()
+        }
+
+        fn operation(&self, id: SftpTransferId) -> Option<FileManagerTestOperation> {
+            self.state.lock().unwrap().operations.get(&id).copied()
+        }
+
+        fn remote_path(&self, id: SftpTransferId) -> Option<String> {
+            self.state.lock().unwrap().remote_paths.get(&id).cloned()
+        }
+
+        fn delete_entries(&self, id: SftpTransferId) -> Option<Vec<SftpRemoteDeleteEntry>> {
+            self.state.lock().unwrap().delete_entries.get(&id).cloned()
+        }
+
+        fn complete(&self, id: SftpTransferId, result: Result<()>) {
+            let sender = {
+                let mut state = self.state.lock().unwrap();
+                state.cancellations.remove(&id);
+                state
+                    .completions
+                    .remove(&id)
+                    .expect("test transfer should be waiting for completion")
+            };
+            let _ = sender.send(result);
+        }
+
+        fn is_cancelled(&self, id: SftpTransferId) -> bool {
+            self.state
+                .lock()
+                .unwrap()
+                .cancellations
+                .get(&id)
+                .is_some_and(|cancelled| cancelled.load(Ordering::Relaxed))
+        }
+
+        async fn run(
+            &self,
+            id: SftpTransferId,
+            operation: FileManagerTestOperation,
+            remote_path: String,
+            entries: Option<Vec<SftpRemoteDeleteEntry>>,
+            cancelled: Arc<AtomicBool>,
+        ) -> Result<()> {
+            let (sender, receiver) = oneshot::channel();
+            {
+                let mut state = self.state.lock().unwrap();
+                state.started.push(id);
+                state.operations.insert(id, operation);
+                state.remote_paths.insert(id, remote_path);
+                if let Some(entries) = entries {
+                    state.delete_entries.insert(id, entries);
+                }
+                state.completions.insert(id, sender);
+                state.cancellations.insert(id, cancelled);
+            }
+            receiver
+                .await
+                .map_err(|_| anyhow!("test completion channel closed"))?
+        }
+    }
+
+    #[async_trait]
+    impl SftpTransferProvider for FileManagerTestProvider {
+        async fn upload(
+            &self,
+            execution: SftpUploadExecution,
+            _progress: ProgressCallback,
+        ) -> Result<()> {
+            self.run(
+                execution.id,
+                FileManagerTestOperation::Upload,
+                execution.remote_path,
+                None,
+                execution.cancelled,
+            )
+            .await
+        }
+
+        async fn download(
+            &self,
+            execution: SftpDownloadExecution,
+            _progress: ProgressCallback,
+        ) -> Result<()> {
+            self.run(
+                execution.id,
+                FileManagerTestOperation::Download,
+                execution.remote_path,
+                None,
+                execution.cancelled,
+            )
+            .await
+        }
+
+        async fn delete_remote(
+            &self,
+            execution: SftpDeleteRemoteExecution,
+            _progress: ProgressCallback,
+        ) -> Result<()> {
+            self.run(
+                execution.id,
+                FileManagerTestOperation::DeleteRemote,
+                execution.remote_dir,
+                Some(execution.entries),
+                execution.cancelled,
+            )
+            .await
+        }
+    }
+
+    fn wait_until(cx: &mut TestAppContext, mut predicate: impl FnMut(&TestAppContext) -> bool) {
+        for _ in 0..100 {
+            cx.run_until_parked();
+            if predicate(cx) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("condition was not reached before timeout");
+    }
+
+    fn file_manager_fixture(
+        cx: &mut TestAppContext,
+        temp_dir: &tempfile::TempDir,
+    ) -> (
+        FileManagerTestProvider,
+        Entity<SftpTransferExecutor>,
+        Entity<super::FileManagerPanel>,
+        WindowHandle<Root>,
+    ) {
+        file_manager_fixture_with_connection(cx, temp_dir, test_stored_connection())
+    }
+
+    fn file_manager_fixture_with_connection(
+        cx: &mut TestAppContext,
+        temp_dir: &tempfile::TempDir,
+        stored_connection: super::StoredConnection,
+    ) -> (
+        FileManagerTestProvider,
+        Entity<SftpTransferExecutor>,
+        Entity<super::FileManagerPanel>,
+        WindowHandle<Root>,
+    ) {
+        cx.update(one_core::gpui_tokio::init);
+        cx.update(one_core::background_tasks::init);
+        cx.executor().allow_parking();
+
+        let db_path = temp_dir.path().join("terminal-file-manager-fixture.db");
+        let conn = SqliteConnection::open_with_pool_size(&db_path, 1)
+            .expect("open isolated fixture database");
+        conn.with_connection(run_migrations)
+            .expect("run isolated fixture migrations");
+        let storage = StorageManager::new_with_connection(conn);
+        storage.register(SftpFavoritePathRepository::new(storage.connection()));
+        cx.update(|cx| {
+            cx.set_global(GlobalStorageState { storage });
+            gpui_component::init(cx);
+            cx.set_global(gpui_component::Theme::default());
+        });
+
+        let provider = FileManagerTestProvider::default();
+        let executor =
+            cx.update(|cx| sftp_transfer::init_with_provider(cx, Arc::new(provider.clone())));
+
+        let mut panel_slot = None;
+        let window = cx.open_window(Default::default(), |window, cx| {
+            let panel = cx.new(|cx| {
+                super::FileManagerPanel::new(
+                    stored_connection,
+                    test_session_manager(),
+                    super::TerminalColors {
+                        background: gpui::black(),
+                        foreground: gpui::white(),
+                        muted: gpui::black(),
+                        muted_foreground: gpui::black(),
+                        border: gpui::black(),
+                        accent: gpui::black(),
+                        accent_foreground: gpui::white(),
+                    },
+                    window,
+                    cx,
+                )
+            });
+            panel_slot = Some(panel.clone());
+            Root::new(panel, window, cx)
+        });
+
+        let panel = panel_slot.expect("file manager fixture panel created");
+        cx.update(|cx| {
+            window
+                .update(cx, |_, _, cx| {
+                    panel.update(cx, |this, cx| {
+                        this.current_path = "/remote".to_string();
+                        cx.notify();
+                    });
+                })
+                .expect("file manager fixture window remains open");
+        });
+
+        (provider, executor, panel, window)
+    }
+
+    fn submit_delete(
+        cx: &mut TestAppContext,
+        panel: &Entity<super::FileManagerPanel>,
+    ) -> SftpTransferId {
+        let targets = vec![
+            delete_target("report.txt", false),
+            delete_target("archive", true),
+        ];
+        panel.update(cx, |this, cx| {
+            this.enqueue_delete(targets, "/remote".to_string(), cx);
+            *this
+                .pending_global_deletes
+                .keys()
+                .next()
+                .expect("delete should be mirrored")
+        })
+    }
+
+    fn submit_download(
+        cx: &mut TestAppContext,
+        panel: &Entity<super::FileManagerPanel>,
+        local_path: PathBuf,
+    ) -> SftpTransferId {
+        panel.update(cx, |this, cx| {
+            this.enqueue_download("/remote/report.txt".to_string(), local_path, false, cx);
+        });
+        panel.read_with(cx, |panel, cx| {
+            panel
+                .global_executor
+                .read(cx)
+                .active_for_connection(&panel.upload_connection_identity)
+                .expect("download should be globally queued")
+                .id
+        })
+    }
+
+    fn executor_state(
+        cx: &TestAppContext,
+        panel: &Entity<super::FileManagerPanel>,
+        id: SftpTransferId,
+    ) -> Option<SftpTransferState> {
+        panel.read_with(cx, |panel, cx| {
+            panel
+                .global_executor
+                .read(cx)
+                .snapshot(id)
+                .map(|snapshot| snapshot.state)
+        })
+    }
+
+    #[test]
+    fn delete_refresh_decision_depends_on_remote_directory() {
+        assert!(should_refresh_after_delete("/remote", "/remote"));
+        assert!(!should_refresh_after_delete("/remote", "/other"));
+    }
+
+    #[gpui::test]
+    fn delete_request_maps_targets_to_global_executor(mut cx: &mut TestAppContext) {
+        let temp_dir = tempfile::TempDir::new().expect("create fixture temp dir");
+        let (provider, executor, panel, _window) = file_manager_fixture(&mut cx, &temp_dir);
+        let id = submit_delete(&mut cx, &panel);
+
+        wait_until(&mut cx, |_| provider.delete_entries(id).is_some());
+
+        let snapshot = executor.read_with(cx, |executor, _| executor.snapshot(id));
+        snapshot.inspect(|snapshot| {
+            assert_eq!(snapshot.operation, SftpTransferOperation::DeleteRemote);
+            assert_eq!(snapshot.connection, SftpConnectionIdentity::Local(7));
+            assert_eq!(snapshot.remote_path, "/remote");
+            assert_eq!(
+                provider.delete_entries(id),
+                Some(vec![
+                    SftpRemoteDeleteEntry {
+                        remote_path: "/remote/report.txt".to_string(),
+                        is_dir: false,
+                    },
+                    SftpRemoteDeleteEntry {
+                        remote_path: "/remote/archive".to_string(),
+                        is_dir: true,
+                    },
+                ])
+            );
+            assert_eq!(provider.remote_path(id), Some("/remote".to_string()));
+        });
+        assert_eq!(
+            executor.read_with(cx, |executor, _| {
+                executor.pending_count(&SftpConnectionIdentity::Local(7))
+            }),
+            0
+        );
+    }
+
+    #[gpui::test]
+    fn download_request_maps_to_global_executor(mut cx: &mut TestAppContext) {
+        let temp_dir = tempfile::TempDir::new().expect("create fixture temp dir");
+        let (provider, executor, panel, _window) = file_manager_fixture(&mut cx, &temp_dir);
+        let local_path = temp_dir.path().join("report.txt");
+        let id = submit_download(&mut cx, &panel, local_path.clone());
+
+        wait_until(&mut cx, |_| {
+            provider.operation(id) == Some(FileManagerTestOperation::Download)
+        });
+
+        let snapshot = executor
+            .read_with(cx, |executor, _| executor.snapshot(id))
+            .expect("download snapshot should exist");
+        assert_eq!(snapshot.operation, SftpTransferOperation::Download);
+        assert_eq!(snapshot.remote_path, "/remote/report.txt");
+        assert_eq!(snapshot.local_path, local_path);
+        panel.read_with(cx, |panel, _| {
+            assert!(!panel.transfer_queue.has_active());
+        });
+    }
+
+    /// 同一连接的每个终端分屏都有一个文件管理器面板，都会收到同一笔传输的终态；
+    /// 完成提示必须只留一条，不能每个面板各弹一条（issue #499）。
+    #[gpui::test]
+    fn duplicate_panels_collapse_finish_toast_into_one(mut cx: &mut TestAppContext) {
+        use gpui_component::WindowExt;
+
+        let temp_dir = tempfile::TempDir::new().expect("create fixture temp dir");
+        let (provider, _executor, panel, window) = file_manager_fixture(&mut cx, &temp_dir);
+        // 直接用 AnyWindowHandle 更新窗口：不占用 Root 的更新状态，通知列表才可读。
+        let window_handle: gpui::AnyWindowHandle = window.into();
+
+        // 第二个面板模拟同一连接的另一路终端分屏：它和首个面板订阅同一个全局执行器。
+        let _extra_panel = window_handle
+            .update(cx, |_, window, cx| {
+                cx.new(|cx| {
+                    super::FileManagerPanel::new(
+                        test_stored_connection(),
+                        test_session_manager(),
+                        TerminalColors {
+                            background: gpui::black(),
+                            foreground: gpui::white(),
+                            muted: gpui::black(),
+                            muted_foreground: gpui::black(),
+                            border: gpui::black(),
+                            accent: gpui::black(),
+                            accent_foreground: gpui::white(),
+                        },
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .expect("window should stay open");
+
+        let local_path = temp_dir.path().join("report.txt");
+        let id = submit_download(&mut cx, &panel, local_path);
+        wait_until(&mut cx, |_| {
+            provider.operation(id) == Some(FileManagerTestOperation::Download)
+        });
+        provider.complete(id, Ok(()));
+        wait_until(&mut cx, |cx| {
+            executor_state(cx, &panel, id) == Some(SftpTransferState::Succeeded)
+        });
+
+        let notification_count = window_handle
+            .update(cx, |_, window, cx| window.notifications(cx).len())
+            .expect("window should stay open");
+        assert_eq!(
+            notification_count, 1,
+            "同一笔传输的完成提示应只保留一条，不能每个面板各弹一条"
+        );
+    }
+
+    #[gpui::test]
+    fn ftp_endpoint_panel_uses_independent_ftp_connection(mut cx: &mut TestAppContext) {
+        let temp_dir = tempfile::TempDir::new().expect("create fixture temp dir");
+        let (_provider, _executor, panel, _window) =
+            file_manager_fixture_with_connection(&mut cx, &temp_dir, test_ftp_stored_connection());
+
+        panel.read_with(cx, |panel, _| {
+            let ftp_config = panel.ftp_config.as_ref().expect("ftp config present");
+            assert_eq!(ftp_config.host, "localhost");
+            assert_eq!(ftp_config.port, 2121);
+            assert_eq!(ftp_config.username, "testuser");
+            assert!(ftp_config.passive_mode);
+            assert!(ftp_config.use_tls);
+            assert!(matches!(
+                panel.upload_connection_source(),
+                SftpUploadConnection::Ftp(_)
+            ));
+        });
+    }
+
+    #[gpui::test]
+    fn sftp_endpoint_panel_borrows_ssh_session(mut cx: &mut TestAppContext) {
+        let temp_dir = tempfile::TempDir::new().expect("create fixture temp dir");
+        let (_provider, _executor, panel, _window) = file_manager_fixture(&mut cx, &temp_dir);
+
+        panel.read_with(cx, |panel, _| {
+            assert!(panel.ftp_config.is_none());
+            assert!(matches!(
+                panel.upload_connection_source(),
+                SftpUploadConnection::SessionManager(_)
+            ));
+        });
+    }
+
+    #[gpui::test]
+    fn delete_task_key_is_connection_scoped_and_target_sensitive() {
+        let connection = SftpConnectionIdentity::Local(7);
+        let base = delete_remote_task_key(
+            &connection,
+            "/remote",
+            &[
+                SftpRemoteDeleteEntry {
+                    remote_path: "/remote/report.txt".to_string(),
+                    is_dir: false,
+                },
+                SftpRemoteDeleteEntry {
+                    remote_path: "/remote/archive".to_string(),
+                    is_dir: true,
+                },
+            ],
+        );
+
+        assert_eq!(
+            base,
+            delete_remote_task_key(
+                &connection,
+                "/remote",
+                &[
+                    SftpRemoteDeleteEntry {
+                        remote_path: "/remote/report.txt".to_string(),
+                        is_dir: false,
+                    },
+                    SftpRemoteDeleteEntry {
+                        remote_path: "/remote/archive".to_string(),
+                        is_dir: true,
+                    },
+                ],
+            )
+        );
+        assert_ne!(
+            base,
+            delete_remote_task_key(
+                &SftpConnectionIdentity::Local(8),
+                "/remote",
+                &[
+                    SftpRemoteDeleteEntry {
+                        remote_path: "/remote/report.txt".to_string(),
+                        is_dir: false,
+                    },
+                    SftpRemoteDeleteEntry {
+                        remote_path: "/remote/archive".to_string(),
+                        is_dir: true,
+                    },
+                ],
+            )
+        );
+        assert_ne!(
+            base,
+            delete_remote_task_key(
+                &connection,
+                "/remote",
+                &[SftpRemoteDeleteEntry {
+                    remote_path: "/remote/report.txt".to_string(),
+                    is_dir: true,
+                }],
+            )
+        );
+    }
+
+    #[gpui::test]
+    fn read_dir_failure_still_recovers_once(mut cx: &mut TestAppContext) {
+        let temp_dir = tempfile::TempDir::new().expect("create fixture temp dir");
+        let (_provider, _executor, panel, _window) = file_manager_fixture(&mut cx, &temp_dir);
+
+        let refresh_count = Arc::new(AtomicU64::new(0));
+        panel.update(cx, |this, cx| {
+            this.set_test_refresh_count(refresh_count.clone());
+            this.recover_from_navigation_error("session closed".to_string(), cx);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            refresh_count.load(Ordering::Relaxed),
+            1,
+            "第一次失败应回退到历史路径并只刷新一次"
+        );
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.current_path, "/");
+            assert!(!matches!(panel.connection_state, ConnectionState::Error(_)));
+        });
+    }
+
+    #[gpui::test]
+    fn read_dir_failure_stops_auto_refresh_after_the_budget(mut cx: &mut TestAppContext) {
+        let temp_dir = tempfile::TempDir::new().expect("create fixture temp dir");
+        let (_provider, _executor, panel, _window) = file_manager_fixture(&mut cx, &temp_dir);
+
+        let refresh_count = Arc::new(AtomicU64::new(0));
+        panel.update(cx, |this, cx| {
+            this.set_test_refresh_count(refresh_count.clone());
+            // 会话断开后的典型形态：回退额度已经耗尽，列表依然失败。
+            this.navigation_recovery.attempts = NAVIGATION_RECOVERY_MAX_ATTEMPTS;
+            this.navigation_recovery.tried_paths = vec!["/".to_string()];
+            this.recover_from_navigation_error("session closed".to_string(), cx);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            refresh_count.load(Ordering::Relaxed),
+            0,
+            "额度用尽后不得再自行刷新，否则就是 issue #534 的无限循环"
+        );
+        panel.read_with(cx, |panel, _| {
+            assert!(
+                matches!(panel.connection_state, ConnectionState::Error(_)),
+                "停下后必须显示错误态，让用户手动重试"
+            );
+            assert!(panel.items.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn delete_finish_refreshes_once_and_ignores_duplicate_finished(mut cx: &mut TestAppContext) {
+        let temp_dir = tempfile::TempDir::new().expect("create fixture temp dir");
+        let (provider, _executor, panel, _window) = file_manager_fixture(&mut cx, &temp_dir);
+        let id = submit_delete(&mut cx, &panel);
+        wait_until(&mut cx, |_| {
+            provider.operation(id) == Some(FileManagerTestOperation::DeleteRemote)
+        });
+
+        let refresh_count = Arc::new(AtomicU64::new(0));
+        panel.update(cx, |this, _| {
+            this.set_test_refresh_count(refresh_count.clone());
+            this.selected_indices.insert(0);
+        });
+
+        provider.complete(id, Ok(()));
+        cx.run_until_parked();
+
+        panel.update(cx, |this, cx| {
+            let executor = this.global_executor.clone();
+            this.handle_global_transfer_event(&executor, &SftpTransferEvent::Finished(id), cx);
+        });
+
+        assert_eq!(refresh_count.load(Ordering::Relaxed), 1);
+        panel.read_with(cx, |panel, _| {
+            assert!(panel.pending_global_deletes.is_empty());
+            assert!(panel.selected_indices.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn delete_cancel_routes_to_global_executor_and_refreshes(mut cx: &mut TestAppContext) {
+        let temp_dir = tempfile::TempDir::new().expect("create fixture temp dir");
+        let (provider, _executor, panel, _window) = file_manager_fixture(&mut cx, &temp_dir);
+        let id = submit_delete(&mut cx, &panel);
+        wait_until(&mut cx, |_| {
+            provider.operation(id) == Some(FileManagerTestOperation::DeleteRemote)
+        });
+
+        let refresh_count = Arc::new(AtomicU64::new(0));
+        panel.update(cx, |this, cx| {
+            this.set_test_refresh_count(refresh_count.clone());
+            this.cancel_transfer_target(TransferCancelTarget::Global(id), cx);
+        });
+        wait_until(&mut cx, |_| provider.is_cancelled(id));
+        provider.complete(id, Err(anyhow!(sftp::TransferCancelled)));
+        wait_until(&mut cx, |cx| {
+            executor_state(cx, &panel, id) == Some(SftpTransferState::Cancelled)
+        });
+
+        assert_eq!(refresh_count.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            executor_state(cx, &panel, id),
+            Some(SftpTransferState::Cancelled)
+        );
+    }
+
+    #[gpui::test]
+    fn delete_and_upload_share_the_global_connection_fifo(mut cx: &mut TestAppContext) {
+        let temp_dir = tempfile::TempDir::new().expect("create fixture temp dir");
+        let (provider, _executor, panel, _window) = file_manager_fixture(&mut cx, &temp_dir);
+
+        // 每连接车道容量为 3：先把车位全部占满，随后提交的删除才会真正排队，
+        // 这样才能验证删除与上传共用同一条连接车道（而不是各走一条队列）。
+        panel.update(cx, |this, cx| {
+            let uploads = (0..MAX_CONCURRENT_TRANSFERS_PER_CONNECTION)
+                .map(|index| PendingUpload {
+                    name: format!("filler-{index}.txt"),
+                    local_path: PathBuf::from(format!("/tmp/filler-{index}.txt")),
+                    remote_path: format!("/remote/filler-{index}.txt"),
+                    is_dir: false,
+                    has_conflict: false,
+                    directory_conflict_policy: DirectoryConflictPolicy::Merge,
+                })
+                .collect();
+            this.enqueue_pending_uploads(uploads, cx);
+        });
+
+        wait_until(&mut cx, |_| {
+            provider.started().len() == MAX_CONCURRENT_TRANSFERS_PER_CONNECTION
+        });
+
+        let delete_id = submit_delete(&mut cx, &panel);
+        cx.run_until_parked();
+        assert_eq!(
+            provider.delete_entries(delete_id),
+            None,
+            "lane is full, the delete must wait for a free slot"
+        );
+        assert_eq!(
+            panel.read_with(cx, |panel, cx| {
+                panel
+                    .global_executor
+                    .read(cx)
+                    .pending_count(&SftpConnectionIdentity::Local(7))
+            }),
+            1
+        );
+
+        // 释放一个车位后，排队中的删除必须作为同一车道上的下一个任务启动。
+        // 放行发生在真实 Tokio 任务完成之后：CI 上整个测试二进制共用同一个
+        // Tokio runtime，完成通知可能晚于默认的 500ms 预算，因此这里给足余量；
+        // 失败时带上执行器侧状态，便于区分「车道没有放行」和「只是调度慢」。
+        let upload_id = provider.started()[0];
+        provider.complete(upload_id, Ok(()));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            if provider.operation(delete_id) == Some(FileManagerTestOperation::DeleteRemote) {
+                break;
+            }
+            let state = executor_state(&cx, &panel, delete_id);
+            assert!(
+                Instant::now() < deadline,
+                "queued delete must start once a lane slot frees; executor state: {state:?}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            executor_state(&cx, &panel, delete_id),
+            Some(SftpTransferState::Running)
+        );
+    }
+
+    #[test]
+    fn overwrite_sets_conflicting_directories_to_replace() {
+        let upload = resolve_upload_conflict(
+            pending_directory(true),
+            FileConflictChoice::Overwrite,
+            &mut HashSet::new(),
+        )
+        .expect("overwrite keeps the upload");
+
+        assert_eq!(
+            upload.directory_conflict_policy,
+            DirectoryConflictPolicy::Replace
+        );
+    }
+
+    #[test]
+    fn merge_keeps_directory_policy_merge() {
+        let upload = resolve_upload_conflict(
+            pending_directory(true),
+            FileConflictChoice::Merge,
+            &mut HashSet::new(),
+        )
+        .expect("merge keeps the upload");
+
+        assert_eq!(
+            upload.directory_conflict_policy,
+            DirectoryConflictPolicy::Merge
+        );
+    }
+
+    #[test]
+    fn keep_both_keeps_directory_policy_merge() {
+        let upload = resolve_upload_conflict(
+            pending_directory(true),
+            FileConflictChoice::KeepBoth,
+            &mut HashSet::from(["folder".to_string()]),
+        )
+        .expect("keep both keeps the renamed upload");
+
+        assert_eq!(
+            upload.directory_conflict_policy,
+            DirectoryConflictPolicy::Merge
+        );
+        assert_eq!(upload.name, "folder (copy)");
+    }
+
+    #[test]
+    fn pending_uploads_mark_remote_name_conflicts() {
+        let existing_names = HashSet::from(["archive.tar".to_string()]);
+        let uploads = super::build_pending_uploads(
+            vec![
+                PathBuf::from("/tmp/archive.tar"),
+                PathBuf::from("/tmp/readme.txt"),
+            ],
+            "/remote",
+            Some(&existing_names),
+        );
+
+        assert_eq!(uploads.len(), 2);
+        assert_eq!(uploads[0].name, "archive.tar");
+        assert_eq!(uploads[0].remote_path, "/remote/archive.tar");
+        assert!(uploads[0].has_conflict);
+        assert_eq!(uploads[1].name, "readme.txt");
+        assert_eq!(uploads[1].remote_path, "/remote/readme.txt");
+        assert!(!uploads[1].has_conflict);
+    }
+
+    #[test]
+    fn folder_upload_progress_includes_the_current_file() {
+        assert_eq!(
+            transfer_progress_display_label(
+                "assets".to_string(),
+                Some("images/banner-long-name.png".to_string())
+            ),
+            "assets - images/banner-long-name.png"
+        );
+        assert_eq!(
+            transfer_progress_display_label("archive.tar".to_string(), None),
+            "archive.tar"
+        );
+    }
+
+    #[test]
+    fn transfer_queue_starts_tasks_strictly_in_fifo_order() {
+        let mut queue = TransferQueue::new();
+        queue.enqueue(test_download_task(1, false));
+        queue.enqueue(test_download_task(2, false));
+        queue.enqueue(test_download_task(3, false));
+
+        assert_eq!(Some(1), queue.next_startable().map(|task| task.id));
+        assert!(queue.next_startable().is_none());
+
+        queue
+            .tasks
+            .iter_mut()
+            .find(|task| task.id == 1)
+            .expect("first transfer task")
+            .state = TransferTaskState::Completed;
+        assert_eq!(Some(2), queue.next_startable().map(|task| task.id));
+
+        queue
+            .tasks
+            .iter_mut()
+            .find(|task| task.id == 2)
+            .expect("second transfer task")
+            .state = TransferTaskState::Completed;
+        assert_eq!(Some(3), queue.next_startable().map(|task| task.id));
+    }
+
+    #[test]
+    fn transfer_queue_removes_cancelled_pending_tasks_without_reordering() {
+        let mut queue = TransferQueue::new();
+        queue.enqueue(test_download_task(1, true));
+        queue.enqueue(test_download_task(2, false));
+        queue.enqueue(test_download_task(3, true));
+        queue.enqueue(test_download_task(4, false));
+
+        let cancelled_ids = queue
+            .take_cancelled_pending()
+            .into_iter()
+            .map(|task| task.id)
+            .collect::<Vec<_>>();
+
+        assert_eq!(vec![1, 3], cancelled_ids);
+        assert!(matches!(
+            queue
+                .tasks
+                .iter()
+                .find(|task| task.id == 1)
+                .map(|task| &task.state),
+            Some(TransferTaskState::Cancelled)
+        ));
+        assert_eq!(Some(2), queue.next_startable().map(|task| task.id));
+        queue
+            .tasks
+            .iter_mut()
+            .find(|task| task.id == 2)
+            .expect("second transfer task")
+            .state = TransferTaskState::Completed;
+        assert_eq!(Some(4), queue.next_startable().map(|task| task.id));
+    }
+
+    /// 取出 `render_toolbar` 的函数体，供工具栏的源码级断言使用。
+    ///
+    /// 不能用 `source.split("fn render_toolbar").nth(1).split("fn render_path_breadcrumb")`
+    /// 这种写法：`render_path_breadcrumb` 定义在 `render_toolbar` **之前**，
+    /// `split(...).next()` 在找不到分隔符时返回的是**整段剩余源码**——切片会一路
+    /// 延伸到文件末尾，于是右键菜单里的同名事件、甚至测试自身的字面量都能满足断言
+    /// （断言空转）。这里按「下一个同级 `fn`」收口。
+    fn toolbar_source() -> &'static str {
+        let source = include_str!("file_manager_panel.rs");
+        let start = source
+            .find("fn render_toolbar")
+            .expect("render_toolbar 定义");
+        let rest = &source[start..];
+        let end = rest
+            .find("\n    fn ")
+            .expect("render_toolbar 之后的同级函数");
+        &rest[..end]
+    }
+
+    /// 目标选择器只展示连接名前两个字符，且必须走共享的短标签截断——
+    /// 否则又会出现「长连接名挤掉右侧路径栏」的回归。
+    #[test]
+    fn target_picker_uses_shared_short_label() {
+        let source = include_str!("file_manager_panel.rs");
+        let start = source
+            .find("fn render_target_picker")
+            .expect("render_target_picker 定义");
+        let rest = &source[start..];
+        let end = rest
+            .find("\n    fn ")
+            .expect("render_target_picker 之后的同级函数");
+        let body = &rest[..end];
+
+        assert!(body.contains("one_ui::short_label"));
+        assert!(body.contains("one_ui::SHORT_LABEL_MAX_WIDTH"));
+    }
+
+    #[test]
+    fn toolbar_exposes_open_sftp_tab_action() {
+        let toolbar = toolbar_source();
+
+        assert!(toolbar.contains(r#".id("fm-open-sftp")"#));
+        assert!(toolbar.contains("FileManagerPanelEvent::OpenSftp("));
+        assert!(toolbar.contains(r#"t!("FileManager.open_sftp")"#));
+
+        assert!(toolbar.contains(".text_color(muted_foreground)"));
+    }
+
+    #[test]
+    fn toolbar_exposes_follow_terminal_cwd_toggle() {
+        let toolbar = toolbar_source();
+
+        assert!(toolbar.contains(r#".id("fm-follow-terminal")"#));
+        assert!(toolbar.contains("FileManagerPanelEvent::ToggleFollowTerminalCwd"));
+        assert!(toolbar.contains(r#""FileManager.follow_terminal_dir_on""#));
+        assert!(toolbar.contains(r#""FileManager.follow_terminal_dir_off""#));
+    }
+
+    /// issue #359：工具栏上「同步终端目录」（终端 → 面板）已经有按钮，反方向
+    /// 「定位到终端目录」（面板 → 终端）此前只能在目录行右键里找到，太深。
+    #[test]
+    fn toolbar_exposes_locate_in_terminal_action() {
+        let toolbar = toolbar_source();
+        let block = toolbar
+            .split("// 定位到终端目录按钮")
+            .nth(1)
+            .and_then(|block| block.split("// 刷新按钮").next())
+            .expect("「定位到终端目录」按钮块");
+
+        assert!(block.contains(r#".id("fm-locate-terminal")"#));
+        assert!(block.contains("FileManagerPanelEvent::CdToTerminal("));
+        assert!(block.contains(r#"t!("FileManager.locate_terminal_dir")"#));
+        assert!(block.contains("self.locate_in_terminal_target()"));
+
+        // 已有方向必须还在：两个按钮互为反向，缺一就成了单向同步。
+        let sync = toolbar
+            .split("// 同步终端工作目录按钮")
+            .nth(1)
+            .and_then(|sync| sync.split("// 定位到终端目录按钮").next())
+            .expect("「同步终端工作目录」按钮块");
+        assert!(sync.contains(r#".id("fm-sync-terminal")"#));
+        assert!(sync.contains("FileManagerPanelEvent::SyncWorkingDir"));
+    }
+
+    /// issue #359：两个开关此前只用 `bg(hover)` 标态——而 `hover` 正是鼠标悬停色，
+    /// 开着和关着看起来一样。图标颜色必须跟着状态走。
+    #[test]
+    fn toolbar_toggles_signal_state_with_distinct_icon_colors() {
+        let toolbar = toolbar_source();
+
+        for (label, expected_call, block) in [
+            (
+                "自动跟随终端工作目录开关",
+                "toggle_icon_color(follow_terminal_cwd, &self.colors)",
+                toolbar
+                    .split(r#"// 自动跟随终端工作目录开关"#)
+                    .nth(1)
+                    .and_then(|s| s.split(r#".id("fm-sync-terminal")"#).next())
+                    .expect("follow-terminal toggle block"),
+            ),
+            (
+                "隐藏文件开关",
+                "toggle_icon_color(show_hidden, &self.colors)",
+                toolbar
+                    .split(r#"// 隐藏文件开关"#)
+                    .nth(1)
+                    .and_then(|s| s.split("render_frame_options_button").next())
+                    .expect("hidden-files toggle block"),
+            ),
+        ] {
+            assert!(
+                block.contains(expected_call),
+                "{label}的图标颜色必须跟着自己的开关状态走（期望 {expected_call}）"
+            );
+            assert!(
+                !block.contains("text_color(muted_foreground)"),
+                "{label}不能把图标写死成次要前景色，否则开/关同色"
+            );
+        }
+    }
+
+    #[test]
+    fn blank_file_list_surface_opens_a_directory_context_menu() {
+        let source = include_str!("file_manager_panel.rs");
+        assert!(
+            source.contains("fn build_directory_context_menu("),
+            "文件列表空白处需要独立的目录级菜单"
+        );
+        let render_start = source
+            .find("fn render_file_list")
+            .expect("render_file_list definition");
+        let render_tail = &source[render_start..];
+        let render = render_tail
+            .split("\n}\n\nfn render_file_drop_overlay")
+            .next()
+            .expect("render_file_list body");
+        assert!(
+            render.contains("build_directory_context_menu"),
+            "文件列表容器必须挂上目录级右键菜单"
+        );
+        assert!(
+            render.contains(".context_menu("),
+            "只有把菜单接在容器上，空白区域才能响应右键"
+        );
+    }
+
+    #[test]
+    fn toggle_icon_color_separates_on_from_off() {
+        let colors = TerminalColors {
+            background: gpui::black(),
+            foreground: gpui::white(),
+            muted: gpui::black(),
+            muted_foreground: gpui::white(),
+            border: gpui::black(),
+            accent: gpui::red(),
+            accent_foreground: gpui::white(),
+        };
+
+        assert_eq!(toggle_icon_color(true, &colors), gpui::red());
+        assert_eq!(toggle_icon_color(false, &colors), gpui::white());
+        assert_ne!(
+            toggle_icon_color(true, &colors),
+            toggle_icon_color(false, &colors),
+            "开关的开/关必须给出两种不同的图标颜色"
+        );
+    }
+
+    /// 「定位到终端目录」的两条前置条件：面板仍绑在终端那台机器上，且已连接。
+    ///
+    /// 断言的是 payload 而不是布尔值：按钮点下去要 `cd` 到**面板当前目录**，
+    /// 只测「能点/不能点」会漏掉「推错了路径」。
+    #[gpui::test]
+    async fn locate_in_terminal_needs_the_terminal_host_and_a_live_connection(
+        mut cx: &mut TestAppContext,
+    ) {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let (_provider, _executor, panel, _window) = file_manager_fixture(&mut cx, &temp_dir);
+
+        // 已连接且就在终端那台机器上：可用，推的是面板当前目录。
+        panel.update(cx, |panel, cx| {
+            panel.connection_state = ConnectionState::Connected;
+            cx.notify();
+        });
+        let current_path = panel.read_with(cx, |panel, _| panel.current_path.clone());
+        assert_eq!(
+            panel.read_with(cx, |panel, _| panel.locate_in_terminal_target()),
+            Some(current_path)
+        );
+
+        // 切到另一台机器：即使连着，也不能拿本面板的路径去 cd 终端。
+        panel.update(cx, |panel, cx| {
+            panel.switch_target(test_other_host_connection(), cx)
+        });
+        panel.update(cx, |panel, cx| {
+            panel.connection_state = ConnectionState::Connected;
+            cx.notify();
+        });
+        assert_eq!(
+            panel.read_with(cx, |panel, _| panel.locate_in_terminal_target()),
+            None
+        );
+
+        // 切回终端那台机器：恢复可用，推的是切回来之后的新当前目录。
+        panel.update(cx, |panel, cx| {
+            panel.switch_target(test_stored_connection(), cx)
+        });
+        panel.update(cx, |panel, cx| {
+            panel.connection_state = ConnectionState::Connected;
+            cx.notify();
+        });
+        let current_path = panel.read_with(cx, |panel, _| panel.current_path.clone());
+        assert_eq!(
+            panel.read_with(cx, |panel, _| panel.locate_in_terminal_target()),
+            Some(current_path)
+        );
+
+        // 断连：没有可用的当前目录。
+        panel.update(cx, |panel, cx| {
+            panel.connection_state = ConnectionState::Idle;
+            cx.notify();
+        });
+        assert_eq!(
+            panel.read_with(cx, |panel, _| panel.locate_in_terminal_target()),
+            None
+        );
+    }
+
+    #[test]
+    fn sidebar_routes_follow_terminal_cwd_toggle_to_sync_path_setting() {
+        let source = include_str!("mod.rs");
+        let handler = source
+            .split("FileManagerPanelEvent::ToggleFollowTerminalCwd =>")
+            .nth(1)
+            .and_then(|source| source.split("FileManagerPanelEvent::SyncWorkingDir").next())
+            .or_else(|| {
+                source
+                    .split("FileManagerPanelEvent::ToggleFollowTerminalCwd =>")
+                    .nth(1)
+            })
+            .expect("toggle handler branch");
+
+        assert!(handler.contains("set_sync_path_enabled"));
+        assert!(handler.contains("set_follow_terminal_cwd"));
+        assert!(handler.contains("TerminalSidebarEvent::SyncPathChanged"));
+    }
 
     #[test]
     fn paste_availability_does_not_depend_on_a_selected_file() {
@@ -5557,6 +8159,64 @@ mod tests {
     }
 
     #[test]
+    fn navigation_recovery_stops_after_the_attempt_budget() {
+        let mut recovery = NavigationRecovery::default();
+
+        assert_eq!(
+            recovery.next_fallback("/a", Some("/b"), &[], 0).as_deref(),
+            Some("/b")
+        );
+        assert_eq!(
+            recovery.next_fallback("/b", Some("/c"), &[], 0).as_deref(),
+            Some("/c")
+        );
+        assert_eq!(
+            recovery.next_fallback("/c", Some("/d"), &[], 0),
+            None,
+            "额度用尽后必须停下（issue #534：无限回退 + 无限刷新）"
+        );
+        assert_eq!(recovery.attempts, NAVIGATION_RECOVERY_MAX_ATTEMPTS);
+    }
+
+    #[test]
+    fn navigation_recovery_refuses_repeating_a_failed_path() {
+        let mut recovery = NavigationRecovery::default();
+        let history = vec!["/srv/home".to_string(), "/srv/invalid".to_string()];
+
+        assert_eq!(
+            recovery
+                .next_fallback("/srv/invalid", None, &history, 1)
+                .as_deref(),
+            Some("/srv/home")
+        );
+        // 回到已经试过的路径（A → B → A 环路）必须拒绝。
+        assert_eq!(
+            recovery.next_fallback("/srv/other", Some("/srv/home"), &history, 0),
+            None
+        );
+
+        // 根目录没有可回退的上级，回落目标就是它自己：再刷新只会重复失败。
+        let mut at_root = NavigationRecovery::default();
+        assert_eq!(at_root.next_fallback("/", None, &[], 0), None);
+    }
+
+    #[test]
+    fn navigation_recovery_reset_restores_the_budget() {
+        let mut recovery = NavigationRecovery::default();
+        assert!(recovery.next_fallback("/a", Some("/b"), &[], 0).is_some());
+        assert!(recovery.next_fallback("/b", Some("/c"), &[], 0).is_some());
+        assert!(recovery.next_fallback("/c", Some("/d"), &[], 0).is_none());
+
+        recovery.reset();
+
+        assert_eq!(
+            recovery.next_fallback("/c", Some("/d"), &[], 0).as_deref(),
+            Some("/d"),
+            "用户主动导航或成功列出目录后应重新获得回退额度"
+        );
+    }
+
+    #[test]
     fn clear_remote_listing_state_clears_items_and_selection() {
         let mut items = vec![1, 2, 3];
         let mut filtered_indices = vec![0, 2];
@@ -5593,12 +8253,35 @@ mod tests {
     }
 
     #[test]
+    fn only_apply_upload_preparation_for_current_connection_generation() {
+        assert!(super::is_current_generation(7, 7));
+        assert!(!super::is_current_generation(8, 7));
+    }
+
+    #[test]
     fn only_refresh_upload_target_directory_when_still_viewing_it() {
         assert!(should_refresh_after_upload("/srv/app", "/srv/app/file.txt"));
         assert!(!should_refresh_after_upload(
             "/srv/other",
             "/srv/app/file.txt"
         ));
+    }
+
+    #[test]
+    fn global_transfer_toasts_cover_upload_and_download_only() {
+        // issue #199：上传和下载都要在终态提示；远程删除是用户主动操作，不弹通知。
+        assert_eq!(
+            Some(TransferAction::Upload),
+            global_transfer_action(&SftpTransferOperation::Upload)
+        );
+        assert_eq!(
+            Some(TransferAction::Download),
+            global_transfer_action(&SftpTransferOperation::Download)
+        );
+        assert_eq!(
+            None,
+            global_transfer_action(&SftpTransferOperation::DeleteRemote)
+        );
     }
 
     #[test]
@@ -5747,6 +8430,78 @@ mod tests {
                 },
             ],
             targets
+        );
+    }
+
+    #[test]
+    fn download_targets_skip_server_names_that_are_not_single_components() {
+        let items = vec![
+            super::RemoteFileItem {
+                name: "../outside.txt".to_string(),
+                size: 10,
+                modified: std::time::UNIX_EPOCH,
+                is_dir: false,
+                permissions: String::new(),
+                owner: None,
+                directory_size: super::DirectorySizeState::Unknown,
+            },
+            super::RemoteFileItem {
+                name: "safe.txt".to_string(),
+                size: 10,
+                modified: std::time::UNIX_EPOCH,
+                is_dir: false,
+                permissions: String::new(),
+                owner: None,
+                directory_size: super::DirectorySizeState::Unknown,
+            },
+        ];
+
+        let targets = super::download_targets_for_selection(
+            "/srv/app",
+            &items,
+            &[0, 1],
+            &HashSet::from([0usize, 1usize]),
+        );
+
+        assert_eq!(1, targets.len());
+        assert_eq!("safe.txt", targets[0].name);
+        assert_eq!("/srv/app/safe.txt", targets[0].path);
+    }
+
+    #[test]
+    fn dragging_onto_the_same_directory_has_no_effect() {
+        assert!(super::drag_move_has_no_effect(
+            "/srv/app/a.txt",
+            "/srv/app",
+            "a.txt"
+        ));
+        assert!(!super::drag_move_has_no_effect(
+            "/srv/app/a.txt",
+            "/srv/app",
+            "b.txt"
+        ));
+        assert!(!super::drag_move_has_no_effect(
+            "/srv/app/a.txt",
+            "/srv/other",
+            "a.txt"
+        ));
+    }
+
+    #[test]
+    fn file_manager_rows_expose_drag_and_directory_drop_targets() {
+        let source = include_str!("file_manager_panel.rs");
+
+        assert!(
+            source.contains(".on_drag(drag_payload"),
+            "file rows must start a drag session"
+        );
+        assert!(
+            source.contains("move_dragged_entry_to"),
+            "dragging must reuse the move helper"
+        );
+        assert!(
+            source.contains("RemoteClipboardKind::Cut"),
+            "a drag move is implemented as cut + paste"
         );
     }
 
@@ -5992,5 +8747,160 @@ mod tests {
         )
         .unwrap();
         assert!(tar_command.contains("tar -tf '/tmp/release.tar.gz'"));
+    }
+
+    #[test]
+    fn file_manager_keybindings_bind_backspace_to_navigate_parent() {
+        let bindings = super::init_keybindings();
+
+        let backspace = bindings
+            .iter()
+            .find(|binding| {
+                binding
+                    .keystrokes()
+                    .iter()
+                    .any(|keystroke| keystroke.key() == "backspace")
+            })
+            .expect("Backspace 绑定应存在");
+        assert_eq!(
+            "terminal_file_manager::NavigateParent",
+            backspace.action().name()
+        );
+    }
+
+    fn reported(host: Option<&str>, path: &str) -> ReportedWorkingDir {
+        ReportedWorkingDir::new(host, path.to_string())
+    }
+
+    #[test]
+    fn first_report_learns_the_session_host_and_is_accepted() {
+        assert_eq!(
+            classify_reported_host(None, &reported(Some("bastion"), "/root")),
+            ReportedHostDecision::LearnSessionHost("bastion".to_string())
+        );
+        // 没有基线时任何上报都只能被当作基线（信息不足时的最优解）。
+        let mut tracker = ReportedHostTracker::default();
+        assert!(tracker.observe(&reported(Some("host-a"), "/")));
+        assert_eq!(tracker.session_host.as_deref(), Some("host-a"));
+        assert!(!tracker.is_foreign());
+    }
+
+    #[test]
+    fn same_host_reports_are_accepted_case_insensitively() {
+        assert_eq!(
+            classify_reported_host(Some("bastion"), &reported(Some("BASTION"), "/root")),
+            ReportedHostDecision::SameSessionHost
+        );
+    }
+
+    #[test]
+    fn reports_from_another_host_are_rejected() {
+        // 堡垒机里再 ssh 进主机 B：内层上报的目录属于另一台机器。
+        assert_eq!(
+            classify_reported_host(Some("bastion"), &reported(Some("ip-10-0-0-5"), "/root")),
+            ReportedHostDecision::ForeignHost("ip-10-0-0-5".to_string())
+        );
+    }
+
+    #[test]
+    fn reports_without_a_host_keep_following() {
+        // `7;file:///path` 没有主机段：不能因为缺信息就停止跟随。
+        assert_eq!(
+            classify_reported_host(Some("bastion"), &reported(None, "/root")),
+            ReportedHostDecision::SameSessionHost
+        );
+        assert_eq!(
+            classify_reported_host(None, &reported(None, "/root")),
+            ReportedHostDecision::SameSessionHost
+        );
+    }
+
+    #[test]
+    fn tracker_rejects_nested_host_and_recovers_after_returning_to_the_session_host() {
+        let mut tracker = ReportedHostTracker::default();
+        assert!(tracker.observe(&reported(Some("bastion"), "/root")));
+        assert!(!tracker.is_foreign());
+
+        assert!(!tracker.observe(&reported(Some("ip-10-0-0-5"), "/home/app")));
+        assert!(tracker.is_foreign());
+        assert_eq!(tracker.foreign_host.as_deref(), Some("ip-10-0-0-5"));
+
+        // 回到堡垒机（外层 shell 重新发提示符）后恢复跟随。
+        assert!(tracker.observe(&reported(Some("bastion"), "/root")));
+        assert!(!tracker.is_foreign());
+    }
+
+    #[test]
+    fn tracker_keeps_the_outer_host_as_baseline_across_several_nested_hosts() {
+        // 群友的复现路径：进主机 A → exit → 再进主机 B，基线必须始终是堡垒机。
+        let mut tracker = ReportedHostTracker::default();
+        assert!(tracker.observe(&reported(Some("bastion"), "/root")));
+        assert!(!tracker.observe(&reported(Some("host-a"), "/")));
+        assert!(tracker.observe(&reported(Some("bastion"), "/root")));
+        assert!(!tracker.observe(&reported(Some("host-b"), "/")));
+
+        assert_eq!(tracker.session_host.as_deref(), Some("bastion"));
+        assert_eq!(tracker.foreign_host.as_deref(), Some("host-b"));
+    }
+}
+
+/// 终端文件管理器默认（双击）打开入口的接线契约。
+#[cfg(test)]
+mod default_open_wiring_tests {
+    fn method_body<'a>(source: &'a str, name: &str) -> &'a str {
+        let marker = format!("fn {name}(");
+        let start = source.find(&marker).expect(name);
+        let rest = &source[start..];
+        let body_start = start + marker.len();
+        let end = rest[marker.len()..]
+            .find("\n    fn ")
+            .map(|offset| body_start + offset)
+            .unwrap_or(source.len());
+        &source[start..end]
+    }
+
+    #[test]
+    fn default_open_routes_regular_files_through_the_shared_mode_helper() {
+        let source = include_str!("file_manager_panel.rs");
+
+        let default = method_body(source, "open_remote_file_default");
+        assert!(
+            default.contains("image_format_for_path"),
+            "default open keeps the image preview branch"
+        );
+        assert!(
+            default.contains("open_remote_editor_default"),
+            "default open routes regular files to the mode-aware editor"
+        );
+
+        let editor_default = method_body(source, "open_remote_editor_default");
+        assert!(
+            editor_default.contains("open_remote_file_with_default("),
+            "default editor open reuses the shared routing helper"
+        );
+    }
+
+    #[test]
+    fn explicit_built_in_edit_and_external_menus_keep_their_own_entries() {
+        let source = include_str!("file_manager_panel.rs");
+
+        let built_in = method_body(source, "open_remote_file");
+        assert!(
+            built_in.contains("open_remote_editor("),
+            "explicit built-in Edit still opens the built-in editor"
+        );
+
+        let built_in_editor = method_body(source, "open_remote_editor");
+        assert!(
+            built_in_editor.contains("open_remote_file_editor("),
+            "explicit Edit route calls the built-in editor API"
+        );
+
+        let external = method_body(source, "open_remote_external_editor");
+        assert!(
+            external.contains("ExternalEditorOpenRequest")
+                && external.contains("open_remote_file_external_editor("),
+            "explicit Edit With route still opens the chosen external editor"
+        );
     }
 }

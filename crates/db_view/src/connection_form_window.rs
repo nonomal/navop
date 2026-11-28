@@ -4,12 +4,13 @@ use gpui::{
     Window, div, px,
 };
 use gpui_component::{
-    ActiveTheme, Disableable, IconName, Sizable,
+    ActiveTheme, Disableable, Sizable,
     button::{Button, ButtonVariants as _},
     h_flex,
     scroll::ScrollableElement,
     v_flex,
 };
+use one_assets::IconName;
 use one_core::cloud_sync::TeamOption;
 use one_core::connection_notifier::{ConnectionDataEvent, emit_connection_event};
 use one_core::storage::{DatabaseType, StoredConnection, Workspace};
@@ -20,6 +21,8 @@ use crate::common::db_connection_form::{DbConnectionForm, DbConnectionFormEvent}
 use crate::database_view_plugin::{
     create_connection_form_for_with_registry, create_external_connection_form_for_with_registry,
 };
+
+const ORACLE_GO_DRIVER_ID: &str = "oracle-go";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectionFormPostSaveAction {
@@ -35,12 +38,18 @@ pub type ConnectionFormSavedCallback = Arc<
 >;
 
 /// 连接表单窗口的配置
+///
+/// `Clone` 是「复用弹窗」的前提：复用窗口时里面的 view 会被重建，而重建用的 factory
+/// 必须能被调用多次（见 `one_core::popup_window::open_reusable_popup_window`）。
+#[derive(Clone)]
 pub struct ConnectionFormWindowConfig {
     pub db_type: DatabaseType,
     pub external_driver_id: Option<String>,
     pub external_driver_registry: db::ipc::IpcDriverRegistry,
     pub editing_connection: Option<StoredConnection>,
     pub initial_connection: Option<StoredConnection>,
+    /// 新建连接向导打开时指定的目标分组：仅新建（非编辑、非复制）时预选，用户仍可修改。
+    pub initial_workspace_id: Option<i64>,
     pub on_saved: Option<ConnectionFormSavedCallback>,
     pub workspaces: Vec<Workspace>,
     pub teams: Vec<TeamOption>,
@@ -123,8 +132,10 @@ impl ConnectionFormWindow {
             config.external_driver_id.as_deref(),
             connection_to_load,
         );
+        let use_builtin_oracle_form = external_driver_id.as_deref() == Some(ORACLE_GO_DRIVER_ID);
         let form = external_driver_id
             .as_deref()
+            .filter(|driver_id| *driver_id != ORACLE_GO_DRIVER_ID)
             .and_then(|driver_id| {
                 create_external_connection_form_for_with_registry(
                     driver_id,
@@ -135,7 +146,11 @@ impl ConnectionFormWindow {
             })
             .unwrap_or_else(|| {
                 create_connection_form_for_with_registry(
-                    db_type,
+                    if use_builtin_oracle_form {
+                        DatabaseType::Oracle
+                    } else {
+                        db_type
+                    },
                     &config.external_driver_registry,
                     window,
                     cx,
@@ -148,9 +163,19 @@ impl ConnectionFormWindow {
             f.set_ssh_connections(config.ssh_connections.clone(), window, cx);
         });
 
-        if let Some(conn) = connection_to_load {
+        if let Some(conn) = config.editing_connection.as_ref() {
             form.update(cx, |f, cx| {
                 f.load_connection(conn, window, cx);
+            });
+        } else if let Some(conn) = config.initial_connection.as_ref() {
+            form.update(cx, |f, cx| {
+                f.load_initial_connection(conn, window, cx);
+            });
+        } else if let Some(workspace_id) = config.initial_workspace_id {
+            // 新建连接向导带着目标分组打开时预选该分组（必须在 set_workspaces 之后，
+            // 因为 set_items 会重置选中项），用户仍可在下拉里改。
+            form.update(cx, |f, cx| {
+                f.select_workspace(workspace_id, window, cx);
             });
         }
 
@@ -184,7 +209,9 @@ impl ConnectionFormWindow {
                             cx,
                         );
                     }
-                    window.remove_window();
+                    // 保存已经落地（`Saved` 事件就是这个含义），所以这里能给出准确的
+                    // 「已保存，但窗口没能关闭」提示。
+                    let _ = one_core::window_close::close_window_after_save(window, cx);
                 }
                 DbConnectionFormEvent::SaveError(_) => {}
             },
@@ -229,7 +256,7 @@ impl ConnectionFormWindow {
         self.form.update(cx, |form, cx| {
             form.trigger_cancel(cx);
         });
-        window.remove_window();
+        let _ = one_core::window_close::close_window_for_reuse(window, cx);
     }
 }
 
@@ -366,6 +393,7 @@ mod tests {
                 port: 0,
                 username: String::new(),
                 password: String::new(),
+                credential_reference: None,
                 database: None,
                 service_name: None,
                 sid: None,
@@ -391,6 +419,7 @@ mod tests {
                 port: 0,
                 username: String::new(),
                 password: String::new(),
+                credential_reference: None,
                 database: None,
                 service_name: None,
                 sid: None,
@@ -406,6 +435,7 @@ mod tests {
     fn database_form_prefill_does_not_enter_edit_mode() {
         let initial_connection = stored_connection_with_extra_driver_param();
         let config = ConnectionFormWindowConfig {
+            initial_workspace_id: None,
             db_type: DatabaseType::MySQL,
             external_driver_id: None,
             external_driver_registry: db::ipc::IpcDriverRegistry::empty(),
@@ -425,6 +455,7 @@ mod tests {
     fn database_form_prefill_can_enable_save_and_continue() {
         let initial_connection = stored_connection_with_extra_driver_param();
         let config = ConnectionFormWindowConfig {
+            initial_workspace_id: None,
             db_type: DatabaseType::MySQL,
             external_driver_id: None,
             external_driver_registry: db::ipc::IpcDriverRegistry::empty(),

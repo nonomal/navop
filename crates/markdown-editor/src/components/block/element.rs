@@ -60,6 +60,7 @@ fn build_text_runs(
     link_color: Hsla,
     code_bg: Hsla,
     show_inline_code_backgrounds: bool,
+    code_font: &Font,
 ) -> Vec<TextRun> {
     let spans = input.inline_spans();
     let mut boundaries = vec![0, display_text.len()];
@@ -101,7 +102,11 @@ fn build_text_runs(
             .map(|range| start < range.end && range.start < end)
             .unwrap_or(false);
 
-        let mut font = base_run.font.clone();
+        let mut font = if inline_style.code {
+            code_font.clone()
+        } else {
+            base_run.font.clone()
+        };
         if inline_style.bold && font.weight < FontWeight::BOLD {
             font.weight = FontWeight::BOLD;
         }
@@ -149,7 +154,6 @@ fn build_text_runs(
             background_color,
             underline,
             strikethrough,
-            letter_spacing: base_run.letter_spacing,
         });
     }
 
@@ -241,7 +245,6 @@ fn build_code_text_runs(
                 wavy: false,
             }),
             strikethrough: None,
-            letter_spacing: base_run.letter_spacing,
         });
     }
 
@@ -715,7 +718,6 @@ impl Element for BlockTextElement {
             background_color: None,
             underline: None,
             strikethrough: None,
-            letter_spacing: style.letter_spacing,
         };
 
         let runs: Vec<TextRun> = if !is_placeholder {
@@ -736,6 +738,7 @@ impl Element for BlockTextElement {
                     theme.colors.text_link,
                     theme.colors.code_bg,
                     show_inline_code_backgrounds,
+                    &crate::fonts::FontSettings::code_font(cx),
                 )
             }
         } else {
@@ -841,7 +844,6 @@ impl Element for BlockTextElement {
                             background_color: None,
                             underline: None,
                             strikethrough: None,
-                            letter_spacing: style.letter_spacing,
                         }],
                         None,
                     )
@@ -992,7 +994,7 @@ impl Element for BlockTextElement {
             // held (matching the gesture that opens the link); a plain hover keeps
             // the text cursor. The editor root repaints on follow-modifier
             // toggles, so this re-evaluates even when the pointer stays still.
-            if window.modifiers().secondary() {
+            if window.modifiers().secondary(cx) {
                 window.set_cursor_style(CursorStyle::PointingHand, &prepaint.hitbox);
             }
         }
@@ -1081,7 +1083,7 @@ mod tests {
         CodeHighlightStyle, EditorHostServices,
     };
     use gpui::{
-        AppContext, Bounds, FontStyle, FontWeight, Hsla, Modifiers, MouseButton, MouseDownEvent,
+        AppContext, Bounds, FontStyle, FontWeight, Modifiers, MouseButton, MouseDownEvent,
         SharedString, TestAppContext, TextAlign, TextRun, VisualTestContext, font, point, px, rgba,
         size,
     };
@@ -1096,16 +1098,15 @@ mod tests {
             window
                 .text_system()
                 .shape_text(
-                    text.to_string(),
+                    SharedString::from(text),
                     px(16.0),
                     &[TextRun {
                         len: text.len(),
                         font: font(".SystemUIFont"),
-                        color: Hsla::from(rgba(0xffffffff)),
+                        color: rgba(0xffffffff).into(),
                         background_color: None,
                         underline: None,
                         strikethrough: None,
-                        letter_spacing: None,
                     }],
                     Some(width),
                     None,
@@ -1256,7 +1257,7 @@ mod tests {
         // Cmd/Ctrl+click follows the link instead: the caret is left untouched
         // and no drag-selection begins.
         block.update(cx, |block, _cx| block.selected_range = 0..0);
-        event.modifiers = Modifiers::secondary_key();
+        event.modifiers = cx.read(|cx| Modifiers::secondary_key(cx));
         cx.update(|window, app| {
             block.update(app, |block, cx| block.on_mouse_down(&event, window, cx));
         });
@@ -1335,30 +1336,27 @@ mod tests {
             let base_run = TextRun {
                 len: display_text.len(),
                 font: font(".SystemUIFont"),
-                color: Hsla::from(rgba(0xffffffff)),
+                color: rgba(0xffffffff).into(),
                 background_color: None,
                 underline: None,
                 strikethrough: None,
-                letter_spacing: None,
             };
             let runs = super::build_text_runs(
                 block,
                 &display_text,
                 &base_run,
                 px(1.0),
-                Hsla::from(rgba(0x0066ccff)),
-                Hsla::from(rgba(0x111111ff)),
+                rgba(0x0066ccff).into(),
+                rgba(0x111111ff).into(),
                 true,
+                &base_run.font,
             );
             let marked_run = runs.last().expect("styled text should create a final run");
 
             assert_eq!(block.display_text(), "before marked");
             assert_eq!(marked_run.len, "marked".len());
-            assert_eq!(marked_run.color, Hsla::from(rgba(0x0000ffff)));
-            assert_eq!(
-                marked_run.background_color,
-                Some(Hsla::from(rgba(0xffff00ff)))
-            );
+            assert_eq!(marked_run.color, rgba(0x0000ffff).into());
+            assert_eq!(marked_run.background_color, Some(rgba(0xffff00ff).into()));
         });
     }
 
@@ -1399,17 +1397,16 @@ mod tests {
             let base_run = TextRun {
                 len: display_text.len(),
                 font: font(".SystemUIFont"),
-                color: Hsla::from(rgba(0xffffffff)),
+                color: rgba(0xffffffff).into(),
                 background_color: None,
                 underline: None,
                 strikethrough: None,
-                letter_spacing: None,
             };
             let runs = build_code_text_runs(block, &display_text, &base_run, px(1.0), &colors);
 
             assert_eq!(runs.len(), 3);
             assert_eq!(runs[1].len, 2);
-            assert_eq!(runs[1].color, Hsla::from(rgba(0x33aa77ff)));
+            assert_eq!(runs[1].color, rgba(0x33aa77ff).into());
             assert_eq!(runs[1].font.weight, FontWeight::BOLD);
             assert_eq!(runs[1].font.style, FontStyle::Italic);
         });

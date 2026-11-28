@@ -45,12 +45,25 @@ pub(super) fn helper_event_to_output(
             message,
         }),
         HelperEvent::Reconnecting { reason, delay_secs } => {
+            // A helper-initiated reconnect restarts the session inside the helper
+            // process, so the backend loop never classifies it. Record why it
+            // happened: display updates that cannot be applied in place are the
+            // usual cause and used to be invisible in the host log.
+            tracing::warn!(
+                protocol = protocol.label(),
+                ?reason,
+                ?delay_secs,
+                "remote desktop helper requested a session reconnect"
+            );
             Some(RemoteDesktopOutput::Reconnecting(RemoteDesktopReconnect {
                 reason: reconnect_reason(reason),
                 delay_secs,
             }))
         }
-        HelperEvent::ConnectionFailure { .. } | HelperEvent::Terminated { .. } => None,
+        HelperEvent::ServerHello { .. }
+        | HelperEvent::Pong { .. }
+        | HelperEvent::ConnectionFailure { .. }
+        | HelperEvent::Terminated { .. } => None,
     })
 }
 
@@ -72,13 +85,15 @@ fn capabilities_for_protocol(protocol: RemoteDesktopProtocol) -> RemoteDesktopCa
 
 pub(super) fn helper_disconnect(event: &HelperEvent) -> Option<HelperDisconnect> {
     match event {
-        HelperEvent::ConnectionFailure { message } => Some(HelperDisconnect {
+        HelperEvent::ConnectionFailure { message, kind } => Some(HelperDisconnect {
             kind: Some(HelperDisconnectKind::ConnectionFailure),
             reason: message.clone(),
+            failure: *kind,
         }),
-        HelperEvent::Terminated { message } => Some(HelperDisconnect {
+        HelperEvent::Terminated { message, kind } => Some(HelperDisconnect {
             kind: Some(HelperDisconnectKind::Terminated),
             reason: message.clone(),
+            failure: *kind,
         }),
         _ => None,
     }

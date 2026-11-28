@@ -48,6 +48,9 @@ pub struct Manifest {
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct Engines {
     pub onetcli: String,
+    /// nsh 宿主（`AppView`）的版本门。声明了它的 shellView 由 nsh 装载。
+    #[serde(default)]
+    pub nsh: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -62,6 +65,8 @@ pub struct ApiVersions {
     pub task: String,
     #[serde(default = "default_api_version")]
     pub connection: String,
+    #[serde(default = "default_api_version")]
+    pub shell: String,
 }
 
 impl Default for ApiVersions {
@@ -72,6 +77,7 @@ impl Default for ApiVersions {
             ui: default_api_version(),
             task: default_api_version(),
             connection: default_api_version(),
+            shell: default_api_version(),
         }
     }
 }
@@ -84,6 +90,7 @@ impl ApiVersions {
             ("ui", self.ui.as_str()),
             ("task", self.task.as_str()),
             ("connection", self.connection.as_str()),
+            ("shell", self.shell.as_str()),
         ]
         .into_iter()
     }

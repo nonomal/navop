@@ -1,4 +1,5 @@
 use crate::QueryResult;
+use crate::SqlFormatOptions;
 use crate::connection::{DbConnection, DbError};
 use crate::executor::{SqlResult, SqlSource, StatementType};
 use crate::import_export::{
@@ -8,10 +9,12 @@ use crate::import_export::{
         CsvFormatHandler, JsonFormatHandler, SqlFormatHandler, TxtFormatHandler, XmlFormatHandler,
     },
 };
+use crate::max_rows::apply_query_max_rows;
 use crate::plugin_manifest::{
     DatabaseCapabilities, DatabaseUiCapabilities, DatabaseUiManifest, FormSelectOption,
     ReferenceDataKind,
 };
+use crate::result_column_lineage::ResultColumnLineage;
 use crate::streaming_parser::StreamingSqlParser;
 use crate::types::*;
 use anyhow::{Error, Result, anyhow, bail};
@@ -29,6 +32,114 @@ use sqlparser::parser::Parser;
 use std::collections::HashMap;
 use std::io;
 use tracing::log::error;
+
+/// Capabilities inferred from a SELECT statement.
+///
+/// `editable` answers whether the result can safely be written back to the
+/// source table. `schema_metadata_safe` is deliberately independent: a
+/// read-only query such as `SELECT DISTINCT body FROM articles` can still
+/// expose a result projection whose types can be reconciled with the source
+/// table schema.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SelectQueryAnalysis {
+    pub table_name: Option<String>,
+    pub editable: bool,
+    pub schema_metadata_safe: bool,
+}
+
+pub(crate) fn parse_table_data_total_count(result: SqlResult) -> Result<usize> {
+    let query_result = match result {
+        SqlResult::Query(query_result) => query_result,
+        SqlResult::Exec(_) => bail!("table row count query returned an execution result"),
+        SqlResult::Error(error) => bail!(error.message),
+    };
+    let value = query_result
+        .rows
+        .first()
+        .and_then(|row| row.first())
+        .ok_or_else(|| anyhow!("table row count query returned no scalar value"))?
+        .as_deref()
+        .ok_or_else(|| anyhow!("table row count query returned NULL"))?;
+    value
+        .trim()
+        .parse::<usize>()
+        .map_err(|error| anyhow!("invalid table row count `{value}`: {error}"))
+}
+
+/// A complete paginated query together with any result columns used only to implement pagination.
+///
+/// Most databases only append a pagination clause and therefore have no hidden columns. Databases
+/// such as Oracle 11g need to wrap the base query and expose an internal `ROWNUM` column while
+/// applying an offset. Callers must pass the returned [`QueryResult`] through
+/// [`PaginatedQuery::strip_hidden_result_columns`] before displaying or exporting it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaginatedQuery {
+    pub sql: String,
+    hidden_result_columns: Vec<String>,
+}
+
+impl PaginatedQuery {
+    pub fn new(sql: impl Into<String>) -> Self {
+        Self {
+            sql: sql.into(),
+            hidden_result_columns: Vec::new(),
+        }
+    }
+
+    pub fn with_hidden_result_column(mut self, column: impl Into<String>) -> Self {
+        self.hidden_result_columns.push(column.into());
+        self
+    }
+
+    pub fn strip_hidden_result_columns(&self, query_result: &mut QueryResult) -> Result<()> {
+        if self.hidden_result_columns.is_empty() {
+            return Ok(());
+        }
+
+        let column_count = query_result.columns.len();
+        anyhow::ensure!(
+            query_result.column_meta.is_empty() || query_result.column_meta.len() == column_count,
+            "pagination result column metadata is inconsistent"
+        );
+        for row in &query_result.rows {
+            anyhow::ensure!(
+                row.len() == column_count,
+                "pagination result row has an inconsistent column count"
+            );
+        }
+
+        for hidden_column in self.hidden_result_columns.iter().rev() {
+            let column_index = query_result
+                .columns
+                .iter()
+                .rposition(|column| column.eq_ignore_ascii_case(hidden_column))
+                .ok_or_else(|| anyhow!("pagination result column `{hidden_column}` is missing"))?;
+
+            query_result.columns.remove(column_index);
+            if !query_result.column_meta.is_empty() {
+                query_result.column_meta.remove(column_index);
+            }
+            for row in &mut query_result.rows {
+                row.remove(column_index);
+            }
+            query_result
+                .binary_cells
+                .retain(|cell| cell.column_index != column_index);
+            for cell in &mut query_result.binary_cells {
+                if cell.column_index > column_index {
+                    cell.column_index -= 1;
+                }
+            }
+        }
+
+        // Removing a column shifts every later column index; the typed batch
+        // cannot be cheaply reindexed, so drop it and rely on the corrected
+        // legacy projection until it is rebuilt.
+        query_result.invalidate_typed_batch();
+
+        Ok(())
+    }
+}
 
 /// Standard SQL functions common to most databases
 pub const STANDARD_SQL_FUNCTIONS: &[(&str, &str)] = &[
@@ -181,6 +292,58 @@ impl SqlCompletionInfo {
     }
 }
 
+fn table_like_node_type(object_type: TableObjectType) -> DbNodeType {
+    match object_type {
+        TableObjectType::ForeignTable => DbNodeType::ForeignTable,
+        _ => DbNodeType::Table,
+    }
+}
+
+/// 构建「物化视图」目录节点及其子节点。
+///
+/// `folder_id` 同时作为子节点 id 前缀，与其他目录（Views/Functions）保持一致。
+fn build_materialized_views_folder(
+    node: &DbNode,
+    base_metadata: &HashMap<String, String>,
+    views: Vec<ViewInfo>,
+    folder_id: String,
+) -> DbNode {
+    let mut folder = DbNode::new(
+        folder_id.clone(),
+        "DbTree.MaterializedViews".to_string(),
+        DbNodeType::MaterializedViewsFolder,
+        node.connection_id.clone(),
+        node.database_type.clone(),
+    )
+    .with_parent_context(node.id.clone())
+    .with_metadata(base_metadata.clone());
+
+    if !views.is_empty() {
+        let mut children: Vec<DbNode> = views
+            .into_iter()
+            .map(|view| {
+                let mut metadata = base_metadata.clone();
+                if let Some(comment) = view.comment.filter(|comment| !comment.is_empty()) {
+                    metadata.insert("comment".to_string(), comment);
+                }
+                DbNode::new(
+                    format!("{}:{}", folder_id, view.name),
+                    view.name.clone(),
+                    DbNodeType::MaterializedView,
+                    node.connection_id.clone(),
+                    node.database_type.clone(),
+                )
+                .with_parent_context(folder_id.clone())
+                .with_metadata(metadata)
+            })
+            .collect();
+        children.sort();
+        folder.set_children(children);
+    }
+
+    folder
+}
+
 fn routine_node(
     routine: FunctionInfo,
     node_type: DbNodeType,
@@ -275,9 +438,33 @@ pub trait DatabasePlugin: Send + Sync {
         false
     }
 
+    /// Whether the given table actually exposes the rowid pseudo-column.
+    ///
+    /// `supports_rowid()` is a per-database default; some tables may still
+    /// lack the pseudo-column (e.g. SQLite `WITHOUT ROWID` tables and views).
+    /// Returning `false` makes `query_table_data` fall back to a plain
+    /// `SELECT *` projection instead of failing the whole preview.
+    async fn table_supports_rowid_projection(
+        &self,
+        _connection: &dyn DbConnection,
+        _database: &str,
+        _schema: Option<&str>,
+        _table: &str,
+    ) -> Result<bool> {
+        Ok(self.supports_rowid())
+    }
+
     /// Get the rowid column name for this database
     fn rowid_column_name(&self) -> &'static str {
         "rowid"
+    }
+
+    /// Get the alias used for the synthetic rowid projection in table-data
+    /// queries. External drivers may override this when their manifest uses a
+    /// custom alias; compare consumers must use the same value when removing
+    /// the projection from query results.
+    fn rowid_column_alias(&self) -> &str {
+        "__rowid__"
     }
 
     /// Get the SQL dialect for this database type
@@ -290,7 +477,12 @@ pub trait DatabasePlugin: Send + Sync {
 
     /// Format SQL for display (each database can customize this)
     fn format_sql(&self, sql: &str) -> String {
-        crate::format_sql(sql)
+        self.format_sql_with_options(sql, SqlFormatOptions::default())
+    }
+
+    /// Format SQL with user-configurable options (each database can customize this)
+    fn format_sql_with_options(&self, sql: &str, options: SqlFormatOptions) -> String {
+        crate::format_sql_with_options(sql, options)
     }
 
     /// Check if a SQL statement is a query (returns rows)
@@ -301,6 +493,13 @@ pub trait DatabasePlugin: Send + Sync {
             }
         }
         is_query_statement_fallback(sql)
+    }
+
+    fn apply_query_max_rows(&self, sql: &str, max_rows: Option<usize>) -> String {
+        let Some(max_rows) = max_rows.filter(|rows| *rows > 0) else {
+            return sql.to_string();
+        };
+        apply_query_max_rows(&self.name(), sql, max_rows)
     }
 
     /// Split SQL text into statements using the database-specific parser.
@@ -340,7 +539,9 @@ pub trait DatabasePlugin: Send + Sync {
             DatabaseType::MySQL
             | DatabaseType::PostgreSQL
             | DatabaseType::DuckDB
-            | DatabaseType::ClickHouse => {
+            | DatabaseType::ClickHouse
+            // TDengine 同样支持 EXPLAIN 前缀。
+            | DatabaseType::TDengine => {
                 format!("EXPLAIN {sql}")
             }
             DatabaseType::SQLite => format!("EXPLAIN QUERY PLAN {sql}"),
@@ -415,15 +616,39 @@ pub trait DatabasePlugin: Send + Sync {
         classify_fallback(sql)
     }
 
-    /// Check if a SELECT query might be editable
-    /// Returns None if cannot determine, Some(table_name) if looks like simple single-table query
-    fn analyze_select_editability(&self, sql: &str) -> Option<String> {
+    /// Analyze a SELECT query for editability and safe source-schema mapping.
+    fn analyze_select_query(&self, sql: &str) -> SelectQueryAnalysis {
         if let Ok(statements) = Parser::parse_sql(self.sql_dialect().as_ref(), sql) {
             if let Some(Statement::Query(query)) = statements.first() {
-                return analyze_query_editability(query);
+                return analyze_query_capabilities(query);
             }
         }
-        analyze_select_editability_fallback(sql)
+
+        // Keep the legacy fallback useful for the editability affordance, but
+        // never use string heuristics as a source of schema identity. A
+        // parser failure must not enable LONGTEXT/BLOB reconciliation.
+        let table_name = analyze_select_editability_fallback(sql);
+        SelectQueryAnalysis {
+            editable: table_name.is_some(),
+            table_name,
+            schema_metadata_safe: false,
+        }
+    }
+
+    /// Analyze result-column lineage so callers can enrich column comments
+    /// after executing a SELECT query.
+    fn analyze_result_column_lineage(&self, sql: &str) -> Option<ResultColumnLineage> {
+        crate::result_column_lineage::analyze_sql_lineage(self.sql_dialect().as_ref(), sql)
+    }
+
+    /// Check if a SELECT query might be editable.
+    ///
+    /// This compatibility wrapper intentionally exposes only the old
+    /// `Option<table_name>` view. Callers that need schema reconciliation must
+    /// use [`DatabasePlugin::analyze_select_query`] instead.
+    fn analyze_select_editability(&self, sql: &str) -> Option<String> {
+        let analysis = self.analyze_select_query(sql);
+        analysis.editable.then_some(analysis.table_name).flatten()
     }
 
     /// List schemas in a database (for databases that support schemas)
@@ -535,6 +760,30 @@ pub trait DatabasePlugin: Send + Sync {
         database: &str,
     ) -> Result<ObjectView>;
 
+    // === Materialized View Operations ===
+    /// 列举物化视图。
+    ///
+    /// 默认返回空集：只有支持物化视图的数据库（如 PostgreSQL）才需要重写，
+    /// 并需同时打开 `DatabaseUiCapabilities::supports_materialized_views`。
+    async fn list_materialized_views(
+        &self,
+        _connection: &dyn DbConnection,
+        _database: &str,
+        _schema: Option<String>,
+    ) -> Result<Vec<ViewInfo>> {
+        Ok(Vec::new())
+    }
+
+    /// 物化视图对象列表视图（表格形式）。
+    async fn list_materialized_views_view(
+        &self,
+        _connection: &dyn DbConnection,
+        _database: &str,
+        _schema: Option<String>,
+    ) -> Result<ObjectView> {
+        Ok(ObjectView::default())
+    }
+
     // === Function Operations ===
 
     async fn list_functions(
@@ -551,6 +800,21 @@ pub trait DatabasePlugin: Send + Sync {
     ) -> Result<Vec<FunctionInfo>> {
         let _ = schema;
         self.list_functions(connection, database).await
+    }
+
+    /// 架构比较专用：返回带完整定义的例程列表。
+    ///
+    /// 默认与 `list_functions_in_schema` 行为一致；PostgreSQL 的常规列表已经不取
+    /// `pg_get_functiondef`（大 schema 上会拖慢加载，见 issue #33），比较路径需要
+    /// 定义时改走本方法。
+    async fn list_functions_for_compare(
+        &self,
+        connection: &dyn DbConnection,
+        database: &str,
+        schema: Option<String>,
+    ) -> Result<Vec<FunctionInfo>> {
+        self.list_functions_in_schema(connection, database, schema)
+            .await
     }
 
     async fn list_functions_view(
@@ -649,6 +913,18 @@ pub trait DatabasePlugin: Send + Sync {
         self.list_procedures(connection, database).await
     }
 
+    /// 架构比较专用：返回带完整定义的存储过程列表，语义同
+    /// [`DatabasePlugin::list_functions_for_compare`]。
+    async fn list_procedures_for_compare(
+        &self,
+        connection: &dyn DbConnection,
+        database: &str,
+        schema: Option<String>,
+    ) -> Result<Vec<FunctionInfo>> {
+        self.list_procedures_in_schema(connection, database, schema)
+            .await
+    }
+
     async fn list_procedures_view(
         &self,
         connection: &dyn DbConnection,
@@ -709,6 +985,16 @@ pub trait DatabasePlugin: Send + Sync {
         database: &str,
     ) -> Result<Vec<TriggerInfo>>;
 
+    async fn list_triggers_in_schema(
+        &self,
+        connection: &dyn DbConnection,
+        database: &str,
+        schema: Option<String>,
+    ) -> Result<Vec<TriggerInfo>> {
+        let _ = schema;
+        self.list_triggers(connection, database).await
+    }
+
     async fn list_triggers_view(
         &self,
         connection: &dyn DbConnection,
@@ -728,6 +1014,19 @@ pub trait DatabasePlugin: Send + Sync {
         connection: &dyn DbConnection,
         database: &str,
     ) -> Result<ObjectView>;
+
+    /// 带 schema 的序列对象视图：不传 schema 的实现会退回默认实现，
+    /// 但支持 schema 的驱动（如 PostgreSQL）必须用它，否则非 public schema
+    /// 下会列出 public 的序列。
+    async fn list_sequences_view_in_schema(
+        &self,
+        connection: &dyn DbConnection,
+        database: &str,
+        schema: Option<String>,
+    ) -> Result<ObjectView> {
+        let _ = schema;
+        self.list_sequences_view(connection, database).await
+    }
 
     // === Helper Methods ===
     fn build_column_definition(&self, column: &ColumnInfo, include_name: bool) -> String;
@@ -931,7 +1230,7 @@ pub trait DatabasePlugin: Send + Sync {
         .with_parent_context(id)
         .with_metadata(metadata.clone());
         if table_count > 0 {
-            let children: Vec<DbNode> = tables
+            let mut children: Vec<DbNode> = tables
                 .into_iter()
                 .map(|table_info| {
                     let mut meta: HashMap<String, String> = metadata.clone();
@@ -944,7 +1243,7 @@ pub trait DatabasePlugin: Send + Sync {
                     DbNode::new(
                         format!("{}:table_folder:{}", id, table_info.name),
                         table_info.name.clone(),
-                        DbNodeType::Table,
+                        table_like_node_type(table_info.object_type),
                         node.connection_id.clone(),
                         node.database_type.clone(),
                     )
@@ -952,6 +1251,7 @@ pub trait DatabasePlugin: Send + Sync {
                     .with_metadata(meta)
                 })
                 .collect();
+            children.sort();
             table_folder.set_children(children)
         }
         nodes.push(table_folder);
@@ -972,7 +1272,7 @@ pub trait DatabasePlugin: Send + Sync {
             .with_parent_context(id)
             .with_metadata(metadata.clone());
             if view_count > 0 {
-                let children: Vec<DbNode> = views
+                let mut children: Vec<DbNode> = views
                     .into_iter()
                     .map(|view| {
                         let mut meta: HashMap<String, String> = metadata.clone();
@@ -995,9 +1295,24 @@ pub trait DatabasePlugin: Send + Sync {
                         vnode
                     })
                     .collect();
+                children.sort();
                 views_folder.set_children(children);
             }
             nodes.push(views_folder);
+        }
+
+        // Materialized views folder（仅支持物化视图的数据库，如 PostgreSQL）
+        if capabilities.supports_materialized_views {
+            let matviews = self
+                .list_materialized_views(connection, database, schema.clone())
+                .await
+                .unwrap_or_default();
+            nodes.push(build_materialized_views_folder(
+                node,
+                &metadata,
+                matviews,
+                format!("{}:matviews_folder", id),
+            ));
         }
 
         // Functions folder
@@ -1017,7 +1332,7 @@ pub trait DatabasePlugin: Send + Sync {
             .with_parent_context(id)
             .with_metadata(metadata.clone());
             if function_count > 0 {
-                let children: Vec<DbNode> = functions
+                let mut children: Vec<DbNode> = functions
                     .into_iter()
                     .map(|func| {
                         routine_node(
@@ -1031,6 +1346,7 @@ pub trait DatabasePlugin: Send + Sync {
                         )
                     })
                     .collect();
+                children.sort();
                 functions_folder.set_children(children);
             }
             nodes.push(functions_folder);
@@ -1053,7 +1369,7 @@ pub trait DatabasePlugin: Send + Sync {
             .with_parent_context(id)
             .with_metadata(metadata.clone());
             if procedure_count > 0 {
-                let children: Vec<DbNode> = procedures
+                let mut children: Vec<DbNode> = procedures
                     .into_iter()
                     .map(|procedure| {
                         routine_node(
@@ -1067,6 +1383,7 @@ pub trait DatabasePlugin: Send + Sync {
                         )
                     })
                     .collect();
+                children.sort();
                 procedures_folder.set_children(children);
             }
             nodes.push(procedures_folder);
@@ -1089,7 +1406,7 @@ pub trait DatabasePlugin: Send + Sync {
             .with_parent_context(id)
             .with_metadata(metadata.clone());
             if sequence_count > 0 {
-                let children: Vec<DbNode> = sequences
+                let mut children: Vec<DbNode> = sequences
                     .into_iter()
                     .map(|seq| {
                         let mut seq_meta: HashMap<String, String> = metadata.clone();
@@ -1116,6 +1433,7 @@ pub trait DatabasePlugin: Send + Sync {
                         .with_metadata(seq_meta)
                     })
                     .collect();
+                children.sort();
                 sequences_folder.set_children(children);
             }
             nodes.push(sequences_folder);
@@ -1176,6 +1494,7 @@ pub trait DatabasePlugin: Send + Sync {
             }
             DbNodeType::TablesFolder
             | DbNodeType::ViewsFolder
+            | DbNodeType::MaterializedViewsFolder
             | DbNodeType::FunctionsFolder
             | DbNodeType::ProceduresFolder
             | DbNodeType::SequencesFolder => {
@@ -1216,7 +1535,7 @@ pub trait DatabasePlugin: Send + Sync {
         match node.node_type {
             DbNodeType::TablesFolder => {
                 let tables = self.list_tables(connection, database, schema).await?;
-                Ok(tables
+                let mut children: Vec<DbNode> = tables
                     .into_iter()
                     .map(|t| {
                         let mut meta = node.metadata.clone();
@@ -1228,21 +1547,51 @@ pub trait DatabasePlugin: Send + Sync {
                         DbNode::new(
                             format!("{}:{}", id, t.name),
                             t.name.clone(),
-                            DbNodeType::Table,
+                            table_like_node_type(t.object_type),
                             node.connection_id.clone(),
                             node.database_type.clone(),
                         )
                         .with_parent_context(id)
                         .with_metadata(meta)
                     })
-                    .collect())
+                    .collect();
+                children.sort();
+                Ok(children)
+            }
+            DbNodeType::MaterializedViewsFolder => {
+                if !self.capabilities().supports_materialized_views {
+                    return Ok(Vec::new());
+                }
+                let views = self
+                    .list_materialized_views(connection, database, schema)
+                    .await?;
+                let mut children: Vec<DbNode> = views
+                    .into_iter()
+                    .map(|v| {
+                        let mut meta = node.metadata.clone();
+                        if let Some(comment) = v.comment.filter(|comment| !comment.is_empty()) {
+                            meta.insert("comment".to_string(), comment);
+                        }
+                        DbNode::new(
+                            format!("{}:{}", id, v.name),
+                            v.name.clone(),
+                            DbNodeType::MaterializedView,
+                            node.connection_id.clone(),
+                            node.database_type.clone(),
+                        )
+                        .with_parent_context(id)
+                        .with_metadata(meta)
+                    })
+                    .collect();
+                children.sort();
+                Ok(children)
             }
             DbNodeType::ViewsFolder => {
                 if !self.capabilities().supports_views {
                     return Ok(Vec::new());
                 }
                 let views = self.list_views(connection, database, schema).await?;
-                Ok(views
+                let mut children: Vec<DbNode> = views
                     .into_iter()
                     .map(|v| {
                         let mut meta = node.metadata.clone();
@@ -1259,14 +1608,16 @@ pub trait DatabasePlugin: Send + Sync {
                         .with_parent_context(id)
                         .with_metadata(meta)
                     })
-                    .collect())
+                    .collect();
+                children.sort();
+                Ok(children)
             }
             DbNodeType::FunctionsFolder => {
                 let functions = self
                     .list_functions_in_schema(connection, database, schema.clone())
                     .await
                     .unwrap_or_default();
-                Ok(functions
+                let mut children: Vec<DbNode> = functions
                     .into_iter()
                     .map(|f| {
                         routine_node(
@@ -1279,14 +1630,16 @@ pub trait DatabasePlugin: Send + Sync {
                             &node.metadata,
                         )
                     })
-                    .collect())
+                    .collect();
+                children.sort();
+                Ok(children)
             }
             DbNodeType::ProceduresFolder => {
                 let procedures = self
                     .list_procedures_in_schema(connection, database, schema.clone())
                     .await
                     .unwrap_or_default();
-                Ok(procedures
+                let mut children: Vec<DbNode> = procedures
                     .into_iter()
                     .map(|p| {
                         routine_node(
@@ -1299,7 +1652,9 @@ pub trait DatabasePlugin: Send + Sync {
                             &node.metadata,
                         )
                     })
-                    .collect())
+                    .collect();
+                children.sort();
+                Ok(children)
             }
             DbNodeType::SequencesFolder => {
                 let sequences = self
@@ -1313,7 +1668,7 @@ pub trait DatabasePlugin: Send + Sync {
                         .collect(),
                     None => sequences,
                 };
-                Ok(filtered
+                let mut children: Vec<DbNode> = filtered
                     .into_iter()
                     .map(|seq| {
                         let mut meta = node.metadata.clone();
@@ -1339,7 +1694,9 @@ pub trait DatabasePlugin: Send + Sync {
                         .with_parent_context(id)
                         .with_metadata(meta)
                     })
-                    .collect())
+                    .collect();
+                children.sort();
+                Ok(children)
             }
             _ => Ok(Vec::new()),
         }
@@ -1467,139 +1824,71 @@ pub trait DatabasePlugin: Send + Sync {
 
         let mut children = Vec::new();
 
+        // 表展开只查「字段」。
+        //
+        // 列是树里默认就要看到的内容，必须立即返回；其余四类元数据（索引 / 外键 /
+        // 触发器 / 检查约束）改为懒加载：这里只建文件夹节点，用户点开某个文件夹时
+        // 才真正查询，见 `load_table_folder_children`。
+        //
+        // 这样做的收益随数据库而定：某些服务端（例如 MySQL 5.7）单是外键那条
+        // information_schema 查询就要数秒，而绝大多数用户展开表时根本不看它们。
         let columns = self
             .list_columns(connection, db, schema.clone(), table)
             .await?;
-        children.push(
-            self.build_table_subfolder(
-                node,
-                id,
-                "columns_folder",
-                "DbTree.Columns",
-                DbNodeType::ColumnsFolder,
-                &folder_metadata,
-                columns
-                    .into_iter()
-                    .map(|c| {
-                        (c.name.clone(), DbNodeType::Column, {
-                            let mut m = folder_metadata.clone();
-                            m.insert("type".to_string(), c.data_type);
-                            m.insert("is_nullable".to_string(), c.is_nullable.to_string());
-                            m.insert("is_primary_key".to_string(), c.is_primary_key.to_string());
-                            m
-                        })
+        let mut columns_folder = self.build_table_subfolder(
+            node,
+            id,
+            "columns_folder",
+            "DbTree.Columns",
+            DbNodeType::ColumnsFolder,
+            &folder_metadata,
+            columns
+                .into_iter()
+                .map(|c| {
+                    (c.name.clone(), DbNodeType::Column, {
+                        let mut m = folder_metadata.clone();
+                        m.insert("type".to_string(), c.data_type);
+                        m.insert("is_nullable".to_string(), c.is_nullable.to_string());
+                        m.insert("is_primary_key".to_string(), c.is_primary_key.to_string());
+                        m
                     })
-                    .collect(),
-            ),
+                })
+                .collect(),
         );
+        // 列已经查过全量：空表也要标记成「已加载」，否则展开一个空文件夹还会再发一次请求。
+        if !columns_folder.children_loaded {
+            columns_folder.set_children(Vec::new());
+        }
+        children.push(columns_folder);
 
-        let indexes: Vec<_> = self
-            .list_indexes(connection, db, schema.clone(), table)
-            .await?
-            .into_iter()
-            .filter(|idx| idx.name.to_uppercase() != "PRIMARY")
-            .collect();
-        children.push(
-            self.build_table_subfolder(
-                node,
-                id,
+        // 以下是懒加载文件夹：不预置子项，展开时才查。
+        for (suffix, display_prefix, folder_type) in [
+            (
                 "indexes_folder",
                 "DbTree.Indexes",
                 DbNodeType::IndexesFolder,
-                &folder_metadata,
-                indexes
-                    .into_iter()
-                    .map(|idx| {
-                        (idx.name.clone(), DbNodeType::Index, {
-                            let mut m = folder_metadata.clone();
-                            m.insert("unique".to_string(), idx.is_unique.to_string());
-                            m.insert("columns".to_string(), idx.columns.join(", "));
-                            m
-                        })
-                    })
-                    .collect(),
             ),
-        );
-
-        let foreign_keys = self
-            .list_foreign_keys(connection, db, schema.clone(), table)
-            .await
-            .unwrap_or_default();
-        children.push(
-            self.build_table_subfolder(
-                node,
-                id,
+            (
                 "foreign_keys_folder",
                 "DbTree.ForeignKeys",
                 DbNodeType::ForeignKeysFolder,
-                &folder_metadata,
-                foreign_keys
-                    .into_iter()
-                    .map(|fk| {
-                        (fk.name.clone(), DbNodeType::ForeignKey, {
-                            let mut m = folder_metadata.clone();
-                            m.insert("columns".to_string(), fk.columns.join(", "));
-                            m.insert("ref_table".to_string(), fk.ref_table.clone());
-                            m.insert("ref_columns".to_string(), fk.ref_columns.join(", "));
-                            m
-                        })
-                    })
-                    .collect(),
             ),
-        );
-
-        let triggers = self
-            .list_table_triggers(connection, db, schema.clone(), table)
-            .await
-            .unwrap_or_default();
-        children.push(
-            self.build_table_subfolder(
-                node,
-                id,
+            (
                 "triggers_folder",
                 "DbTree.Triggers",
                 DbNodeType::TriggersFolder,
-                &folder_metadata,
-                triggers
-                    .into_iter()
-                    .map(|t| {
-                        (t.name.clone(), DbNodeType::Trigger, {
-                            let mut m = folder_metadata.clone();
-                            m.insert("event".to_string(), t.event.clone());
-                            m.insert("timing".to_string(), t.timing.clone());
-                            m
-                        })
-                    })
-                    .collect(),
             ),
-        );
-
-        let checks = self
-            .list_table_checks(connection, db, schema.clone(), table)
-            .await
-            .unwrap_or_default();
-        children.push(
-            self.build_table_subfolder(
+            ("checks_folder", "DbTree.Checks", DbNodeType::ChecksFolder),
+        ] {
+            children.push(self.build_deferred_table_subfolder(
                 node,
                 id,
-                "checks_folder",
-                "DbTree.Checks",
-                DbNodeType::ChecksFolder,
+                suffix,
+                display_prefix,
+                folder_type,
                 &folder_metadata,
-                checks
-                    .into_iter()
-                    .map(|c| {
-                        (c.name.clone(), DbNodeType::Check, {
-                            let mut m = folder_metadata.clone();
-                            if let Some(def) = &c.definition {
-                                m.insert("definition".to_string(), def.clone());
-                            }
-                            m
-                        })
-                    })
-                    .collect(),
-            ),
-        );
+            ));
+        }
 
         Ok(children)
     }
@@ -1643,6 +1932,31 @@ pub trait DatabasePlugin: Send + Sync {
             folder.set_children(child_nodes);
         }
         folder
+    }
+
+    /// 建一个「子项尚未查询」的表子文件夹节点。
+    ///
+    /// 与 [`Self::build_table_subfolder`] 的区别是不预置 children，因此
+    /// `children_loaded` 保持为 `false`；树里会照常显示展开箭头，展开时由
+    /// `load_table_folder_children` 按需查询。
+    fn build_deferred_table_subfolder(
+        &self,
+        node: &DbNode,
+        parent_id: &str,
+        folder_suffix: &str,
+        display_prefix: &str,
+        folder_type: DbNodeType,
+        folder_metadata: &HashMap<String, String>,
+    ) -> DbNode {
+        DbNode::new(
+            format!("{}:{}", parent_id, folder_suffix),
+            display_prefix,
+            folder_type,
+            node.connection_id.clone(),
+            node.database_type.clone(),
+        )
+        .with_parent_context(parent_id)
+        .with_metadata(folder_metadata.clone())
     }
 
     async fn load_table_folder_children(
@@ -1718,6 +2032,9 @@ pub trait DatabasePlugin: Send + Sync {
                         let mut meta = node.metadata.clone();
                         meta.insert("columns".to_string(), fk.columns.join(", "));
                         meta.insert("ref_table".to_string(), fk.ref_table.clone());
+                        if let Some(schema) = fk.ref_schema.as_deref() {
+                            meta.insert("ref_schema".to_string(), schema.to_string());
+                        }
                         meta.insert("ref_columns".to_string(), fk.ref_columns.join(", "));
                         DbNode::new(
                             format!("{}:{}", id, fk.name),
@@ -1787,6 +2104,85 @@ pub trait DatabasePlugin: Send + Sync {
         format!(" LIMIT {} OFFSET {}", limit, offset)
     }
 
+    /// Build a complete paginated query.
+    ///
+    /// The default implementation preserves the existing suffix-based pagination behavior.
+    /// Implementations that cannot express pagination as a SQL suffix (for example Oracle 11g)
+    /// should override this method and wrap `base_sql`.
+    fn build_paginated_query(
+        &self,
+        base_sql: &str,
+        limit: usize,
+        offset: usize,
+        order_clause: &str,
+    ) -> PaginatedQuery {
+        PaginatedQuery::new(format!(
+            "{}{}",
+            base_sql,
+            self.format_pagination(limit, offset, order_clause)
+        ))
+    }
+
+    /// 该连接能否用 `OFFSET … FETCH NEXT` 分页。
+    ///
+    /// 只有 T-SQL 方言需要覆盖：SQL Server 的 OFFSET/FETCH 可用性取决于目标数据库的
+    /// 兼容级别，级别低于 110 时整条分页 SQL 语法无效（issue #471）。其余数据库保持
+    /// 默认值。
+    async fn supports_offset_fetch_pagination(
+        &self,
+        _connection: &dyn DbConnection,
+        _database: &str,
+    ) -> Result<bool> {
+        Ok(true)
+    }
+
+    /// 连接不支持 OFFSET/FETCH 时使用的分页实现，`None` 表示该插件没有回退方案。
+    fn build_legacy_paginated_query(
+        &self,
+        _base_sql: &str,
+        _limit: usize,
+        _offset: usize,
+        _order_clause: &str,
+    ) -> Option<PaginatedQuery> {
+        None
+    }
+
+    /// 结合连接能力构建分页查询，表预览、导出与数据比较共用。
+    ///
+    /// `base_sql` 必须**不含** `ORDER BY`：支持 OFFSET/FETCH 时由本方法追加
+    /// `order_clause`；走回退实现时基础查询要作为派生表使用，派生表里不允许出现
+    /// `ORDER BY`。
+    async fn paginated_query_for_connection(
+        &self,
+        connection: &dyn DbConnection,
+        database: &str,
+        base_sql: &str,
+        limit: usize,
+        offset: usize,
+        order_clause: &str,
+    ) -> Result<PaginatedQuery> {
+        if self
+            .supports_offset_fetch_pagination(connection, database)
+            .await?
+        {
+            return Ok(self.build_paginated_query(
+                &format!("{base_sql}{order_clause}"),
+                limit,
+                offset,
+                order_clause,
+            ));
+        }
+
+        self.build_legacy_paginated_query(base_sql, limit, offset, order_clause)
+            .ok_or_else(|| {
+                anyhow!(
+                    "{:?} does not implement legacy pagination, and the connection cannot \
+                     use OFFSET … FETCH NEXT",
+                    self.name()
+                )
+            })
+    }
+
     /// Format table reference for queries. Override for databases with different syntax.
     /// - MySQL: `database`.`table`
     /// - PostgreSQL: "schema"."table" (uses schema, ignores database since connection is db-specific)
@@ -1796,6 +2192,57 @@ pub trait DatabasePlugin: Send + Sync {
             "{}.{}",
             self.quote_identifier(database),
             self.quote_identifier(table)
+        )
+    }
+
+    /// 引用一个可能已带限定前缀的表名（`库.表` / `schema.table` / `库.schema.表`），逐段加引号。
+    fn quote_qualified_table_name(&self, name: &str) -> String {
+        quote_each_identifier(name, |part| self.quote_identifier(part))
+    }
+
+    /// 与 [`Self::format_table_reference`] 相同，但允许 `table` 本身已经是限定名。
+    ///
+    /// SQL 结果网格里的表名来自查询分析（见 `direct_table_identity`），是 `库.表`
+    /// 的拼接形式。这类名字已自带限定前缀，再拼一次 database 会得到
+    /// `` `user_center`.`user_center.uc_user_info` `` 这种非法引用（MySQL 报 1146），
+    /// 所以限定名按段引用后直接使用；裸表名仍走 [`Self::format_table_reference`]。
+    fn format_resolved_table_reference(
+        &self,
+        database: &str,
+        schema: Option<&str>,
+        table: &str,
+    ) -> String {
+        if qualified_table_parts(table).is_some() {
+            self.quote_qualified_table_name(table)
+        } else {
+            self.format_table_reference(database, schema, table)
+        }
+    }
+
+    /// 解析元数据查询（列 / 索引）所需的表身份。
+    ///
+    /// 查询分析给出的表名可能是 `库.表` / `schema.table`，元数据查询必须拆成
+    /// 三段才能命中系统表，否则拿不到主键与索引信息。默认把前缀当作 schema；
+    /// 没有 schema 层级的方言（MySQL）需覆盖为 database。
+    fn resolve_metadata_table_identity(
+        &self,
+        database: &str,
+        schema: Option<&str>,
+        table: &str,
+    ) -> (String, Option<String>, String) {
+        let Some((prefix, bare_table)) = qualified_table_parts(table) else {
+            return (
+                database.to_string(),
+                schema.map(str::to_string),
+                table.to_string(),
+            );
+        };
+        (
+            database.to_string(),
+            schema
+                .map(str::to_string)
+                .or_else(|| Some(prefix.to_string())),
+            bare_table.to_string(),
         )
     }
 
@@ -1834,8 +2281,7 @@ pub trait DatabasePlugin: Send + Sync {
             _ => String::new(),
         };
 
-        // Calculate offset
-        let offset = (request.page.saturating_sub(1)) * request.page_size;
+        let offset = request.effective_offset();
 
         // Build table reference
         let table_ref = self.format_table_reference(
@@ -1844,43 +2290,63 @@ pub trait DatabasePlugin: Send + Sync {
             &request.table,
         );
 
-        // Build count query
-        let count_sql = format!("SELECT COUNT(*) FROM {}{}", table_ref, where_clause);
-
-        // Get total count
-        let total_count = match connection.query(&count_sql).await? {
-            SqlResult::Query(result) => result
-                .rows
-                .first()
-                .and_then(|r| r.first())
-                .and_then(|v| v.as_ref())
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(0),
-            _ => 0,
+        let total_count = match request.known_total_count {
+            Some(total_count) => total_count,
+            None => {
+                let count_sql = format!("SELECT COUNT(*) FROM {}{}", table_ref, where_clause);
+                parse_table_data_total_count(connection.query(&count_sql).await?)?
+            }
         };
 
-        // Query with pagination, include rowid if supported
-        let pagination = self.format_pagination(request.page_size, offset, &order_clause);
-        let data_sql = if self.supports_rowid() {
+        // Query with pagination, project rowid only when the table exposes it
+        let rowid_projection = self
+            .table_supports_rowid_projection(
+                connection,
+                &request.database,
+                request.schema.as_deref(),
+                &request.table,
+            )
+            .await?;
+        let base_sql = if rowid_projection {
             let rowid_col = self.rowid_column_name();
             format!(
-                "SELECT {} AS __rowid__, t.* FROM {} t{}{}{}",
-                rowid_col, table_ref, where_clause, order_clause, pagination
+                "SELECT {} AS {}, t.* FROM {} t{}",
+                rowid_col,
+                self.rowid_column_alias(),
+                table_ref,
+                where_clause
             )
         } else {
-            format!(
-                "SELECT * FROM {}{}{}{}",
-                table_ref, where_clause, order_clause, pagination
-            )
+            format!("SELECT * FROM {}{}", table_ref, where_clause)
         };
-        let sql_result = connection.query(&data_sql).await?;
+        let paginated_query = self
+            .paginated_query_for_connection(
+                connection,
+                &request.database,
+                &base_sql,
+                request.page_size,
+                offset,
+                &order_clause,
+            )
+            .await?;
+        let sql_result = connection.query(&paginated_query.sql).await?;
         let duration = start_time.elapsed().as_millis();
 
-        let query_result = match sql_result {
+        let mut query_result = match sql_result {
             SqlResult::Query(query_result) => Ok::<QueryResult, Error>(query_result),
             SqlResult::Exec(_) => bail!(t!("Error.query_type_error")),
             SqlResult::Error(sql_error_info) => bail!(sql_error_info.message),
         }?;
+        paginated_query.strip_hidden_result_columns(&mut query_result)?;
+        crate::query_result_normalization::normalize_table_query_result(
+            self,
+            connection,
+            &request.database,
+            request.schema.as_deref(),
+            &request.table,
+            &mut query_result,
+        )
+        .await?;
 
         Ok(TableDataResponse {
             query_result,
@@ -1912,7 +2378,13 @@ pub trait DatabasePlugin: Send + Sync {
 
     /// Generate INSERT SQL statements for copying
     fn generate_copy_insert_sql(&self, request: &CopySqlRequest) -> String {
-        if request.rows.is_empty() || request.column_names.is_empty() {
+        if request.rows.is_empty()
+            || request.column_names.is_empty()
+            || request
+                .rows
+                .iter()
+                .any(|row| row.len() != request.column_names.len())
+        {
             return String::new();
         }
 
@@ -1948,7 +2420,13 @@ pub trait DatabasePlugin: Send + Sync {
 
     /// Generate INSERT SQL statements with column comments for copying
     fn generate_copy_insert_with_comments_sql(&self, request: &CopySqlRequest) -> String {
-        if request.rows.is_empty() || request.column_names.is_empty() {
+        if request.rows.is_empty()
+            || request.column_names.is_empty()
+            || request
+                .rows
+                .iter()
+                .any(|row| row.len() != request.column_names.len())
+        {
             return String::new();
         }
 
@@ -2002,6 +2480,15 @@ pub trait DatabasePlugin: Send + Sync {
         }
 
         let original_rows = request.original_rows.as_ref().unwrap_or(&request.rows);
+        if original_rows.len() != request.rows.len()
+            || request
+                .rows
+                .iter()
+                .chain(original_rows.iter())
+                .any(|row| row.len() != request.column_names.len())
+        {
+            return String::new();
+        }
         let table_name = self.format_copy_table_name(request.schema.as_deref(), &request.table);
         let mut statements = Vec::new();
 
@@ -2026,7 +2513,9 @@ pub trait DatabasePlugin: Send + Sync {
             let set_str = set_parts.join(", ");
 
             // Generate WHERE clause
-            let where_str = self.generate_copy_where_clause(request, original_row);
+            let Some(where_str) = self.generate_copy_where_clause(request, original_row) else {
+                return String::new();
+            };
 
             statements.push(format!(
                 "UPDATE {} SET {} WHERE {};",
@@ -2039,15 +2528,22 @@ pub trait DatabasePlugin: Send + Sync {
 
     /// Generate DELETE SQL statements for copying
     fn generate_copy_delete_sql(&self, request: &CopySqlRequest) -> String {
-        if request.rows.is_empty() || request.column_names.is_empty() {
+        let original_rows = request.original_rows.as_ref().unwrap_or(&request.rows);
+        if original_rows.is_empty()
+            || request.column_names.is_empty()
+            || original_rows
+                .iter()
+                .any(|row| row.len() != request.column_names.len())
+        {
             return String::new();
         }
-
         let table_name = self.format_copy_table_name(request.schema.as_deref(), &request.table);
         let mut statements = Vec::new();
 
-        for row in &request.rows {
-            let where_str = self.generate_copy_where_clause(request, row);
+        for row in original_rows {
+            let Some(where_str) = self.generate_copy_where_clause(request, row) else {
+                return String::new();
+            };
             statements.push(format!("DELETE FROM {} WHERE {};", table_name, where_str));
         }
 
@@ -2055,7 +2551,15 @@ pub trait DatabasePlugin: Send + Sync {
     }
 
     /// Format table name for copy SQL (with optional schema)
+    ///
+    /// SQL 结果网格里的表名来自查询分析（见 `direct_table_identity`），可能是
+    /// `schema.table` 拼接形式。这类限定名自带前缀，再拼一次 schema 会得到
+    /// `schema.schema.table` 这种重复引用（issue #400），所以限定名按段引用后
+    /// 直接使用；裸表名才拼 schema 前缀。
     fn format_copy_table_name(&self, schema: Option<&str>, table: &str) -> String {
+        if qualified_table_parts(table).is_some() {
+            return self.quote_qualified_table_name(table);
+        }
         let quoted_table = self.quote_identifier(table);
         match schema {
             Some(s) if !s.is_empty() => {
@@ -2066,31 +2570,8 @@ pub trait DatabasePlugin: Send + Sync {
     }
 
     /// Format a value for copy SQL based on column type
-    fn format_copy_value(&self, value: &Option<String>, col_info: Option<&ColumnInfo>) -> String {
-        match value {
-            None => "NULL".to_string(),
-            Some(v) => {
-                if let Some(info) = col_info {
-                    let data_type = info.data_type.to_uppercase();
-                    // Numeric types don't need quotes
-                    if self.is_numeric_type(&data_type) {
-                        if v.parse::<f64>().is_ok() || v.parse::<i64>().is_ok() {
-                            return v.clone();
-                        }
-                    }
-                    // Boolean types
-                    if self.is_boolean_type(&data_type) {
-                        return self.format_boolean_value(v);
-                    }
-                    // Binary types
-                    if self.is_binary_type(&data_type) {
-                        return self.format_binary_value(v);
-                    }
-                }
-                // Default: escape as string
-                self.escape_copy_string(v)
-            }
-        }
+    fn format_copy_value(&self, value: &TableCellValue, col_info: Option<&ColumnInfo>) -> String {
+        self.format_table_change_value(value, col_info)
     }
 
     /// Check if data type is numeric
@@ -2159,14 +2640,18 @@ pub trait DatabasePlugin: Send + Sync {
     fn generate_copy_where_clause(
         &self,
         request: &CopySqlRequest,
-        row: &[Option<String>],
-    ) -> String {
+        row: &[TableCellValue],
+    ) -> Option<String> {
+        if row.len() != request.column_names.len() {
+            return None;
+        }
+
         // Prefer primary key columns
         let primary_key_indices: Vec<usize> = request
             .columns
             .iter()
             .enumerate()
-            .filter(|(_, col)| col.is_primary_key)
+            .filter(|(index, col)| *index < request.column_names.len() && col.is_primary_key)
             .map(|(i, _)| i)
             .collect();
 
@@ -2177,29 +2662,25 @@ pub trait DatabasePlugin: Send + Sync {
             (0..request.column_names.len()).collect()
         };
 
-        let conditions: Vec<String> = indices_to_use
+        let conditions: Option<Vec<String>> = indices_to_use
             .iter()
-            .filter_map(|&i| {
+            .map(|&i| {
                 let col_name = request.column_names.get(i)?;
                 let val = row.get(i)?;
                 let col_info = request.columns.get(i);
 
                 let quoted_col = self.quote_identifier(col_name);
                 match val {
-                    None => Some(format!("{} IS NULL", quoted_col)),
-                    _ => {
+                    TableCellValue::Null => Some(format!("{} IS NULL", quoted_col)),
+                    TableCellValue::Text(_) | TableCellValue::Binary(_) => {
                         let formatted = self.format_copy_value(val, col_info);
                         Some(format!("{} = {}", quoted_col, formatted))
                     }
                 }
             })
             .collect();
-
-        if conditions.is_empty() {
-            "1=1".to_string() // Safe fallback
-        } else {
-            conditions.join(" AND ")
-        }
+        let conditions = conditions?;
+        (!conditions.is_empty()).then(|| conditions.join(" AND "))
     }
 
     fn build_table_change_sql(
@@ -2207,7 +2688,7 @@ pub trait DatabasePlugin: Send + Sync {
         request: &TableSaveRequest,
         change: &TableRowChange,
     ) -> Option<String> {
-        let table_ident = self.format_table_reference(
+        let table_ident = self.format_resolved_table_reference(
             &request.database,
             request.schema.as_deref(),
             &request.table,
@@ -2225,11 +2706,9 @@ pub trait DatabasePlugin: Send + Sync {
                     .collect();
                 let values: Vec<String> = data
                     .iter()
-                    .map(|value| match value {
-                        TableCellValue::Null => "NULL".to_string(),
-                        TableCellValue::Text(value) => {
-                            format!("'{}'", value.replace('\'', "''"))
-                        }
+                    .enumerate()
+                    .map(|(column_index, value)| {
+                        self.format_table_change_value(value, request.columns.get(column_index))
                     })
                     .collect();
 
@@ -2262,12 +2741,10 @@ pub trait DatabasePlugin: Send + Sync {
                             change.column_name.clone()
                         };
                         let ident = self.quote_identifier(&column_name);
-                        let value = match &change.new_value {
-                            TableCellValue::Null => "NULL".to_string(),
-                            TableCellValue::Text(value) => {
-                                format!("'{}'", value.replace('\'', "''"))
-                            }
-                        };
+                        let value = self.format_table_change_value(
+                            &change.new_value,
+                            request.columns.get(change.column_index),
+                        );
                         format!("{} = {}", ident, value)
                     })
                     .collect();
@@ -2287,7 +2764,7 @@ pub trait DatabasePlugin: Send + Sync {
                     self.build_where_and_limit_clause(request, original_data);
 
                 if limit_clause == " __SQLITE_ROWID_LIMIT__" {
-                    let simple_table = self.quote_identifier(&request.table);
+                    let simple_table = self.quote_qualified_table_name(&request.table);
                     Some(format!(
                         "UPDATE {} SET {} WHERE rowid IN (SELECT rowid FROM {} WHERE {} LIMIT 1)",
                         table_ident,
@@ -2328,7 +2805,7 @@ pub trait DatabasePlugin: Send + Sync {
                     self.build_where_and_limit_clause(request, original_data);
 
                 if limit_clause == " __SQLITE_ROWID_LIMIT__" {
-                    let simple_table = self.quote_identifier(&request.table);
+                    let simple_table = self.quote_qualified_table_name(&request.table);
                     Some(format!(
                         "DELETE FROM {} WHERE rowid IN (SELECT rowid FROM {} WHERE {} LIMIT 1)",
                         table_ident, simple_table, where_clause
@@ -2357,6 +2834,19 @@ pub trait DatabasePlugin: Send + Sync {
         request: &TableSaveRequest,
         original_data: &[TableCellValue],
     ) -> (String, String);
+
+    /// Format a value used by table-editor INSERT/UPDATE/DELETE statements.
+    ///
+    /// The default keeps the historical behavior of treating text as a quoted
+    /// SQL string. Database implementations can override this when a column's
+    /// display value has a database-specific literal representation.
+    fn format_table_change_value(
+        &self,
+        value: &TableCellValue,
+        column: Option<&ColumnInfo>,
+    ) -> String {
+        crate::sql_literal::format_table_value_for_database(&self.name(), value, column)
+    }
 
     fn build_table_change_where_clause(
         &self,
@@ -2399,8 +2889,10 @@ pub trait DatabasePlugin: Send + Sync {
                 let ident = self.quote_identifier(column);
                 match value {
                     TableCellValue::Null => parts.push(format!("{} IS NULL", ident)),
-                    TableCellValue::Text(value) => {
-                        parts.push(format!("{} = '{}'", ident, value.replace('\'', "''")));
+                    TableCellValue::Text(_) | TableCellValue::Binary(_) => {
+                        let formatted =
+                            self.format_table_change_value(value, request.columns.get(index));
+                        parts.push(format!("{} = {}", ident, formatted));
                     }
                 }
             }
@@ -2410,32 +2902,22 @@ pub trait DatabasePlugin: Send + Sync {
     }
 
     // === Export Operations ===
-    /// Export table CREATE statement
+    /// Export table CREATE statement.
+    ///
+    /// 每个插件/驱动必须自己实现（服务器官方 `SHOW CREATE` / `DBMS_METADATA` /
+    /// catalog 原文等）。宿主不再提供共享拼装兑底：拼出来的结构会丢自增、
+    /// 精度等方言细节，错结构比报错更糟。
     async fn export_table_create_sql(
         &self,
-        connection: &dyn DbConnection,
-        database: &str,
-        schema: Option<&str>,
+        _connection: &dyn DbConnection,
+        _database: &str,
+        _schema: Option<&str>,
         table: &str,
     ) -> Result<String> {
-        let columns = self
-            .list_columns(connection, database, schema.map(|s| s.to_string()), table)
-            .await?;
-        if columns.is_empty() {
-            return Ok(String::new());
-        }
-
-        let table_ref = self.format_export_table_reference(database, schema, table);
-        let mut sql = format!("CREATE TABLE {} (\n", table_ref);
-        for (i, col) in columns.iter().enumerate() {
-            if i > 0 {
-                sql.push_str(",\n");
-            }
-            sql.push_str("    ");
-            sql.push_str(&self.build_column_definition(col, true));
-        }
-        sql.push_str("\n)");
-        Ok(sql)
+        anyhow::bail!(
+            "this database type does not implement DDL export for table {table}; \
+             each plugin must provide its own server-side DDL"
+        )
     }
 
     /// Export table data as INSERT statements
@@ -2449,57 +2931,42 @@ pub trait DatabasePlugin: Send + Sync {
         limit: Option<usize>,
     ) -> Result<String> {
         let table_ref = self.format_table_reference(database, schema, table);
-        let mut select_sql = format!("SELECT * FROM {}", table_ref);
-        if let Some(where_c) = where_clause {
-            select_sql.push_str(" WHERE ");
-            select_sql.push_str(where_c);
+        let mut sql = format!("SELECT * FROM {table_ref}");
+        if let Some(where_clause) = where_clause {
+            sql.push_str(" WHERE ");
+            sql.push_str(where_clause);
         }
-        if let Some(lim) = limit {
-            let pagination = self.format_pagination(lim, 0, "");
-            select_sql.push_str(&pagination);
-        }
-
-        let result = connection
-            .query(&select_sql)
-            .await
-            .map_err(|e| anyhow::anyhow!("Query failed: {}", e))?;
-
-        let mut output = String::new();
-        if let SqlResult::Query(query_result) = result {
-            if !query_result.rows.is_empty() {
-                let table_ident = self.format_export_table_reference(database, schema, table);
-                for row in &query_result.rows {
-                    output.push_str("INSERT INTO ");
-                    output.push_str(&table_ident);
-                    output.push_str(" (");
-                    for (i, col) in query_result.columns.iter().enumerate() {
-                        if i > 0 {
-                            output.push_str(", ");
-                        }
-                        output.push_str(&self.quote_identifier(col));
-                    }
-                    output.push_str(") VALUES (");
-
-                    for (i, value) in row.iter().enumerate() {
-                        if i > 0 {
-                            output.push_str(", ");
-                        }
-                        match value {
-                            Some(v) => {
-                                output.push('\'');
-                                output.push_str(&v.replace('\'', "''"));
-                                output.push('\'');
-                            }
-                            None => output.push_str("NULL"),
-                        }
-                    }
-
-                    output.push_str(");\n");
-                }
+        let query = match limit {
+            Some(limit) => {
+                self.paginated_query_for_connection(connection, database, &sql, limit, 0, "")
+                    .await?
             }
-        }
-
-        Ok(output)
+            None => PaginatedQuery::new(sql),
+        };
+        let result = connection
+            .query(&query.sql)
+            .await
+            .map_err(|error| anyhow::anyhow!("Query failed: {error}"))?;
+        let SqlResult::Query(mut query_result) = result else {
+            return Ok(String::new());
+        };
+        query.strip_hidden_result_columns(&mut query_result)?;
+        crate::query_result_normalization::normalize_table_query_result(
+            self,
+            connection,
+            database,
+            schema,
+            table,
+            &mut query_result,
+        )
+        .await?;
+        let table_ident = self.format_export_table_reference(database, schema, table);
+        crate::import_export::formats::sql_export::render_insert_statements(
+            self,
+            &table_ident,
+            &query_result,
+            crate::import_export::DEFAULT_ROWS_PER_INSERT_STATEMENT,
+        )
     }
 
     // === Charset and Collation ===
@@ -2642,6 +3109,31 @@ pub trait DatabasePlugin: Send + Sync {
     /// Rename table
     fn rename_table(&self, database: &str, old_name: &str, new_name: &str) -> String;
 
+    /// 删除外部表（`DROP FOREIGN TABLE`）。
+    ///
+    /// 默认退化为 `drop_table`：没有外部表概念的数据库不会走到这个分支。
+    fn drop_foreign_table(&self, database: &str, schema: Option<&str>, table: &str) -> String {
+        self.drop_table(database, schema, table)
+    }
+
+    /// 重命名外部表（`ALTER FOREIGN TABLE ... RENAME TO ...`）。
+    ///
+    /// `schema` 非空时限定旧表名，避免依赖会话 `search_path` 而改错 schema 下的同名表。
+    fn rename_foreign_table(
+        &self,
+        database: &str,
+        _schema: Option<&str>,
+        old_name: &str,
+        new_name: &str,
+    ) -> String {
+        self.rename_table(database, old_name, new_name)
+    }
+
+    /// 删除物化视图（`DROP MATERIALIZED VIEW`）。
+    fn drop_materialized_view(&self, database: &str, _schema: Option<&str>, view: &str) -> String {
+        self.drop_view(database, view)
+    }
+
     /// Build native backup-table SQL.
     /// 默认实现使用 `CREATE TABLE ... AS SELECT ...`，数据库插件可按方言覆盖。
     fn build_backup_table_sql(
@@ -2680,11 +3172,19 @@ pub trait DatabasePlugin: Send + Sync {
             .map(|column| self.quote_identifier(column))
             .collect::<Vec<_>>()
             .join(", ");
+        let referenced_table = match foreign_key.ref_schema.as_deref() {
+            Some(schema) if !schema.trim().is_empty() => format!(
+                "{}.{}",
+                self.quote_identifier(schema),
+                self.quote_identifier(&foreign_key.ref_table)
+            ),
+            _ => self.quote_identifier(&foreign_key.ref_table),
+        };
         let mut definition = format!(
             "CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
             self.quote_identifier(&foreign_key.name),
             columns,
-            self.quote_identifier(&foreign_key.ref_table),
+            referenced_table,
             ref_columns
         );
         if let Some(action) = foreign_key_action_sql(&foreign_key.on_delete) {
@@ -2704,6 +3204,7 @@ pub trait DatabasePlugin: Send + Sync {
     ) -> bool {
         left.columns != right.columns
             || left.ref_table != right.ref_table
+            || left.ref_schema != right.ref_schema
             || left.ref_columns != right.ref_columns
             || foreign_key_action_sql(&left.on_delete) != foreign_key_action_sql(&right.on_delete)
             || foreign_key_action_sql(&left.on_update) != foreign_key_action_sql(&right.on_update)
@@ -2745,6 +3246,24 @@ pub trait DatabasePlugin: Send + Sync {
         design: &TableDesign,
     ) -> Result<String> {
         Ok(self.build_create_table_sql(design))
+    }
+
+    /// Build CREATE TABLE SQL through an async-capable path with an explicit
+    /// target schema.
+    ///
+    /// The default implementation delegates to
+    /// [`DatabasePlugin::build_create_table_sql_async`]. External IPC plugins
+    /// override this so the driver can qualify the table with the target
+    /// schema instead of falling back to the connection database name, which
+    /// Oracle/PostgreSQL-compatible drivers (DM, Kingbase) otherwise treat as
+    /// the schema/owner.
+    async fn build_create_table_sql_with_schema_async(
+        &self,
+        connection: &dyn DbConnection,
+        _schema: Option<&str>,
+        design: &TableDesign,
+    ) -> Result<String> {
+        self.build_create_table_sql_async(connection, design).await
     }
 
     /// Build ALTER TABLE SQL from original and new TableDesign
@@ -2802,6 +3321,24 @@ pub trait DatabasePlugin: Send + Sync {
         column_renames: &[(String, String)],
     ) -> Result<String> {
         Ok(self.build_alter_table_sql_with_renames(original, new, column_renames))
+    }
+
+    /// Async-capable ALTER TABLE builder with an explicit target schema.
+    ///
+    /// The default implementation delegates to
+    /// [`DatabasePlugin::build_alter_table_sql_with_renames_async`]. External
+    /// IPC plugins override this so the driver can qualify the table with the
+    /// target schema instead of the connection database name.
+    async fn build_alter_table_sql_with_schema_async(
+        &self,
+        connection: &dyn DbConnection,
+        _schema: Option<&str>,
+        original: &TableDesign,
+        new: &TableDesign,
+        column_renames: &[(String, String)],
+    ) -> Result<String> {
+        self.build_alter_table_sql_with_renames_async(connection, original, new, column_renames)
+            .await
     }
 
     /// Check if a column definition has changed
@@ -2925,17 +3462,7 @@ pub(crate) fn format_binary_literal_for_database(
     database_type: &DatabaseType,
     bytes: &[u8],
 ) -> String {
-    let hex = hex::encode(bytes);
-    match database_type {
-        DatabaseType::PostgreSQL => format!("decode('{hex}', 'hex')"),
-        DatabaseType::MSSQL => format!("0x{hex}"),
-        DatabaseType::Oracle => format!("HEXTORAW('{hex}')"),
-        DatabaseType::DuckDB => format!("from_hex('{hex}')"),
-        DatabaseType::ClickHouse => format!("unhex('{hex}')"),
-        DatabaseType::MySQL | DatabaseType::SQLite | DatabaseType::External { .. } => {
-            format!("X'{hex}'")
-        }
-    }
+    crate::sql_literal::format_binary_literal_for_database(database_type, bytes)
 }
 
 /// 将 design 中被重命名的列名回退为旧名，以便与 original 做 diff 时不会产生误删/误增。
@@ -3165,78 +3692,200 @@ pub fn classify_fallback(sql: &str) -> StatementType {
     StatementType::Exec
 }
 
-pub fn analyze_query_editability(query: &Box<ast::Query>) -> Option<String> {
-    let body = &query.body;
-
-    let select = match body.as_ref() {
-        SetExpr::Select(s) => s,
-        _ => return None,
+pub fn analyze_query_capabilities(query: &ast::Query) -> SelectQueryAnalysis {
+    let select = match query.body.as_ref() {
+        SetExpr::Select(select) => select,
+        _ => return SelectQueryAnalysis::default(),
     };
 
-    if select.distinct.is_some() {
+    let Some(table_with_joins) = (select.from.len() == 1).then(|| &select.from[0]) else {
+        return SelectQueryAnalysis::default();
+    };
+    if !table_with_joins.joins.is_empty() {
+        return SelectQueryAnalysis::default();
+    }
+
+    let Some((table_name, alias)) = direct_table_identity(&table_with_joins.relation) else {
+        return SelectQueryAnalysis::default();
+    };
+
+    let schema_metadata_safe =
+        query.with.is_none() && select_projection_is_direct(select, &table_name, alias.as_deref());
+    let editable = schema_metadata_safe
+        && select.distinct.is_none()
+        && !select_has_group_by(select)
+        && select.having.is_none();
+
+    SelectQueryAnalysis {
+        table_name: Some(table_name),
+        editable,
+        schema_metadata_safe,
+    }
+}
+
+/// Compatibility API retained for existing callers and tests.
+pub fn analyze_query_editability(query: &Box<ast::Query>) -> Option<String> {
+    let analysis = analyze_query_capabilities(query);
+    analysis.editable.then_some(analysis.table_name).flatten()
+}
+
+fn direct_table_identity(relation: &TableFactor) -> Option<(String, Option<String>)> {
+    let TableFactor::Table {
+        name,
+        alias,
+        args,
+        with_hints,
+        version,
+        with_ordinality,
+        partitions,
+        json_path,
+        sample,
+        index_hints,
+    } = relation
+    else {
+        return None;
+    };
+
+    if args.is_some()
+        || !with_hints.is_empty()
+        || version.is_some()
+        || *with_ordinality
+        || !partitions.is_empty()
+        || json_path.is_some()
+        || sample.is_some()
+        || !index_hints.is_empty()
+        || name.0.is_empty()
+    {
         return None;
     }
 
-    let has_group_by = match &select.group_by {
+    // Build the table name from the unquoted identifier values. Using
+    // `name.to_string()` would preserve the original quoting characters (e.g.
+    // `` `ADDRESSBOOK` ``), which later get quoted again by `quote_identifier`
+    // when generating INSERT/UPDATE/DELETE statements, producing doubled
+    // quote symbols. `.value` holds the identifier without its quotes.
+    let table_name = name
+        .0
+        .iter()
+        .map(|part| part.as_ident().map(|ident| ident.value.as_str()))
+        .collect::<Option<Vec<_>>>()?
+        .join(".");
+
+    Some((
+        table_name,
+        alias.as_ref().map(|alias| alias.name.value.clone()),
+    ))
+}
+
+/// 拆分可能带限定前缀的表名，返回 `(限定前缀, 裸表名)`。
+///
+/// 查询分析（见 `direct_table_identity`）把 `` `库`.`表` `` 拼成 `库.表`，
+/// 生成 SQL 与元数据查询时都要能识别这种限定名。
+pub(crate) fn qualified_table_parts(name: &str) -> Option<(&str, &str)> {
+    let (prefix, bare_table) = name.rsplit_once('.')?;
+    let prefix = prefix.trim();
+    let bare_table = bare_table.trim();
+    (!prefix.is_empty() && !bare_table.is_empty()).then_some((prefix, bare_table))
+}
+
+/// 按 `.` 拆分并逐段加引号，用于已经是限定名的表引用。
+pub(crate) fn quote_each_identifier<F>(name: &str, quote: F) -> String
+where
+    F: Fn(&str) -> String,
+{
+    let parts: Vec<String> = name
+        .split('.')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(&quote)
+        .collect();
+    if parts.is_empty() {
+        return quote(name);
+    }
+    parts.join(".")
+}
+
+fn select_projection_is_direct(
+    select: &ast::Select,
+    table_name: &str,
+    alias: Option<&str>,
+) -> bool {
+    if select.exclude.is_some() {
+        return false;
+    }
+
+    select.projection.iter().all(|item| match item {
+        ast::SelectItem::Wildcard(options) => wildcard_options_are_plain(options),
+        ast::SelectItem::QualifiedWildcard(kind, options) => {
+            wildcard_options_are_plain(options)
+                && match kind {
+                    ast::SelectItemQualifiedWildcardKind::ObjectName(name) => {
+                        object_name_matches_table(name, table_name, alias)
+                    }
+                    ast::SelectItemQualifiedWildcardKind::Expr(_) => false,
+                }
+        }
+        // Aliases change the result column name, so the source schema cannot
+        // be mapped by name without additional result-column lineage support.
+        ast::SelectItem::ExprWithAlias { .. } | ast::SelectItem::ExprWithAliases { .. } => false,
+        ast::SelectItem::UnnamedExpr(expr) => direct_column_reference(expr, table_name, alias),
+    })
+}
+
+fn wildcard_options_are_plain(options: &ast::WildcardAdditionalOptions) -> bool {
+    options.opt_ilike.is_none()
+        && options.opt_exclude.is_none()
+        && options.opt_except.is_none()
+        && options.opt_replace.is_none()
+        && options.opt_rename.is_none()
+}
+
+fn direct_column_reference(expr: &Expr, table_name: &str, alias: Option<&str>) -> bool {
+    match expr {
+        Expr::Identifier(_) => true,
+        Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+            let qualifier = parts[..parts.len() - 1]
+                .iter()
+                .map(|part| part.value.as_str())
+                .collect::<Vec<_>>()
+                .join(".");
+            identifier_matches(&qualifier, table_name)
+                || alias.is_some_and(|alias| identifier_matches(alias, &qualifier))
+        }
+        _ => false,
+    }
+}
+
+fn object_name_matches_table(
+    object_name: &ast::ObjectName,
+    table_name: &str,
+    alias: Option<&str>,
+) -> bool {
+    let qualified_name = object_name
+        .0
+        .iter()
+        .map(|part| part.as_ident().map(|ident| ident.value.as_str()))
+        .collect::<Option<Vec<_>>>()
+        .map(|parts| parts.join("."));
+    qualified_name
+        .as_deref()
+        .is_some_and(|name| identifier_matches(name, table_name))
+        || (object_name.0.len() == 1
+            && alias.is_some_and(|alias| {
+                qualified_name
+                    .as_deref()
+                    .is_some_and(|name| identifier_matches(name, alias))
+            }))
+}
+
+fn identifier_matches(left: &str, right: &str) -> bool {
+    left.eq_ignore_ascii_case(right)
+}
+
+fn select_has_group_by(select: &ast::Select) -> bool {
+    match &select.group_by {
         ast::GroupByExpr::All(_) => true,
         ast::GroupByExpr::Expressions(exprs, _) => !exprs.is_empty(),
-    };
-    if has_group_by {
-        return None;
-    }
-
-    if select.having.is_some() {
-        return None;
-    }
-
-    for item in &select.projection {
-        if has_aggregate_function_in_select_item(item) {
-            return None;
-        }
-    }
-
-    if select.from.len() != 1 {
-        return None;
-    }
-
-    let table_with_joins = &select.from[0];
-    if !table_with_joins.joins.is_empty() {
-        return None;
-    }
-
-    match &table_with_joins.relation {
-        TableFactor::Table { name, .. } => {
-            let table_name = name.to_string();
-            Some(table_name)
-        }
-        _ => None,
-    }
-}
-
-fn has_aggregate_function_in_select_item(item: &ast::SelectItem) -> bool {
-    match item {
-        ast::SelectItem::UnnamedExpr(expr) | ast::SelectItem::ExprWithAlias { expr, .. } => {
-            has_aggregate_function(expr)
-        }
-        _ => false,
-    }
-}
-
-fn has_aggregate_function(expr: &Expr) -> bool {
-    match expr {
-        Expr::Function(func) => {
-            let name = func.name.to_string().to_uppercase();
-            matches!(
-                name.as_str(),
-                "COUNT" | "SUM" | "AVG" | "MAX" | "MIN" | "GROUP_CONCAT" | "STRING_AGG"
-            )
-        }
-        Expr::BinaryOp { left, right, .. } => {
-            has_aggregate_function(left) || has_aggregate_function(right)
-        }
-        Expr::UnaryOp { expr, .. } => has_aggregate_function(expr),
-        Expr::Nested(inner) => has_aggregate_function(inner),
-        _ => false,
     }
 }
 
@@ -3310,6 +3959,7 @@ pub fn analyze_select_editability_fallback(sql: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::executor::{ExecResult, SqlErrorInfo};
     use crate::mysql::MySqlPlugin;
     use sqlparser::dialect::MySqlDialect;
     use sqlparser::parser::Parser;
@@ -3353,6 +4003,113 @@ mod tests {
     }
 
     #[test]
+    fn table_data_total_count_requires_a_scalar_integer_query_result() {
+        let valid = SqlResult::Query(QueryResult {
+            sql: "SELECT COUNT(*)".to_string(),
+            columns: vec!["count".to_string()],
+            column_meta: vec![],
+            rows: vec![vec![Some(" 42 ".to_string())]],
+            binary_cells: vec![],
+            elapsed_ms: 0,
+            ..Default::default()
+        });
+        assert_eq!(42, parse_table_data_total_count(valid).unwrap());
+
+        let missing = SqlResult::Query(QueryResult {
+            sql: "SELECT COUNT(*)".to_string(),
+            columns: vec!["count".to_string()],
+            column_meta: vec![],
+            rows: vec![],
+            binary_cells: vec![],
+            elapsed_ms: 0,
+            ..Default::default()
+        });
+        assert!(parse_table_data_total_count(missing).is_err());
+
+        let null = SqlResult::Query(QueryResult {
+            sql: "SELECT COUNT(*)".to_string(),
+            columns: vec!["count".to_string()],
+            column_meta: vec![],
+            rows: vec![vec![None]],
+            binary_cells: vec![],
+            elapsed_ms: 0,
+            ..Default::default()
+        });
+        assert!(parse_table_data_total_count(null).is_err());
+
+        let invalid = SqlResult::Query(QueryResult {
+            sql: "SELECT COUNT(*)".to_string(),
+            columns: vec!["count".to_string()],
+            column_meta: vec![],
+            rows: vec![vec![Some("many".to_string())]],
+            binary_cells: vec![],
+            elapsed_ms: 0,
+            ..Default::default()
+        });
+        assert!(parse_table_data_total_count(invalid).is_err());
+
+        let exec = SqlResult::Exec(ExecResult {
+            sql: "SELECT COUNT(*)".to_string(),
+            rows_affected: 0,
+            elapsed_ms: 0,
+            message: None,
+        });
+        assert!(parse_table_data_total_count(exec).is_err());
+
+        let error = SqlResult::Error(SqlErrorInfo {
+            sql: "SELECT COUNT(*)".to_string(),
+            message: "count failed".to_string(),
+        });
+        assert_eq!(
+            "count failed",
+            parse_table_data_total_count(error).unwrap_err().to_string()
+        );
+    }
+
+    #[test]
+    fn strip_hidden_result_columns_invalidates_stale_typed_batch() {
+        use db_value::{CellState, ColumnDescriptor, DbValue, Nullability, ResultBatch, ResultRow};
+        let descriptor = |id: &str| ColumnDescriptor {
+            id: id.to_string(),
+            label: id.to_string(),
+            native_type: "TEXT".to_string(),
+            logical_type: "Text".to_string(),
+            nullable: Nullability::Unknown,
+            charset: None,
+            collation: None,
+            precision: None,
+            scale: None,
+        };
+        let batch = ResultBatch::try_new(
+            0,
+            vec![descriptor("a"), descriptor("b")],
+            vec![ResultRow {
+                id: 0,
+                cells: vec![
+                    CellState::Decoded(DbValue::Text("x".to_string())),
+                    CellState::Decoded(DbValue::Text("y".to_string())),
+                ],
+            }],
+            true,
+        )
+        .unwrap();
+        let mut query_result =
+            QueryResult::from_typed_batch("SELECT a, b".to_string(), batch, 0).unwrap();
+        assert!(query_result.typed_batch().is_some());
+
+        PaginatedQuery::new("SELECT a, b")
+            .with_hidden_result_column("b")
+            .strip_hidden_result_columns(&mut query_result)
+            .unwrap();
+
+        assert_eq!(query_result.columns, vec!["a".to_string()]);
+        assert!(
+            query_result.typed_batch().is_none(),
+            "typed batch must be invalidated after column removal"
+        );
+    }
+
+    #[test]
     fn copy_sql_preserves_null_empty_and_literal_null_text() {
         let plugin = MySqlPlugin::new();
         let columns = ["nullable", "empty", "literal"]
@@ -3366,6 +4123,7 @@ mod tests {
                 comment: None,
                 charset: None,
                 collation: None,
+                is_auto_increment: false,
             })
             .collect();
         let row = vec![None, Some(String::new()), Some("NULL".to_string())];
@@ -3384,6 +4142,197 @@ mod tests {
         assert_eq!(
             plugin.generate_copy_delete_sql(&request),
             "DELETE FROM `states` WHERE `nullable` IS NULL AND `empty` = '' AND `literal` = 'NULL';"
+        );
+    }
+
+    #[test]
+    fn copy_sql_uses_database_typed_literals() {
+        let plugin = MySqlPlugin::new();
+        let columns = vec![
+            ColumnInfo {
+                name: "id".to_string(),
+                data_type: "INT".to_string(),
+                is_nullable: false,
+                is_primary_key: true,
+                default_value: None,
+                comment: None,
+                charset: None,
+                collation: None,
+                is_auto_increment: false,
+            },
+            ColumnInfo {
+                name: "enabled".to_string(),
+                data_type: "BIT(1)".to_string(),
+                is_nullable: false,
+                is_primary_key: false,
+                default_value: None,
+                comment: None,
+                charset: None,
+                collation: None,
+                is_auto_increment: false,
+            },
+        ];
+        let request = CopySqlRequest::new("features", columns)
+            .with_rows(vec![vec![Some("1".to_string()), Some("0".to_string())]]);
+
+        assert_eq!(
+            plugin.generate_copy_insert_sql(&request),
+            "INSERT INTO `features` (`id`, `enabled`) VALUES (1, 0);"
+        );
+    }
+
+    #[test]
+    fn copy_sql_preserves_typed_binary_and_uses_original_values_for_where() {
+        let plugin = MySqlPlugin::new();
+        let columns = vec![
+            ColumnInfo {
+                name: "label".to_string(),
+                data_type: "VARCHAR".to_string(),
+                is_nullable: false,
+                is_primary_key: true,
+                default_value: None,
+                comment: None,
+                charset: Some("utf8mb4".to_string()),
+                collation: Some("utf8mb4_0900_ai_ci".to_string()),
+                is_auto_increment: false,
+            },
+            ColumnInfo {
+                name: "payload".to_string(),
+                data_type: "LONGBLOB".to_string(),
+                is_nullable: true,
+                is_primary_key: false,
+                default_value: None,
+                comment: None,
+                charset: None,
+                collation: Some("binary".to_string()),
+                is_auto_increment: false,
+            },
+        ];
+        let current = vec![
+            TableCellValue::Text("changed".to_string()),
+            TableCellValue::Binary(vec![1, 2, 3]),
+        ];
+        let original = vec![
+            TableCellValue::Text("original".to_string()),
+            TableCellValue::Binary(vec![4, 5, 6]),
+        ];
+        let request = CopySqlRequest::new("binary_values", columns)
+            .with_typed_rows(vec![current])
+            .with_typed_original_rows(vec![original]);
+
+        assert_eq!(
+            plugin.generate_copy_insert_sql(&request),
+            "INSERT INTO `binary_values` (`label`, `payload`) VALUES ('changed', X'010203');"
+        );
+        assert_eq!(
+            plugin.generate_copy_update_sql(&request),
+            "UPDATE `binary_values` SET `label` = 'changed', `payload` = X'010203' WHERE `label` = 'original';"
+        );
+        assert_eq!(
+            plugin.generate_copy_delete_sql(&request),
+            "DELETE FROM `binary_values` WHERE `label` = 'original';"
+        );
+    }
+
+    #[test]
+    fn copy_sql_distinguishes_empty_binary_null_and_binary_like_text() {
+        let plugin = MySqlPlugin::new();
+        let columns = [
+            "empty_binary",
+            "nullable",
+            "plain_true",
+            "plain_number",
+            "plain_base64",
+        ]
+        .into_iter()
+        .map(|name| ColumnInfo {
+            name: name.to_string(),
+            data_type: "VARCHAR".to_string(),
+            is_nullable: true,
+            is_primary_key: false,
+            default_value: None,
+            comment: None,
+            charset: Some("utf8mb4".to_string()),
+            collation: Some("utf8mb4_0900_ai_ci".to_string()),
+            is_auto_increment: false,
+        })
+        .collect();
+        let request = CopySqlRequest::new("typed_values", columns).with_typed_rows(vec![vec![
+            TableCellValue::Binary(Vec::new()),
+            TableCellValue::Null,
+            TableCellValue::Text("true".to_string()),
+            TableCellValue::Text("8000".to_string()),
+            TableCellValue::Text("AQID".to_string()),
+        ]]);
+
+        assert_eq!(
+            plugin.generate_copy_insert_sql(&request),
+            "INSERT INTO `typed_values` (`empty_binary`, `nullable`, `plain_true`, `plain_number`, `plain_base64`) VALUES (X'', NULL, 'true', '8000', 'AQID');"
+        );
+    }
+
+    #[test]
+    fn copy_sql_rejects_malformed_row_shapes_and_never_uses_unbounded_where() {
+        let plugin = MySqlPlugin::new();
+        let columns = vec![ColumnInfo {
+            name: "id".to_string(),
+            data_type: "INT".to_string(),
+            is_nullable: false,
+            is_primary_key: true,
+            default_value: None,
+            comment: None,
+            charset: None,
+            collation: None,
+            is_auto_increment: false,
+        }];
+
+        let mismatched = CopySqlRequest::new("items", columns.clone())
+            .with_typed_rows(vec![
+                vec![TableCellValue::Text("1".to_string())],
+                vec![TableCellValue::Text("2".to_string())],
+            ])
+            .with_typed_original_rows(vec![vec![TableCellValue::Text("1".to_string())]]);
+        assert!(plugin.generate_copy_update_sql(&mismatched).is_empty());
+
+        let missing_key = CopySqlRequest::new("items", columns.clone())
+            .with_typed_rows(vec![vec![TableCellValue::Text("changed".to_string())]])
+            .with_typed_original_rows(vec![vec![]]);
+        assert!(plugin.generate_copy_update_sql(&missing_key).is_empty());
+        assert!(plugin.generate_copy_delete_sql(&missing_key).is_empty());
+
+        let malformed_insert = CopySqlRequest::new("items", columns).with_typed_rows(vec![vec![]]);
+        assert!(
+            plugin
+                .generate_copy_insert_sql(&malformed_insert)
+                .is_empty()
+        );
+        assert!(
+            plugin
+                .generate_copy_insert_with_comments_sql(&malformed_insert)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn copy_delete_can_use_original_rows_when_current_rows_are_empty() {
+        let plugin = MySqlPlugin::new();
+        let columns = vec![ColumnInfo {
+            name: "id".to_string(),
+            data_type: "INT".to_string(),
+            is_nullable: false,
+            is_primary_key: true,
+            default_value: None,
+            comment: None,
+            charset: None,
+            collation: None,
+            is_auto_increment: false,
+        }];
+        let request = CopySqlRequest::new("items", columns)
+            .with_typed_original_rows(vec![vec![TableCellValue::Text("42".to_string())]]);
+
+        assert_eq!(
+            plugin.generate_copy_delete_sql(&request),
+            "DELETE FROM `items` WHERE `id` = 42;"
         );
     }
 
@@ -3703,6 +4652,53 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_analyze_select_query_does_not_preserve_quotes_in_table_name() {
+        let plugin = MySqlPlugin::new();
+
+        // Backtick-quoted table name must not carry the quote characters into
+        // the analyzed table name (otherwise `quote_identifier` doubles them
+        // when generating UPDATE/INSERT/DELETE statements).
+        let analysis = plugin.analyze_select_query("SELECT * FROM `ADDRESSBOOK`");
+        assert_eq!(analysis.table_name.as_deref(), Some("ADDRESSBOOK"));
+        assert!(analysis.editable);
+        assert!(analysis.schema_metadata_safe);
+
+        // Quoted qualified name keeps the dotted structure but drops quotes.
+        let analysis = plugin.analyze_select_query("SELECT * FROM `ai_app`.`ADDRESSBOOK`");
+        assert_eq!(analysis.table_name.as_deref(), Some("ai_app.ADDRESSBOOK"));
+        assert!(analysis.editable);
+
+        // Unquoted names are unaffected.
+        let analysis = plugin.analyze_select_query("SELECT * FROM users");
+        assert_eq!(analysis.table_name.as_deref(), Some("users"));
+    }
+
+    #[test]
+    fn test_analyze_select_query_unquotes_other_dialect_identifiers() {
+        let plugin = MySqlPlugin::new();
+
+        // Double-quoted identifiers (PostgreSQL/Oracle/SQLite/DuckDB style).
+        let analysis = plugin.analyze_select_query("SELECT * FROM \"orders\"");
+        assert_eq!(analysis.table_name.as_deref(), Some("orders"));
+
+        // Escaped backtick inside a quoted identifier must be unescaped to the
+        // real value (`` a``b `` is the table named `a`b`).
+        let analysis = plugin.analyze_select_query("SELECT * FROM `a``b`");
+        assert_eq!(analysis.table_name.as_deref(), Some("a`b"));
+
+        // Bracket-quoted identifiers (MSSQL style) need the MSSQL dialect so
+        // the parser recognizes `[orders]` as a quoted identifier.
+        let plugin = crate::mssql::MsSqlPlugin::new();
+        let analysis = plugin.analyze_select_query("SELECT * FROM [orders]");
+        assert_eq!(analysis.table_name.as_deref(), Some("orders"));
+
+        // Double-quoted identifiers in a PostgreSQL dialect.
+        let plugin = crate::postgresql::PostgresPlugin::new();
+        let analysis = plugin.analyze_select_query("SELECT * FROM \"orders\"");
+        assert_eq!(analysis.table_name.as_deref(), Some("orders"));
+    }
+
     // ==================== analyze_select_editability_fallback tests ====================
 
     #[test]
@@ -3805,5 +4801,147 @@ mod tests {
             analyze_select_editability_fallback("UPDATE users SET name = 'test'"),
             None
         );
+    }
+
+    /// 查询结果网格里的表名来自 SQL 分析，是 `库.表` 拼接形式；保存变更时
+    /// 不能再拼一次 database，否则会生成 `` `user_center`.`user_center.uc_user_info` ``
+    /// 这种非法引用（MySQL 42S02 / 1146）。
+    #[test]
+    fn qualified_table_name_is_not_prefixed_twice_in_save_sql() {
+        let plugin = MySqlPlugin::new();
+        let request = TableSaveRequest {
+            database: "user_center".to_string(),
+            schema: None,
+            table: "user_center.uc_user_info".to_string(),
+            columns: vec![],
+            index_infos: vec![],
+            changes: vec![TableRowChange::Updated {
+                original_data: vec![],
+                changes: vec![TableCellChange {
+                    column_index: 0,
+                    column_name: "user_type".to_string(),
+                    old_value: TableCellValue::Null,
+                    new_value: TableCellValue::Text("000104".to_string()),
+                }],
+                rowid: Some("1".to_string()),
+            }],
+        };
+
+        assert_eq!(
+            plugin.generate_table_changes_sql(&request),
+            "UPDATE `user_center`.`uc_user_info` SET `user_type` = '000104' WHERE rowid = '1';"
+        );
+    }
+
+    /// 表名自带的限定前缀优先：跨库查询时可能与当前连接的库不同。
+    #[test]
+    fn qualified_table_name_wins_over_connection_database() {
+        let plugin = MySqlPlugin::new();
+        assert_eq!(
+            plugin.format_resolved_table_reference("main", None, "other_db.orders"),
+            "`other_db`.`orders`"
+        );
+        assert_eq!(
+            plugin.format_resolved_table_reference("main", None, "main.orders"),
+            "`main`.`orders`"
+        );
+    }
+
+    #[test]
+    fn bare_table_name_still_uses_database_prefix() {
+        let plugin = MySqlPlugin::new();
+        assert_eq!(
+            plugin.format_resolved_table_reference("user_center", None, "uc_user_info"),
+            "`user_center`.`uc_user_info`"
+        );
+        assert_eq!(
+            plugin.quote_qualified_table_name("uc_user_info"),
+            "`uc_user_info`"
+        );
+    }
+
+    /// 元数据查询要拆成 (database, schema, table)，否则命不中系统表，
+    /// 主键/索引信息会丢失，保存时退化成全列比较。
+    #[test]
+    fn mysql_metadata_identity_treats_prefix_as_database() {
+        let plugin = MySqlPlugin::new();
+        assert_eq!(
+            plugin.resolve_metadata_table_identity("user_center", None, "user_center.uc_user_info"),
+            ("user_center".to_string(), None, "uc_user_info".to_string())
+        );
+        assert_eq!(
+            plugin.resolve_metadata_table_identity("main", None, "other_db.orders"),
+            ("other_db".to_string(), None, "orders".to_string())
+        );
+        assert_eq!(
+            plugin.resolve_metadata_table_identity("main", None, "orders"),
+            ("main".to_string(), None, "orders".to_string())
+        );
+    }
+
+    /// 支持 schema 层级的方言里，`schema.table` 的前缀是 schema。
+    #[test]
+    fn schema_dialect_metadata_identity_treats_prefix_as_schema() {
+        let plugin = crate::postgresql::PostgresPlugin::new();
+        assert_eq!(
+            plugin.resolve_metadata_table_identity("mydb", None, "public.orders"),
+            (
+                "mydb".to_string(),
+                Some("public".to_string()),
+                "orders".to_string()
+            )
+        );
+        assert_eq!(
+            plugin.resolve_metadata_table_identity("mydb", Some("sales"), "orders"),
+            (
+                "mydb".to_string(),
+                Some("sales".to_string()),
+                "orders".to_string()
+            )
+        );
+    }
+
+    /// 结果操作生成 SQL 时，查询分析给出的表名可能是 `schema.table` 拼接形式，
+    /// 再拼 schema 会得到 `schema.schema.table` 重复引用（issue #400）。
+    #[test]
+    fn copy_sql_qualified_table_name_is_not_prefixed_twice() {
+        let plugin = crate::postgresql::PostgresPlugin::new();
+        let request = CopySqlRequest {
+            schema: Some("ads".to_string()),
+            table: "ads.ads_tb_x".to_string(),
+            ..sample_copy_sql_request()
+        };
+        let sql = plugin.generate_copy_insert_sql(&request);
+        assert!(
+            sql.contains(r#""ads"."ads_tb_x""#),
+            "限定表名应按段引用且不重复拼 schema：{sql}"
+        );
+        assert!(
+            !sql.contains(r#""ads"."ads.ads_tb_x""#),
+            "不应出现重复 schema 引用：{sql}"
+        );
+    }
+
+    /// 裸表名仍保留 schema 前缀语义，回归保护。
+    #[test]
+    fn copy_sql_bare_table_name_keeps_schema_prefix() {
+        let plugin = crate::postgresql::PostgresPlugin::new();
+        let request = CopySqlRequest {
+            schema: Some("ads".to_string()),
+            table: "ads_tb_x".to_string(),
+            ..sample_copy_sql_request()
+        };
+        let sql = plugin.generate_copy_insert_sql(&request);
+        assert!(
+            sql.contains(r#""ads"."ads_tb_x""#),
+            "裸表名应拼上 schema 前缀：{sql}"
+        );
+    }
+
+    fn sample_copy_sql_request() -> CopySqlRequest {
+        use crate::TableCellValue;
+        CopySqlRequest::new("ads.ads_tb_x", vec![])
+            .with_typed_rows(vec![vec![TableCellValue::Text("1".to_string())]])
+            .with_column_names(vec!["id".to_string()])
     }
 }
